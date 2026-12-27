@@ -112,7 +112,8 @@ struct ContentView: View {
                 UpdateBannerView(updater: updater)
             }
 
-            if let outdated = modelManager.forgeSupervisor.outdatedForge {
+            if let outdated = modelManager.forgeSupervisor.outdatedForge,
+               !(vm.voice.qwenTest && vm.voice.qwenServer != .m5) {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(alignment: .top, spacing: 6) {
                         Image(systemName: "exclamationmark.octagon.fill")

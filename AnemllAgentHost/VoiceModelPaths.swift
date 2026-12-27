@@ -210,44 +210,29 @@ enum VoiceModelPaths {
         compareVersions((version, 0), (minimumRequiredForgeVersion, 0)) >= 0
     }
 
-    /// Detects an outdated pre-0.2.6 `AnemllForgeMac` app (which lacks the fixed visual pyramid
-    /// KV cache and causes Vision/planning errors):
+    /// Detects an outdated pre-0.2.6 `AnemllForgeMac` app that would actually affect this Mac:
     /// 1) Always alerts if a currently running Forge process is `< 0.2.6`.
-    /// 2) If a supported `v0.2.6+` Forge is already running, stays quiet (ignores idle old copies).
-    /// 3) When Forge is not running, only checks canonical install paths (`Helpers/AnemllForgeMac.app`,
-    ///    `/Applications/AnemllForgeMac.app`, `~/Applications/AnemllForgeMac.app`) — never flags
-    ///    user-renamed archive copies like `AnemllForgeMac_022.app`.
+    /// 2) If Forge is not running, only alerts if `resolveForgeAppBundle()` itself (the bundle
+    ///    `AnemllAgentHost` would launch) is `< 0.2.6` — never nags about unused stopped copies
+    ///    in `/Applications` when bundled `v0.2.6+` is ready.
     static func detectOutdatedForge(fm: FileManager = .default) -> OutdatedForgeFinding? {
         #if canImport(AppKit)
-        var hasSupportedRunning = false
         // 1) Check currently running Forge processes first (highest priority).
         for app in NSWorkspace.shared.runningApplications where !app.isTerminated {
             let bid = app.bundleIdentifier?.lowercased() ?? ""
             let exe = app.executableURL?.lastPathComponent.lowercased() ?? ""
             guard bid == "com.anemll.forge" || exe.contains("anemllforge") else { continue }
-            if let bundleURL = app.bundleURL, let info = appBundleVersion(at: bundleURL) {
-                if !isForgeVersionSupported(info.version) {
-                    return OutdatedForgeFinding(version: info.version, path: bundleURL.path, isRunning: true)
-                }
-                hasSupportedRunning = true
+            if let bundleURL = app.bundleURL, let info = appBundleVersion(at: bundleURL),
+               !isForgeVersionSupported(info.version) {
+                return OutdatedForgeFinding(version: info.version, path: bundleURL.path, isRunning: true)
             }
         }
-        // If a supported v0.2.6+ Forge is actively running, don't nag about unused copies on disk.
-        if hasSupportedRunning {
-            return nil
-        }
         #endif
-        // 2) Only check canonical active locations (never user-renamed archive bundles).
-        let candidates: [URL] = [
-            userInstalledForgeAppURL,
-            URL(fileURLWithPath: "/Applications/AnemllForgeMac.app", isDirectory: true),
-            fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications/AnemllForgeMac.app", isDirectory: true),
-        ]
-        for url in candidates {
-            guard fm.fileExists(atPath: url.appendingPathComponent("Contents/Info.plist").path),
-                  let info = appBundleVersion(at: url),
-                  !isForgeVersionSupported(info.version) else { continue }
-            return OutdatedForgeFinding(version: info.version, path: url.path, isRunning: false)
+        // 2) Only flag an unrunning bundle if it is the active bundle AnemllAgentHost would launch.
+        if let activeURL = resolveForgeAppBundle(fm: fm),
+           let info = appBundleVersion(at: activeURL),
+           !isForgeVersionSupported(info.version) {
+            return OutdatedForgeFinding(version: info.version, path: activeURL.path, isRunning: false)
         }
         return nil
     }

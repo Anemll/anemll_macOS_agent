@@ -2,7 +2,7 @@
 
 All notable changes to AnemllAgentHost are documented here.
 
-## 0.5.2 - 2026-12-27 (Build 73)
+## 0.5.2 - 2026-12-27 (Build 74)
 
 ### Added
 

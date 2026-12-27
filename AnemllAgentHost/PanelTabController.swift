@@ -1827,8 +1827,12 @@ final class PanelTabController {
             let resolved = DesktopDirectory.resolveApp(name)?.name ?? name
             invalidate()
             voice.releasePanelFocus?()
-            return try await ActionCoordinator.shared.perform {
-                try await VoiceActions.execute(.open(resolved), atStart: nil)
+            do {
+                return try await ActionCoordinator.shared.perform {
+                    try await VoiceActions.execute(.open(resolved), atStart: nil)
+                }
+            } catch {
+                throw VoiceFailure("\(error.localizedDescription) If “\(name)” is a website or web service rather than a local Mac app, call open_url instead.")
             }
 
         case .openURL(let urlString, let requestedBrowser):
