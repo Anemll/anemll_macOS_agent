@@ -163,6 +163,7 @@
 				898C27E7767F5505B4F3572C /* VoiceWorldModel.swift */,
 				81F2557F958018490664DDD2 /* WindowBinding.swift */,
 				FC9D4AE2C5F24E3FD34FBE85 /* WindowObservationCache.swift */,
+				C25D1C030A274075389DE5BF /* Gemma4Native */,
 				04ECC65CD2216CD83B566279 /* skills */,
 			);
 			path = AnemllAgentHost;
@@ -180,29 +181,18 @@
 			isa = PBXGroup;
 			children = (
 				1212EBCC7B94927D2655B3FB /* AnemllAgentHost */,
-				C25D1C030A274075389DE5BF /* GemmaE2B */,
-				C885F2B604EC252C6E7AE901 /* swift_bridge */,
 				148420374646EA42994D0BB5 /* Products */,
 			);
 			sourceTree = "<group>";
 		};
-		C25D1C030A274075389DE5BF /* GemmaE2B */ = {
+		C25D1C030A274075389DE5BF /* Gemma4Native */ = {
 			isa = PBXGroup;
 			children = (
 				4F5D5B3CEC51E56B6498A648 /* gemma4_native.c */,
 				AB93672B2675E1B049925E61 /* vision.c */,
-			);
-			name = GemmaE2B;
-			path = "../anemll-forge-gemma-e2b/research/qwen4/ios_qwen4_verify/GemmaE2B";
-			sourceTree = "<group>";
-		};
-		C885F2B604EC252C6E7AE901 /* swift_bridge */ = {
-			isa = PBXGroup;
-			children = (
 				875F60CA2F5BF7734D0B469F /* CoreAIBridge.swift */,
 			);
-			name = swift_bridge;
-			path = "../anemll-forge-gemma-e2b/coreai/swift_bridge";
+			path = Gemma4Native;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
