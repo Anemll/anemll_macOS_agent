@@ -589,7 +589,9 @@ final class ManagedForgeSupervisor: ObservableObject {
         guard let sourceV026 = VoiceModelPaths.resolveForgeAppBundle(),
               let srcInfo = VoiceModelPaths.appBundleVersion(at: sourceV026),
               VoiceModelPaths.isForgeVersionSupported(srcInfo.version) else {
+            #if !COMMAND_PANEL_TESTS
             await AppUpdater.shared.reinstallOrUpdateForge()
+            #endif
             return
         }
 

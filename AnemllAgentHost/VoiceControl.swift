@@ -326,8 +326,34 @@ final class VoiceControl: ObservableObject {
     var closePanel: (() -> Void)?
     var openSettingsPopover: (() -> Void)?
     var releasePanelFocus: (() -> Void)?
+    enum ReplyPhase: Equatable, Sendable {
+        case listening
+        case processing
+        case reply
+        case confirmation
+        case autoScroll
+    }
+
+    struct ReplyPresentation: Equatable, Sendable {
+        let text: String
+        let phase: ReplyPhase
+        let turnID: UUID
+    }
+
     var showReply: ((String) -> Void)?
+    var presentReply: ((ReplyPresentation) -> Void)?
     var hideReply: (() -> Void)?
+    private(set) var replyTurnID = UUID()
+    private var lastDisplayedPartial: String?
+
+    private func emitReply(_ text: String, phase: ReplyPhase, turnID: UUID? = nil) {
+        let id = turnID ?? replyTurnID
+        if let presentReply {
+            presentReply(ReplyPresentation(text: text, phase: phase, turnID: id))
+        } else {
+            showReply?(text)
+        }
+    }
     var tabLookup: (@MainActor (TabQuery,String) async throws -> String)?
     var tabTurn: (@MainActor (String) async throws -> String?)?
     var browserCorrection: (@MainActor (String) -> BrowserInput?)?
@@ -1128,7 +1154,7 @@ final class VoiceControl: ObservableObject {
         status = "Transcribing…"
         if pushToTalkBackground && !awaitingAnswer {
             let preview = savedPartial?.transcript.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            showReply?(preview.isEmpty ? "⏳ Transcribing…" : "⏳ \(preview)…")
+            emitReply(preview.isEmpty ? "Transcribing…" : "\(preview)…", phase: .processing)
         }
         decoding?.cancel()
         decoding = Task { [weak self] in
@@ -1138,7 +1164,7 @@ final class VoiceControl: ObservableObject {
                 guard let self, self.generation == id else { return }
                 self.logText("speech.final", result.transcript)
                 var chosen = result
-                if !chosen.reliable, let partial = savedPartial, partial.reliable {
+                if !chosen.reliable, chosen.silence < 0.5, let partial = savedPartial, partial.reliable {
                     let partialWords = VoiceEndpoint.words(partial.transcript).split(separator: " ").count
                     let newWords = VoiceEndpoint.words(chosen.transcript).split(separator: " ").count
                     if partialWords >= 2 && newWords <= partialWords && partial.confidence > chosen.confidence + 0.05 {
@@ -1184,7 +1210,7 @@ final class VoiceControl: ObservableObject {
                 self.transcript = text
                 self.lastTurnWasPushToTalk = true
                 if self.pushToTalkBackground {
-                    self.showReply?("⏳ \(text)…")
+                    self.emitReply("\(text)…", phase: .processing)
                 }
                 // User physically held Push-to-Command to issue this request, so only treat
                 // very low Whisper confidence (< 0.40) as uncertainASR; destructive actions
@@ -1268,7 +1294,8 @@ final class VoiceControl: ObservableObject {
         logText("agent.reply","Microphone muted.")
         cancel()
         status = "Microphone muted."
-        showReply?(status)
+        replyTurnID = UUID()
+        emitReply(status, phase: .reply)
     }
 
     func submit() {
@@ -1290,7 +1317,7 @@ final class VoiceControl: ObservableObject {
         process(instruction, id:generation)
     }
 
-    private func reset(keepingSession: Bool = false) {
+    private func reset(keepingSession: Bool = false, hideExistingReply: Bool = true) {
         indexing?.cancel()
         indexing = nil
         if !keepingSession { voiceSession = false }
@@ -1299,12 +1326,13 @@ final class VoiceControl: ObservableObject {
         pushToTalkReleasedEarly = false
         listeningForPendingAnswer = false
         autoScrollListening = false
+        lastDisplayedPartial = nil
         if !awaitingAnswer && !isAutoScrolling {
             pushToTalkBackground = false
             lastTurnWasPushToTalk = false
         }
         clearTabChoice()
-        if pending == nil && !isAutoScrolling { hideReply?() }
+        if hideExistingReply && pending == nil && !isAutoScrolling { hideReply?() }
         generation = UUID()
         checkedLaunch = nil
         operation?.cancel()
@@ -1389,7 +1417,7 @@ final class VoiceControl: ObservableObject {
         CCTrace.event("autoscroll.adjust", ["dir": autoScrollDirection == "up" ? 1 : 0, "speed": autoScrollSpeed.rawValue])
         let banner = autoScrollBannerText
         status = banner
-        showReply?(banner)
+        emitReply(banner, phase: .autoScroll)
         return banner
     }
 
@@ -1418,7 +1446,7 @@ final class VoiceControl: ObservableObject {
         if !silent && wasActive {
             status = reason
             let wasBackground = pushToTalkBackground
-            showReply?(reason)
+            emitReply(reason, phase: .reply)
             if wasBackground && !awaitingAnswer && !voiceSession {
                 pushToTalkBackground = false
                 lastTurnWasPushToTalk = false
@@ -1483,7 +1511,10 @@ final class VoiceControl: ObservableObject {
         releaseSpeech()
         generation = UUID()
         if pushToTalkBackground {
-            showReply?(text == "no" ? "Cancelled. Nothing changed." : "⏳ Working…")
+            emitReply(
+                text == "no" ? "Cancelled. Nothing changed." : "Working…",
+                phase: text == "no" ? .reply : .processing
+            )
         }
         process(text, id: generation, readOnly: false)
     }
@@ -1663,7 +1694,9 @@ final class VoiceControl: ObservableObject {
         // Clicking the mic is a valid way to answer an on-screen typed offer.
         if !panelOpen || !transcript.isEmpty { forgetQuestion() }
         CCTrace.event("mic.start", ["ptt": pushToTalk ? 1 : 0, "bg": background ? 1 : 0])
-        reset()
+        reset(hideExistingReply: !(pushToTalk && background))
+        replyTurnID = UUID()
+        lastDisplayedPartial = nil
         if pushToTalk {
             pushToTalkOneShot = true
             pushToTalkHolding = true
@@ -1677,7 +1710,7 @@ final class VoiceControl: ObservableObject {
         if pushToTalk && background {
             // Stay transparent: keep the hidden Command Panel closed and show only
             // the lightweight floating ReplyBubble pill while holding/executing.
-            showReply?("🎙 Hold \(pushToTalkDisplay) · Listening…")
+            emitReply("Hold \(pushToTalkDisplay) · Listening…", phase: .listening)
         } else if pushToTalk {
             (showPanelPassive ?? showPanel)?()
         } else {
@@ -1958,7 +1991,7 @@ final class VoiceControl: ObservableObject {
                 if chosen.reliable && (self.bestReadingInUtterance == nil || chosen.confidence >= (self.bestReadingInUtterance?.confidence ?? 0)) {
                     self.bestReadingInUtterance = chosen
                 }
-                if !chosen.reliable, let partial = self.bestPartialInUtterance, partial.reliable {
+                if !chosen.reliable, chosen.silence < 0.5, let partial = self.bestPartialInUtterance, partial.reliable {
                     let partialWords = VoiceEndpoint.words(partial.transcript).split(separator: " ").count
                     let newWords = VoiceEndpoint.words(chosen.transcript).split(separator: " ").count
                     if partialWords >= 2 && newWords <= partialWords && partial.confidence > chosen.confidence + 0.05 {
@@ -2017,19 +2050,23 @@ final class VoiceControl: ObservableObject {
             let common = zip(self.previousPartialWords,words).prefix(while:==).map(\.0)
             self.previousPartialWords = words
             if self.transcript.isEmpty {
-                if self.pending == nil && !self.isAutoScrolling { self.hideReply?() }
+                if self.pending == nil && !self.isAutoScrolling && !(self.pushToTalkBackground && self.pushToTalkHolding) {
+                    self.hideReply?()
+                }
                 self.clearTabChoice()
                 self.outcome = .ready
             }
             if self.transcript != text { self.transcript = text }
-            if self.pushToTalkBackground && self.pushToTalkHolding {
-                self.showReply?("🎙 \(text)")
+            if self.pushToTalkBackground && self.pushToTalkHolding && self.lastDisplayedPartial != text {
+                self.lastDisplayedPartial = text
+                self.emitReply(text, phase: .listening)
             }
             self.status = VoiceCommand.isDictation(text) ? "Pi draft · Listening…" : "Whisper · Listening…"
             let stable = common.count >= 2 ? common.joined(separator:" ") : ""
             if self.stablePartial != stable { self.stablePartial = stable }
             guard !stable.isEmpty, stable != self.preparedPartial,
-                  !VoiceCommand.isDictation(text), !VoiceCommand.isMute(text) else { return }
+                  !VoiceCommand.isDictation(text), !VoiceCommand.isMute(text),
+                  !Self.isImperativeNegation(text) else { return }
             self.prepareFromPartial(stable,id:id)
         }
     }
@@ -2561,7 +2598,8 @@ final class VoiceControl: ObservableObject {
         listeningForPendingAnswer = shouldAutoListenForAnswer
         autoScrollListening = shouldAutoListenForScroll
         if !voiceSession && !shouldAutoListenForAnswer && !shouldAutoListenForScroll { phase = .idle }
-        showReply?(result)
+        let finalPhase: ReplyPhase = awaitingAnswer ? .confirmation : (isAutoScrolling ? .autoScroll : .reply)
+        emitReply(result, phase: finalPhase)
         if voiceSession || shouldAutoListenForAnswer || shouldAutoListenForScroll {
             nextUtterance()
         } else if pushToTalkBackground && !awaitingAnswer && !isAutoScrolling {
@@ -2584,12 +2622,12 @@ final class VoiceControl: ObservableObject {
             fail(message)
             if wasBackground {
                 pushToTalkBackground = true
-                showReply?(message)
+                emitReply(message, phase: .reply)
                 pushToTalkBackground = false
                 panelOpen = false
                 observeDesktop?(false)
             } else if panelOpen && !VoiceCommand.isDictation(transcript) {
-                showReply?(message)
+                emitReply(message, phase: .reply)
             }
             return
         }
@@ -2598,7 +2636,7 @@ final class VoiceControl: ObservableObject {
         clearTabChoice()
         outcome = .ready
         releasePanelFocus?()
-        showReply?(message)
+        emitReply(message, phase: .reply)
         nextUtterance()
     }
 
@@ -3633,6 +3671,14 @@ extension VoiceControl {
         level = source
         whisperInput = true
         checkEndpoint()
+    }
+
+    func simulatePushToTalkDown(_ source: VoiceLevel) {
+        simulateSpeech = true
+        pushToTalkDown()
+        precondition(phase == .listening && whisper != nil && pushToTalkHolding)
+        level = source
+        whisperInput = true
     }
 
     func simulateInput(_ source: VoiceLevel, context: SpeechScene = SpeechScene()) -> (String, Bool) -> Void {

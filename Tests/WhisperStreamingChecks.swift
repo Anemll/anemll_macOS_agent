@@ -90,8 +90,8 @@ struct WhisperStreamingChecks {
     }
 
     static func makeVoice(_ worker: SpeechTranscribing, _ labels: LabelIndexing?, _ defaults: UserDefaults) -> VoiceControl {
-        let voice = VoiceControl(whisper:worker,labelWorker:labels,preferences:defaults,currentEditor:{ nil }) { _,_ in
-            preconditionFailure("Partials must never execute actions")
+        let voice = VoiceControl(whisper:worker,labelWorker:labels,preferences:defaults,currentEditor:{ nil }) { cmd,_ in
+            preconditionFailure("Partials must never execute actions (got: \(cmd))")
         }
         voice.setDesktopHints(true)
         voice.setVocabulary("MacTop, Forge Research, Apple Neural Engine")
@@ -234,9 +234,109 @@ struct WhisperStreamingChecks {
             precondition(voice.phase == .listening && voice.voiceSession && !voice.showRunButton)
         }
 
-        print("Streaming partial display, read-only prep, cancellation and safety gating passed")
+        // 5. Push-to-Command background streaming: duplicate, unreliable update, pause while held,
+        //    release submission, late partial after release, and explicit cancellation.
+        do {
+            let script = Script()
+            let voice = makeVoice(script, nil, defaults)
+            var presentations = [VoiceControl.ReplyPresentation]()
+            var hideCount = 0
+            var turns = [String]()
+            var prepared = [String]()
+            voice.isPanelVisible = { false }
+            voice.presentReply = { presentations.append($0) }
+            voice.hideReply = { hideCount += 1 }
+            voice.partialPrepare = { prepared.append($0) }
+            voice.textEntryTurn = { text, _ in
+                precondition(!voice.pushToTalkHolding, "Must never execute while Push-to-Command key is held")
+                turns.append(text)
+                return "Printed doc"
+            }
 
-        // 5. Optional live Core AI streaming check on a multi-second synthetic utterance.
+            let stream = VoiceLevel(collectAudio: true, maxSeconds: 24)
+            voice.simulatePushToTalkDown(stream)
+            precondition(voice.pushToTalkBackground && voice.pushToTalkHolding)
+            precondition(presentations.count == 1 && presentations[0].phase == .listening)
+            precondition(hideCount == 0, "PTT start must not hide bubble")
+            let turnID = presentations[0].turnID
+
+            // First reliable partial -> no hideReply!
+            add(stream, sound: 0.50, quiet: 0)
+            script.next("print")
+            voice.simulateTimer()
+            try await wait { voice.transcript == "print" }
+            precondition(hideCount == 0, "first reliable PTT partial must never call hideReply")
+            precondition(presentations.last?.text == "print" && presentations.last?.phase == .listening && presentations.last?.turnID == turnID)
+
+            // Duplicate reliable partial -> deduplicated visually, no extra presentation.
+            let countBeforeDup = presentations.count
+            add(stream, sound: 0.46, quiet: 0)
+            script.next("print")
+            voice.simulateTimer()
+            try await wait { script.callCount == 2 }
+            try await Task.sleep(for: .milliseconds(30))
+            precondition(presentations.count == countBeforeDup, "duplicate partial must not emit redundant bubble update")
+
+            // Unreliable partial -> ignored, last reliable text stays visible.
+            add(stream, sound: 0.46, quiet: 0)
+            script.next("uh", confidence: 0.20, silence: 0.80)
+            voice.simulateTimer()
+            try await wait { script.callCount == 3 }
+            try await Task.sleep(for: .milliseconds(30))
+            precondition(presentations.last?.text == "print", "unreliable partial must keep last reliable text")
+
+            // Correction + pause while still held -> zero execution while held!
+            add(stream, sound: 0.46, quiet: 0)
+            script.next("print this dock")
+            voice.simulateTimer()
+            try await wait { voice.transcript == "print this dock" }
+            add(stream, sound: 0.46, quiet: 0)
+            script.next("print this doc")
+            voice.simulateTimer()
+            try await wait { voice.transcript == "print this doc" }
+            precondition(presentations.last?.text == "print this doc")
+            try await wait { prepared.contains("print this") }
+
+            add(stream, sound: 0, quiet: 1.50)
+            voice.simulateTimer()
+            try await Task.sleep(for: .milliseconds(60))
+            precondition(turns.isEmpty && voice.phase == .listening && voice.pushToTalkHolding,
+                         "pause while held must never execute")
+
+            // Start a slow partial, then release before it finishes -> partial cancelled, final runs once.
+            add(stream, sound: 0.46, quiet: 0)
+            script.next("print this stale late partial", delayMs: 250)
+            voice.simulateTimer()
+            try await wait { script.callCount == 6 }
+
+            script.next("print this doc", delayMs: 20)
+            voice.pushToTalkUp()
+            try await wait { turns.count == 1 && !voice.pushToTalkBackground && voice.phase == .idle }
+            try await Task.sleep(for: .milliseconds(300))
+            precondition(turns == ["print this doc"], "valid released command must execute exactly once")
+            precondition(script.cancelCount >= 1, "in-flight partial must be cancelled on release")
+            precondition(hideCount == 0, "full PTT flow must have zero hideReply calls (got \(hideCount))")
+            precondition(presentations.contains { $0.phase == .processing && $0.turnID == turnID },
+                         "release must carry turnID into processing phase")
+            precondition(presentations.last?.phase == .reply && presentations.last?.text == "Printed doc" && presentations.last?.turnID == turnID,
+                         "final reply must carry the same turnID")
+
+            // Explicit cancellation while holding PTT hides cleanly and never executes.
+            let stream2 = VoiceLevel(collectAudio: true, maxSeconds: 24)
+            voice.simulatePushToTalkDown(stream2)
+            add(stream2, sound: 0.50, quiet: 0)
+            script.next("open safari")
+            voice.simulateTimer()
+            try await wait { voice.transcript == "open safari" }
+            let hidesBeforeCancel = hideCount
+            voice.cancel()
+            precondition(hideCount > hidesBeforeCancel && !voice.pushToTalkHolding && voice.phase == .idle && turns.count == 1,
+                         "explicit cancel must hide bubble and never execute")
+        }
+
+        print("Streaming partial display, PTT single-bubble flow, read-only prep, cancellation and safety gating passed")
+
+        // 6. Optional live Core AI streaming check on a multi-second synthetic utterance.
         if CommandLine.arguments.count == 4 {
             let args = CommandLine.arguments.map { URL(fileURLWithPath:$0) }
             let worker = SpeechWorker(.init(executable:args[1],arguments:[args[2].path],labelsOnly:false))

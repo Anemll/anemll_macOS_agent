@@ -2,6 +2,14 @@
 
 All notable changes to AnemllAgentHost are documented here.
 
+## 0.5.3 - 2026-12-27 (Build 75)
+
+### Added & Improved
+
+- **Flicker-Free Push-to-Command (`⌥Z`) Single Speech Bubble** — retains one persistent `ReplyBubble` across listening, live Whisper partials, release/processing, confirmation, and final reply with zero intermediate order-outs or nil views; reserves space for native red mic / spinning progress indicators and `×`; grows monotonically during listening (no shrink jitter on Whisper corrections) and expands upward cleanly around the bottom-center anchor; separates revision-guarded `ReplyLifetime` expiry from rendering; proven with AppKit ordering/layout tests in `CommandPanelChecks` and streaming lifecycle tests in `WhisperStreamingChecks`.
+- **Qwen Website-vs-App Fallback Parity** — Qwen 35B now routes `"open <website/service>"` cleanly to `open_url` when no matching Mac app is installed (never stretching short site names like `"X"` into unrelated installed apps like `Xcode`).
+- **Remote-Aware & Scoped Outdated Forge Guard** — only alerts when a pre-`0.2.6` Forge is actively running or is the resolved launch bundle, and stays hidden while connected to a Remote / Custom API planner.
+
 ## 0.5.2 - 2026-12-27 (Build 74)
 
 ### Added

@@ -86,7 +86,7 @@ struct CommandPanelChecks {
             snapshot("complete")
             check(panel.isVisible && voice.outcome == .success && voice.transcript.isEmpty &&
                   voice.phase == .idle && !panel.isKeyWindow,"stay open, muted, without taking app focus")
-            check(panel.reply.isVisible && panel.reply.ignoresMouseEvents && !panel.reply.isKeyWindow,"reply is separate")
+            check(panel.reply.isVisible && !panel.reply.isKeyWindow,"reply is separate")
             await wait(1650)
             check(panel.isVisible && !panel.reply.isVisible,"only the reply expires")
             voice.edit("What is the capital of France?")
@@ -221,6 +221,124 @@ struct CommandPanelChecks {
             check(voice.tabChoice == nil && switches == 1, "cancelled inverse executed")
             voice.dismiss()
             check(!panel.isVisible && !panel.reply.isVisible,"explicit dismissal")
+
+            // Push-to-Command single-bubble presentation check:
+            // Replay listening -> "print" -> "print" -> "print this dock" -> "print this doc"
+            // -> two-line request -> processing -> result -> expiry.
+            do {
+                let pttTurn = UUID()
+                let bubble = panel.reply
+                bubble.appearance = NSAppearance(named: .darkAqua)
+                bubble.hide()
+                bubble.resetDiagnostics()
+                let initialLabel = bubble.textLabel
+                let initialBG = bubble.contentView
+                check(initialBG != nil, "bubble retains persistent background view")
+
+                bubble.show("Hold ⌥Z · Listening…", on: NSScreen.main, phase: .listening, turnID: pttTurn, untilAnswered: true)
+                check(bubble.isVisible && !bubble.isKeyWindow && !panel.isVisible, "PTT listening shown without panel or focus")
+                check(bubble.orderFrontCount == 1 && bubble.orderOutCount == 0 && bubble.nilContentViewCount == 0,
+                      "PTT first show counts: front=\(bubble.orderFrontCount) out=\(bubble.orderOutCount) nil=\(bubble.nilContentViewCount)")
+                check(bubble.announcementCount == 0, "listening must not announce")
+                let initialMinY = bubble.frame.minY
+
+                bubble.show("print", on: NSScreen.main, phase: .listening, turnID: pttTurn, untilAnswered: true)
+                let afterFirstWordUpdates = bubble.layoutUpdateCount
+                bubble.show("print", on: NSScreen.main, phase: .listening, turnID: pttTurn, untilAnswered: true)
+                check(bubble.layoutUpdateCount == afterFirstWordUpdates,
+                      "duplicate partial must skip redundant repaint (\(bubble.layoutUpdateCount) vs \(afterFirstWordUpdates))")
+
+                bubble.show("print this dock", on: NSScreen.main, phase: .listening, turnID: pttTurn, untilAnswered: true)
+                let frameAfterDock = bubble.frame
+                bubble.show("print this doc", on: NSScreen.main, phase: .listening, turnID: pttTurn, untilAnswered: true)
+                check(bubble.frame.width >= frameAfterDock.width && bubble.frame.height >= frameAfterDock.height,
+                      "listening corrections must not shrink bubble: \(bubble.frame.size) vs \(frameAfterDock.size)")
+                check(bubble.textLabel.stringValue == "print this doc", "whole hypothesis replaced on correction")
+
+                let twoLine = "print this document as a PDF and save it directly into my Downloads folder on this Mac right now"
+                bubble.show(twoLine, on: NSScreen.main, phase: .listening, turnID: pttTurn, untilAnswered: true)
+                check(bubble.frame.height > frameAfterDock.height, "two-line transcript expands bubble height")
+                check(abs(bubble.frame.minY - initialMinY) <= 1, "default bubble expands upward around bottom center")
+                check(bubble.textLabel.frame.maxX <= bubble.frame.width - 30, "label clears trailing close button")
+                let measuredTwoLine = bubble.textLabel.cell!.cellSize(forBounds: NSRect(x: 0, y: 0, width: bubble.textLabel.preferredMaxLayoutWidth, height: 10000))
+                check(bubble.textLabel.frame.height >= ceil(measuredTwoLine.height), "two-line text is not vertically clipped")
+                let peakFrame = bubble.frame
+
+                bubble.show("\(twoLine)…", on: NSScreen.main, phase: .processing, turnID: pttTurn, untilAnswered: true)
+                check(bubble.frame.width >= peakFrame.width && bubble.frame.height >= peakFrame.height,
+                      "processing preserves turn peak size")
+                check(bubble.announcementCount == 0, "processing must not announce")
+
+                bubble.show("Saved PDF", on: NSScreen.main, phase: .reply, turnID: pttTurn, untilAnswered: false)
+                check(bubble.isVisible && bubble.textLabel.stringValue == "Saved PDF", "final reply rendered in place")
+                check(bubble.frame.width < peakFrame.width, "final reply settles once to natural width")
+                check(bubble.orderFrontCount == 1 && bubble.orderOutCount == 0 && bubble.nilContentViewCount == 0,
+                      "zero intermediate order-outs or nil views across full PTT lifecycle: front=\(bubble.orderFrontCount) out=\(bubble.orderOutCount) nil=\(bubble.nilContentViewCount)")
+                check(bubble.textLabel === initialLabel && bubble.contentView === initialBG,
+                      "label and background view identity remained stable")
+                check(bubble.announcementCount == 1, "final reply announced once (\(bubble.announcementCount))")
+                check(!bubble.isKeyWindow && !panel.isKeyWindow, "focus never changed during PTT bubble lifecycle")
+
+                // Confirmation replacing a finished result cancels its expiry timer and binds only current handlers.
+                var firstApprove = 0
+                var secondApprove = 0
+                var secondCancel = 0
+                bubble.show(
+                    "Quit Safari? Say yes or no.",
+                    on: NSScreen.main,
+                    phase: .confirmation,
+                    turnID: UUID(),
+                    untilAnswered: true,
+                    confirmActions: .init(
+                        primaryTitle: "Yes", secondaryTitle: nil, cancelTitle: "No",
+                        listeningText: "🎙 Listening…", primaryIsGreen: true, cancelIsRed: false,
+                        onPrimary: { firstApprove += 1 }, onSecondary: nil, onCancel: {}
+                    )
+                )
+                bubble.show(
+                    "Delete file? Say yes or no.",
+                    on: NSScreen.main,
+                    phase: .confirmation,
+                    turnID: UUID(),
+                    untilAnswered: true,
+                    confirmActions: .init(
+                        primaryTitle: "Yes", secondaryTitle: nil, cancelTitle: "No",
+                        listeningText: "🎙 Listening…", primaryIsGreen: true, cancelIsRed: false,
+                        onPrimary: { secondApprove += 1 }, onSecondary: nil, onCancel: { secondCancel += 1 }
+                    )
+                )
+                @MainActor func findButton(_ id: String, in root: NSView?) -> NSButton? {
+                    guard let root else { return nil }
+                    if let btn = root as? NSButton, btn.accessibilityIdentifier() == id { return btn }
+                    for child in root.subviews { if let hit = findButton(id, in: child) { return hit } }
+                    return nil
+                }
+                guard let yesBtn = findButton("ANEMLL.replyYes", in: bubble.contentView),
+                      let noBtn = findButton("ANEMLL.replyNo", in: bubble.contentView) else {
+                    print("FAILED missing confirm buttons"); voice.shutdown(); exit(1)
+                }
+                yesBtn.performClick(nil)
+                noBtn.performClick(nil)
+                check(firstApprove == 0 && secondApprove == 1 && secondCancel == 1,
+                      "only current confirm buttons fire (first=\(firstApprove) second=\(secondApprove) cancel=\(secondCancel))")
+
+                // New turn racing an old short-lived reply timer must NOT be dismissed by the old timer.
+                bubble.show("Old result", on: NSScreen.main, phase: .reply, turnID: UUID(), untilAnswered: false)
+                await wait(3500)
+                let racingTurn = UUID()
+                bubble.show("New listening turn", on: NSScreen.main, phase: .listening, turnID: racingTurn, untilAnswered: true)
+                await wait(1200)
+                check(bubble.isVisible && bubble.textLabel.stringValue == "New listening turn",
+                      "stale reply timer must not dismiss new turn")
+                check(bubble.orderFrontCount == 1 && bubble.orderOutCount == 0,
+                      "still zero order-outs through confirmation and racing turn")
+
+                // Eventual dismissal of an ordinary finished reply happens once.
+                bubble.show("Done", on: NSScreen.main, phase: .reply, turnID: racingTurn, untilAnswered: false)
+                await wait(4500)
+                check(!bubble.isVisible && bubble.orderOutCount == 1,
+                      "finished reply dismissed once (visible=\(bubble.isVisible) out=\(bubble.orderOutCount))")
+            }
             if CommandLine.arguments.contains("--qwen-live") || CommandLine.arguments.contains("--qwen-local") {
                 // Production panel and SSH. Only the speech callback, labels
                 // and action sink are fixtures. No real microphone or input.

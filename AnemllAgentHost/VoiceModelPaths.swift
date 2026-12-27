@@ -1,7 +1,95 @@
 #if canImport(AppKit)
 import AppKit
 #endif
+import Combine
+import Darwin
 import Foundation
+
+/// Lightweight Apple Silicon chip detection for safe Core AI compute-unit defaults.
+enum CoreAIHardware {
+    static let cpuBrand: String = {
+        var size = 0
+        guard sysctlbyname("machdep.cpu.brand_string", nil, &size, nil, 0) == 0, size > 1 else { return "" }
+        var buf = [CChar](repeating: 0, count: size)
+        guard sysctlbyname("machdep.cpu.brand_string", &buf, &size, nil, 0) == 0 else { return "" }
+        return String(cString: buf)
+    }()
+
+    /// Apple M1 / M1 Pro / M1 Max / M1 Ultra (H13G/H13C ANE).
+    static var isAppleM1Family: Bool {
+        cpuBrand.contains("Apple M1")
+    }
+}
+
+/// Tracks in-process Core AI model loads so first-run ANE cache compilation (>2 s)
+/// is clearly surfaced in the UI instead of appearing frozen.
+@MainActor
+final class CoreAIWarmupMonitor: ObservableObject {
+    static let shared = CoreAIWarmupMonitor()
+
+    @Published private(set) var activeModel: String?
+    @Published private(set) var elapsedSeconds: Int = 0
+
+    private var activeLoads: [UUID: (name: String, started: Date)] = [:]
+    private var tickTask: Task<Void, Never>?
+
+    var isCompilingCache: Bool {
+        activeModel != nil && elapsedSeconds >= 2
+    }
+
+    var statusLabel: String? {
+        guard let model = activeModel, elapsedSeconds >= 2 else { return nil }
+        return "Compiling \(model) cache… (\(elapsedSeconds)s)"
+    }
+
+    nonisolated static func begin(_ modelName: String) -> UUID {
+        let token = UUID()
+        let started = Date()
+        Task { @MainActor in
+            CoreAIWarmupMonitor.shared.registerLoad(token: token, name: modelName, started: started)
+        }
+        return token
+    }
+
+    nonisolated static func end(_ token: UUID) {
+        Task { @MainActor in
+            CoreAIWarmupMonitor.shared.finishLoad(token: token)
+        }
+    }
+
+    private func registerLoad(token: UUID, name: String, started: Date) {
+        activeLoads[token] = (name, started)
+        refreshPublished()
+        if tickTask == nil {
+            tickTask = Task { @MainActor [weak self] in
+                while let self, !self.activeLoads.isEmpty, !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(1))
+                    self.refreshPublished()
+                }
+                self?.tickTask = nil
+            }
+        }
+    }
+
+    private func finishLoad(token: UUID) {
+        activeLoads.removeValue(forKey: token)
+        refreshPublished()
+        if activeLoads.isEmpty {
+            tickTask?.cancel()
+            tickTask = nil
+        }
+    }
+
+    private func refreshPublished() {
+        guard let oldest = activeLoads.values.min(by: { $0.started < $1.started }) else {
+            activeModel = nil
+            elapsedSeconds = 0
+            return
+        }
+        activeModel = oldest.name
+        elapsedSeconds = max(0, Int(Date().timeIntervalSince(oldest.started)))
+    }
+}
 
 /// Unified on-disk model path resolver for all Core AI models and Managed ANEMLL Forge.
 /// Checks `~/Library/Application Support/AnemllAgentHost/Models/<name>` first (the

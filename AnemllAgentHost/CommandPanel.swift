@@ -48,61 +48,15 @@ final class CommandPanel: NSPanel {
         voice.isPanelVisible = { [weak self] in self?.isVisible ?? false }
         voice.showReply = { [weak self] text in
             guard let self, isVisible || voice.pushToTalkBackground || voice.isAutoScrolling else { return }
-            let guidedNotice: ReplyBubble.GuidedNotice? = (voice.awaitingAnswer && voice.guidedMode) ? .init(
-                onTurnOff: { [weak self] in
-                    self?.voice.setGuidedMode(false)
-                },
-                onOpenSettings: { [weak self] in
-                    self?.voice.openSettingsPopover?()
-                }
-            ) : nil
-            let confirmActions: ReplyBubble.ConfirmActions?
-            if voice.awaitingAnswer {
-                confirmActions = .init(
-                    primaryTitle: voice.pendingOptionCount == 2 ? "1st" : "Yes",
-                    secondaryTitle: voice.pendingOptionCount == 2 ? "2nd" : nil,
-                    cancelTitle: voice.pendingOptionCount == 2 ? "Cancel" : "No",
-                    listeningText: (voice.voiceSession || voice.listeningForPendingAnswer) ? "🎙 Listening…" : nil,
-                    primaryIsGreen: true,
-                    cancelIsRed: false,
-                    onPrimary: { [weak self] in
-                        guard let self else { return }
-                        if self.voice.pendingOptionCount == 2 {
-                            self.voice.answerPending(optionIndex: 0)
-                        } else {
-                            self.voice.answerPending(approve: true)
-                        }
-                    },
-                    onSecondary: voice.pendingOptionCount == 2 ? { [weak self] in
-                        self?.voice.answerPending(optionIndex: 1)
-                    } : nil,
-                    onCancel: { [weak self] in
-                        self?.voice.answerPending(approve: false)
-                    }
-                )
-            } else if voice.isAutoScrolling {
-                confirmActions = .init(
-                    primaryTitle: "Slower",
-                    secondaryTitle: "Faster",
-                    cancelTitle: "Stop",
-                    listeningText: (voice.voiceSession || voice.autoScrollListening) ? "🎙 Say “stop”" : "Esc to stop",
-                    primaryIsGreen: false,
-                    cancelIsRed: true,
-                    onPrimary: { [weak self] in
-                        _ = self?.voice.adjustAutoScroll(action: "slower")
-                    },
-                    onSecondary: { [weak self] in
-                        _ = self?.voice.adjustAutoScroll(action: "faster")
-                    },
-                    onCancel: { [weak self] in
-                        self?.voice.stopAutoScroll(reason: "Stopped scrolling.")
-                    }
-                )
-            } else {
-                confirmActions = nil
-            }
-            let stayUp = voice.awaitingAnswer || voice.isAutoScrolling || voice.pushToTalkHolding || voice.phase == .finishing || voice.phase == .interpreting
-            reply.show(text, on: screen ?? NSScreen.main, untilAnswered: stayUp, guidedNotice: guidedNotice, confirmActions: confirmActions)
+            self.presentReplyBubble(text: text, phase: self.inferredReplyPhase(), turnID: self.voice.replyTurnID)
+        }
+        voice.presentReply = { [weak self] presentation in
+            guard let self, isVisible || voice.pushToTalkBackground || voice.isAutoScrolling else { return }
+            self.presentReplyBubble(
+                text: presentation.text,
+                phase: Self.bubblePhase(for: presentation.phase),
+                turnID: presentation.turnID
+            )
         }
         voice.hideReply = { [weak self] in self?.reply.hide() }
         voice.releasePanelFocus = { [weak self] in
@@ -110,6 +64,98 @@ final class CommandPanel: NSPanel {
             self.orderOut(nil)
             self.orderFrontRegardless()
         }
+    }
+
+    private static func bubblePhase(for phase: VoiceControl.ReplyPhase) -> ReplyBubble.Phase {
+        switch phase {
+        case .listening: return .listening
+        case .processing: return .processing
+        case .reply: return .reply
+        case .confirmation: return .confirmation
+        case .autoScroll: return .autoScroll
+        }
+    }
+
+    private func inferredReplyPhase() -> ReplyBubble.Phase {
+        if voice.awaitingAnswer { return .confirmation }
+        if voice.isAutoScrolling { return .autoScroll }
+        if voice.pushToTalkHolding { return .listening }
+        if voice.phase == .finishing || voice.phase == .interpreting { return .processing }
+        return .reply
+    }
+
+    private func presentReplyBubble(text: String, phase: ReplyBubble.Phase, turnID: UUID) {
+        let effectivePhase: ReplyBubble.Phase
+        if voice.awaitingAnswer {
+            effectivePhase = .confirmation
+        } else if voice.isAutoScrolling && phase != .listening && phase != .processing {
+            effectivePhase = .autoScroll
+        } else {
+            effectivePhase = phase
+        }
+        let guidedNotice: ReplyBubble.GuidedNotice? = (effectivePhase == .confirmation && voice.guidedMode) ? .init(
+            onTurnOff: { [weak self] in
+                self?.voice.setGuidedMode(false)
+            },
+            onOpenSettings: { [weak self] in
+                self?.voice.openSettingsPopover?()
+            }
+        ) : nil
+        let confirmActions: ReplyBubble.ConfirmActions?
+        if effectivePhase == .confirmation {
+            confirmActions = .init(
+                primaryTitle: voice.pendingOptionCount == 2 ? "1st" : "Yes",
+                secondaryTitle: voice.pendingOptionCount == 2 ? "2nd" : nil,
+                cancelTitle: voice.pendingOptionCount == 2 ? "Cancel" : "No",
+                listeningText: (voice.voiceSession || voice.listeningForPendingAnswer) ? "🎙 Listening…" : nil,
+                primaryIsGreen: true,
+                cancelIsRed: false,
+                onPrimary: { [weak self] in
+                    guard let self else { return }
+                    if self.voice.pendingOptionCount == 2 {
+                        self.voice.answerPending(optionIndex: 0)
+                    } else {
+                        self.voice.answerPending(approve: true)
+                    }
+                },
+                onSecondary: voice.pendingOptionCount == 2 ? { [weak self] in
+                    self?.voice.answerPending(optionIndex: 1)
+                } : nil,
+                onCancel: { [weak self] in
+                    self?.voice.answerPending(approve: false)
+                }
+            )
+        } else if effectivePhase == .autoScroll {
+            confirmActions = .init(
+                primaryTitle: "Slower",
+                secondaryTitle: "Faster",
+                cancelTitle: "Stop",
+                listeningText: (voice.voiceSession || voice.autoScrollListening) ? "🎙 Say “stop”" : "Esc to stop",
+                primaryIsGreen: false,
+                cancelIsRed: true,
+                onPrimary: { [weak self] in
+                    _ = self?.voice.adjustAutoScroll(action: "slower")
+                },
+                onSecondary: { [weak self] in
+                    _ = self?.voice.adjustAutoScroll(action: "faster")
+                },
+                onCancel: { [weak self] in
+                    self?.voice.stopAutoScroll(reason: "Stopped scrolling.")
+                }
+            )
+        } else {
+            confirmActions = nil
+        }
+        let stayUp = effectivePhase != .reply
+        reply.show(
+            text,
+            on: screen ?? NSScreen.main,
+            phase: effectivePhase,
+            turnID: turnID,
+            untilAnswered: stayUp,
+            guidedNotice: guidedNotice,
+            confirmActions: confirmActions
+        )
     }
 
     func present(makeKey shouldMakeKey: Bool = true) {
@@ -797,6 +843,14 @@ private final class BubbleCloseButton: NSButton {
 
 @MainActor
 final class ReplyBubble: NSPanel {
+    enum Phase: Equatable {
+        case listening
+        case processing
+        case reply
+        case confirmation
+        case autoScroll
+    }
+
     struct GuidedNotice {
         let onTurnOff: () -> Void
         let onOpenSettings: () -> Void
@@ -814,19 +868,102 @@ final class ReplyBubble: NSPanel {
         let onCancel: () -> Void
     }
 
-    private var timer: Task<Void,Never>?
+    private struct ConfirmKey: Equatable {
+        let primaryTitle: String
+        let secondaryTitle: String?
+        let cancelTitle: String
+        let listeningText: String?
+        let primaryIsGreen: Bool
+        let cancelIsRed: Bool
+
+        init(_ actions: ConfirmActions) {
+            primaryTitle = actions.primaryTitle
+            secondaryTitle = actions.secondaryTitle
+            cancelTitle = actions.cancelTitle
+            listeningText = actions.listeningText
+            primaryIsGreen = actions.primaryIsGreen
+            cancelIsRed = actions.cancelIsRed
+        }
+    }
+
+    private struct DisplayKey: Equatable {
+        let text: String
+        let phase: Phase
+        let turnID: UUID
+        let light: Bool
+        let hasGuidedNotice: Bool
+        let confirmKey: ConfirmKey?
+        let screenID: Int?
+    }
+
+    private var timer: Task<Void, Never>?
+    private var presentationRevision: UInt64 = 0
     private var activeGuidedNotice: GuidedNotice?
     private var activeConfirmActions: ConfirmActions?
     private weak var guidedLabel: NSTextField?
     private weak var guidedTurnOffButton: NSButton?
     private let preferences: UserDefaults
     private static let placementKey = "ReplyBubblePlacement"
+
+    // Persistent view hierarchy retained across updates to avoid flicker / nil-view frames.
+    private let backgroundView: BubbleBackground
+    private let label: NSTextField
+    private let leadingIconView: NSImageView
+    private let spinnerView: NSProgressIndicator
+    private let closeButton: BubbleCloseButton
+    private let footerContainer: NSView
+
+    private var lastDisplayKey: DisplayKey?
+    private var activeScreenRef: NSScreen?
+    private var peakTurnID: UUID?
+    private var peakTextWidth: CGFloat = 0
+    private var peakTextHeight: CGFloat = 0
+
+    // Diagnostics for AppKit regression tests (counts real window ordering / content swaps).
+    private(set) var orderFrontCount = 0
+    private(set) var orderOutCount = 0
+    private(set) var nilContentViewCount = 0
+    private(set) var layoutUpdateCount = 0
+    private(set) var announcementCount = 0
+    var textLabel: NSTextField { label }
+
+    func resetDiagnostics() {
+        orderFrontCount = 0
+        orderOutCount = 0
+        nilContentViewCount = 0
+        layoutUpdateCount = 0
+        announcementCount = 0
+    }
+
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 
+    override var contentView: NSView? {
+        didSet {
+            if contentView == nil { nilContentViewCount += 1 }
+        }
+    }
+
+    override func orderFrontRegardless() {
+        orderFrontCount += 1
+        super.orderFrontRegardless()
+    }
+
+    override func orderOut(_ sender: Any?) {
+        orderOutCount += 1
+        super.orderOut(sender)
+    }
+
     init(preferences: UserDefaults = .standard) {
         self.preferences = preferences
-        super.init(contentRect:.zero,styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
+        self.backgroundView = BubbleBackground(frame: .zero)
+        self.label = NSTextField(wrappingLabelWithString: "")
+        self.leadingIconView = NSImageView(frame: .zero)
+        self.spinnerView = NSProgressIndicator(frame: .zero)
+        self.closeButton = BubbleCloseButton(frame: .zero)
+        self.footerContainer = NSView(frame: .zero)
+
+        super.init(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         identifier = NSUserInterfaceItemIdentifier("ANEMLL.reply")
         isOpaque = false
         backgroundColor = .clear
@@ -836,21 +973,96 @@ final class ReplyBubble: NSPanel {
         ignoresMouseEvents = false
         isMovableByWindowBackground = false
         level = .floating
-        collectionBehavior = [.canJoinAllSpaces,.fullScreenAuxiliary,.transient,.ignoresCycle]
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
         // Keep visible to macOS Screen Sharing & screen recordings on macOS 15+;
         // ScreenCaptureBackend already excludes our PID via SCContentFilter.
         if #unavailable(macOS 15) { sharingType = .none }
+
+        backgroundView.toolTip = "Drag anywhere to move · Double-click to reset position"
+
+        // Keep label as subviews[0] for stable identity and test compatibility.
+        label.font = .systemFont(ofSize: 19, weight: .medium)
+        label.alignment = .center
+        label.maximumNumberOfLines = 0
+        label.lineBreakMode = .byWordWrapping
+        label.setAccessibilityIdentifier("ANEMLL.replyText")
+        backgroundView.addSubview(label)
+
+        leadingIconView.imageScaling = .scaleProportionallyDown
+        leadingIconView.isHidden = true
+        leadingIconView.setAccessibilityIdentifier("ANEMLL.replyIcon")
+        backgroundView.addSubview(leadingIconView)
+
+        spinnerView.style = .spinning
+        spinnerView.controlSize = .small
+        spinnerView.isDisplayedWhenStopped = false
+        spinnerView.isHidden = true
+        spinnerView.setAccessibilityIdentifier("ANEMLL.replySpinner")
+        backgroundView.addSubview(spinnerView)
+
+        closeButton.isBordered = false
+        closeButton.bezelStyle = .inline
+        closeButton.wantsLayer = true
+        closeButton.layer?.cornerRadius = 11
+        closeButton.toolTip = "Close (or double-click bubble to reset position)"
+        closeButton.setAccessibilityIdentifier("ANEMLL.replyClose")
+        closeButton.setAccessibilityLabel("Close reply")
+        closeButton.target = self
+        closeButton.action = #selector(closeClicked)
+        if let sym = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Close")?
+            .withSymbolConfiguration(.init(pointSize: 10, weight: .bold)) {
+            closeButton.image = sym
+        } else {
+            closeButton.title = "×"
+        }
+        backgroundView.addSubview(closeButton)
+
+        backgroundView.addSubview(footerContainer)
+
+        backgroundView.onDrag = { [weak self] origin, pointer in
+            guard let self else { return }
+            let fallback = self.screen ?? self.activeScreenRef ?? NSScreen.main
+            guard let targetScreen = NSScreen.screens.first(where: { $0.frame.contains(pointer) }) ?? fallback else { return }
+            self.setFrame(self.clampedFrame(origin: origin, size: self.frame.size, on: targetScreen), display: true)
+        }
+        backgroundView.onDragEnd = { [weak self] in
+            self?.savePlacement()
+        }
+        backgroundView.onReset = { [weak self] in
+            guard let self else { return }
+            self.preferences.removeObject(forKey: Self.placementKey)
+            guard let resetScreen = self.screen ?? self.activeScreenRef ?? NSScreen.main else { return }
+            self.setFrame(self.targetFrame(size: self.frame.size, on: resetScreen), display: true)
+        }
+
+        contentView = backgroundView
     }
 
     func hide() {
+        presentationRevision &+= 1
         timer?.cancel()
         timer = nil
         activeGuidedNotice = nil
         activeConfirmActions = nil
         guidedLabel = nil
         guidedTurnOffButton = nil
-        orderOut(nil)
-        contentView = nil
+        lastDisplayKey = nil
+        peakTurnID = nil
+        peakTextWidth = 0
+        peakTextHeight = 0
+        spinnerView.stopAnimation(nil)
+        spinnerView.isHidden = true
+        leadingIconView.isHidden = true
+        clearFooter()
+        if isVisible {
+            orderOut(nil)
+        }
+    }
+
+    private func clearFooter() {
+        for sub in footerContainer.subviews { sub.removeFromSuperview() }
+        guidedLabel = nil
+        guidedTurnOffButton = nil
     }
 
     private func clampedFrame(origin: NSPoint, size: NSSize, on screen: NSScreen) -> NSRect {
@@ -885,7 +1097,7 @@ final class ReplyBubble: NSPanel {
     }
 
     private func savePlacement() {
-        guard let currentScreen = screen ?? NSScreen.main else { return }
+        guard let currentScreen = screen ?? activeScreenRef ?? NSScreen.main else { return }
         let area = currentScreen.visibleFrame
         guard area.width > 1, area.height > 1 else { return }
         let rx = Double((frame.midX - area.minX) / area.width)
@@ -925,84 +1137,241 @@ final class ReplyBubble: NSPanel {
         activeGuidedNotice?.onOpenSettings()
     }
 
-    func show(_ text: String, on screen: NSScreen?, untilAnswered: Bool = false,
-              guidedNotice: GuidedNotice? = nil, confirmActions: ConfirmActions? = nil) {
-        hide()
+    func show(_ text: String, on screen: NSScreen?, phase: Phase = .reply, turnID: UUID = UUID(),
+              untilAnswered: Bool = false, guidedNotice: GuidedNotice? = nil, confirmActions: ConfirmActions? = nil) {
+        guard let activeScreen = screen ?? self.screen ?? NSScreen.main else { return }
+        activeScreenRef = activeScreen
+
+        // Cancel any prior expiry timer and advance revision so stale tasks can never dismiss this presentation.
+        presentationRevision &+= 1
+        let revision = presentationRevision
+        timer?.cancel()
+        timer = nil
+
+        // Always rebind action closures synchronously (clears obsolete handlers even if text matches).
         activeGuidedNotice = guidedNotice
         activeConfirmActions = confirmActions
-        guard let activeScreen = screen ?? NSScreen.main else { return }
-        let region = activeScreen.visibleFrame
-        let maxWidth = min(600,region.width - 96)
-        let label = NSTextField(wrappingLabelWithString:text)
-        label.font = .systemFont(ofSize:19,weight:.medium)
-        label.alignment = .center
-        label.maximumNumberOfLines = 0
-        label.preferredMaxLayoutWidth = maxWidth
-        label.setAccessibilityIdentifier("ANEMLL.replyText")
-        let size = label.cell!.cellSize(forBounds:NSRect(x:0,y:0,width:maxWidth,height:10000))
-        let confirmHeight: CGFloat = confirmActions != nil ? 36 : 0
-        let guidedHeight: CGFloat = guidedNotice != nil ? 28 : 0
-        let footerHeight: CGFloat = confirmHeight + guidedHeight
-        let minWidth: CGFloat = guidedNotice != nil ? 410 : (confirmActions != nil ? 360 : 0)
-        let width = max(minWidth, min(maxWidth, ceil(size.width) + 4))
-        let height = max(24, ceil(size.height))
-        let bubbleSize = NSSize(width: width + 58, height: height + 18 + footerHeight)
-        let view = BubbleBackground(frame:NSRect(origin:.zero,size:bubbleSize))
-        view.toolTip = "Drag anywhere to move · Double-click to reset position"
-        label.frame = NSRect(x:24,y:9 + footerHeight,width:width,height:height)
-        view.addSubview(label)
 
-        // Top-right close ("X") button inside the bubble (non-activating click).
-        let closeSize: CGFloat = 22
-        let closeButton = BubbleCloseButton(frame: NSRect(
-            x: bubbleSize.width - closeSize - 8,
-            y: bubbleSize.height - closeSize - 7,
-            width: closeSize,
-            height: closeSize
-        ))
-        closeButton.isBordered = false
-        closeButton.bezelStyle = .inline
-        closeButton.wantsLayer = true
-        closeButton.layer?.cornerRadius = closeSize / 2
-        closeButton.toolTip = "Close (or double-click bubble to reset position)"
-        closeButton.setAccessibilityIdentifier("ANEMLL.replyClose")
-        closeButton.setAccessibilityLabel("Close reply")
-        closeButton.target = self
-        closeButton.action = #selector(closeClicked)
-        if let sym = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Close")?
-            .withSymbolConfiguration(.init(pointSize: 10, weight: .bold)) {
-            closeButton.image = sym
-        } else {
-            closeButton.title = "×"
+        let isLight = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        let nextKey = DisplayKey(
+            text: text,
+            phase: phase,
+            turnID: turnID,
+            light: isLight,
+            hasGuidedNotice: guidedNotice != nil,
+            confirmKey: confirmActions.map(ConfirmKey.init),
+            screenID: displayID(activeScreen)
+        )
+
+        let needsVisualUpdate = !isVisible || lastDisplayKey != nextKey
+        let shouldAnnounce = needsVisualUpdate && (phase == .reply || phase == .confirmation)
+
+        if needsVisualUpdate {
+            let previousPhase = lastDisplayKey?.phase
+            let previousLight = lastDisplayKey?.light
+            let previousConfirm = lastDisplayKey?.confirmKey
+            let previousGuided = lastDisplayKey?.hasGuidedNotice
+            lastDisplayKey = nextKey
+            layoutUpdateCount += 1
+
+            if contentView !== backgroundView {
+                contentView = backgroundView
+            }
+
+            let hasLeading = (phase == .listening || phase == .processing)
+            let leadingSpace: CGFloat = hasLeading ? 26 : 0
+            let leftPad: CGFloat = 24
+            let rightPad: CGFloat = 34
+            let region = activeScreen.visibleFrame
+            let maxTextWidth = max(120, min(600, region.width - 96 - leadingSpace))
+
+            label.stringValue = text
+            label.alignment = hasLeading ? .left : .center
+            label.preferredMaxLayoutWidth = maxTextWidth
+            let measured = label.cell!.cellSize(forBounds: NSRect(x: 0, y: 0, width: maxTextWidth, height: 10000))
+            let rawTextW = min(maxTextWidth, ceil(measured.width) + 4)
+            let rawTextH = max(24, ceil(measured.height))
+
+            let textW: CGFloat
+            let textH: CGFloat
+            switch phase {
+            case .listening:
+                if peakTurnID != turnID {
+                    peakTurnID = turnID
+                    peakTextWidth = 0
+                    peakTextHeight = 0
+                }
+                peakTextWidth = max(peakTextWidth, rawTextW)
+                peakTextHeight = max(peakTextHeight, rawTextH)
+                textW = peakTextWidth
+                textH = peakTextHeight
+            case .processing:
+                if peakTurnID == turnID {
+                    peakTextWidth = max(peakTextWidth, rawTextW)
+                    peakTextHeight = max(peakTextHeight, rawTextH)
+                } else {
+                    peakTurnID = turnID
+                    peakTextWidth = rawTextW
+                    peakTextHeight = rawTextH
+                }
+                textW = peakTextWidth
+                textH = peakTextHeight
+            case .reply, .confirmation, .autoScroll:
+                peakTurnID = nil
+                peakTextWidth = 0
+                peakTextHeight = 0
+                textW = rawTextW
+                textH = rawTextH
+            }
+
+            let confirmHeight: CGFloat = confirmActions != nil ? 36 : 0
+            let guidedHeight: CGFloat = guidedNotice != nil ? 28 : 0
+            let footerHeight: CGFloat = confirmHeight + guidedHeight
+            let minContentWidth: CGFloat = guidedNotice != nil ? 410 : (confirmActions != nil ? 360 : 0)
+            let contentW = max(minContentWidth, textW + leadingSpace)
+            let bubbleSize = NSSize(width: contentW + leftPad + rightPad, height: textH + 18 + footerHeight)
+
+            // Update appearance and indicator state in place.
+            if backgroundView.light != isLight {
+                backgroundView.light = isLight
+            }
+            label.textColor = isLight ? .black : .white
+            closeButton.contentTintColor = (isLight ? NSColor.black : NSColor.white).withAlphaComponent(0.75)
+            closeButton.layer?.backgroundColor = (isLight ? NSColor.black : NSColor.white).withAlphaComponent(0.12).cgColor
+
+            if phase == .listening {
+                spinnerView.stopAnimation(nil)
+                spinnerView.isHidden = true
+                if previousPhase != .listening || previousLight != isLight || leadingIconView.image == nil {
+                    let config = NSImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
+                        .applying(NSImage.SymbolConfiguration(paletteColors: [.systemRed]))
+                    let mic = NSImage(systemSymbolName: "mic.fill", accessibilityDescription: "Listening")?
+                        .withSymbolConfiguration(config)
+                    mic?.isTemplate = false
+                    leadingIconView.image = mic
+                }
+                leadingIconView.isHidden = false
+                leadingIconView.frame = NSRect(
+                    x: leftPad,
+                    y: 9 + footerHeight + round((textH - 18) / 2),
+                    width: 18,
+                    height: 18
+                )
+            } else if phase == .processing {
+                leadingIconView.isHidden = true
+                spinnerView.appearance = NSAppearance(named: isLight ? .aqua : .darkAqua)
+                spinnerView.frame = NSRect(
+                    x: leftPad,
+                    y: 9 + footerHeight + round((textH - 16) / 2),
+                    width: 16,
+                    height: 16
+                )
+                spinnerView.isHidden = false
+                spinnerView.startAnimation(nil)
+            } else {
+                leadingIconView.isHidden = true
+                spinnerView.stopAnimation(nil)
+                spinnerView.isHidden = true
+            }
+
+            let labelX = leftPad + leadingSpace
+            let labelW = contentW - leadingSpace
+            label.frame = NSRect(x: labelX, y: 9 + footerHeight, width: labelW, height: textH)
+
+            let closeSize: CGFloat = 22
+            closeButton.frame = NSRect(
+                x: bubbleSize.width - closeSize - 8,
+                y: bubbleSize.height - closeSize - 7,
+                width: closeSize,
+                height: closeSize
+            )
+
+            let footerChanged = previousConfirm != nextKey.confirmKey ||
+                previousGuided != nextKey.hasGuidedNotice ||
+                previousLight != isLight ||
+                footerContainer.frame.size != NSSize(width: bubbleSize.width, height: footerHeight)
+            footerContainer.frame = NSRect(x: 0, y: 0, width: bubbleSize.width, height: footerHeight)
+            if footerHeight == 0 {
+                clearFooter()
+            } else if footerChanged {
+                rebuildFooter(
+                    bubbleWidth: bubbleSize.width,
+                    guidedHeight: guidedHeight,
+                    isLight: isLight,
+                    confirmActions: confirmActions,
+                    guidedNotice: guidedNotice
+                )
+            }
+
+            let destinationFrame: NSRect
+            if backgroundView.isDragging {
+                let dragScreen = self.screen ?? activeScreen
+                destinationFrame = clampedFrame(origin: frame.origin, size: bubbleSize, on: dragScreen)
+            } else {
+                destinationFrame = targetFrame(size: bubbleSize, on: activeScreen)
+            }
+
+            backgroundView.frame = NSRect(origin: .zero, size: bubbleSize)
+            if frame != destinationFrame {
+                setFrame(destinationFrame, display: true)
+            }
+            backgroundView.needsDisplay = true
+
+            if !isVisible {
+                orderFrontRegardless()
+            }
+            invalidateShadow()
         }
-        view.addSubview(closeButton)
 
-        setFrame(targetFrame(size: bubbleSize, on: activeScreen), display: false)
-        // No screenshot for presentation. Use a contrasting rim and the
-        // system appearance even when capture permission is already granted.
-        view.light = effectiveAppearance.bestMatch(from:[.aqua,.darkAqua]) == .darkAqua
-        label.textColor = view.light ? .black : .white
-        closeButton.contentTintColor = (view.light ? NSColor.black : NSColor.white).withAlphaComponent(0.75)
-        closeButton.layer?.backgroundColor = (view.light ? NSColor.black : NSColor.white).withAlphaComponent(0.12).cgColor
+        if shouldAnnounce {
+            announcementCount += 1
+            NSAccessibility.post(element: label, notification: .announcementRequested, userInfo: [
+                .announcement: text, .priority: NSAccessibilityPriorityLevel.medium.rawValue
+            ])
+        }
+
+        // Separate expiry from rendering: only finished replies auto-dismiss via ReplyLifetime.
+        guard phase == .reply && !untilAnswered else { return }
+        timer = Task { [weak self] in
+            var lifetime = ReplyLifetime(text)
+            while lifetime.remaining > 0 {
+                do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return }
+                guard let self, self.presentationRevision == revision else { return }
+                let hoveringOrDragging = self.backgroundView.isDragging || self.frame.contains(NSEvent.mouseLocation)
+                lifetime.advance(0.1, hovering: hoveringOrDragging)
+            }
+            guard let self, self.presentationRevision == revision else { return }
+            self.hide()
+        }
+    }
+
+    private func rebuildFooter(
+        bubbleWidth: CGFloat,
+        guidedHeight: CGFloat,
+        isLight: Bool,
+        confirmActions: ConfirmActions?,
+        guidedNotice: GuidedNotice?
+    ) {
+        clearFooter()
+        let fg: NSColor = isLight ? .black : .white
 
         if let confirmActions {
             let rowY: CGFloat = 8 + guidedHeight
-            let fg: NSColor = view.light ? .black : .white
             let btnHeight: CGFloat = 26
             let gap: CGFloat = 8
             let primaryBG = confirmActions.primaryIsGreen
-                ? NSColor.systemGreen.withAlphaComponent(view.light ? 0.88 : 0.85)
-                : fg.withAlphaComponent(view.light ? 0.14 : 0.20)
+                ? NSColor.systemGreen.withAlphaComponent(isLight ? 0.88 : 0.85)
+                : fg.withAlphaComponent(isLight ? 0.14 : 0.20)
             let primaryText: NSColor = confirmActions.primaryIsGreen ? .white : fg
             let cancelBG = confirmActions.cancelIsRed
-                ? NSColor.systemRed.withAlphaComponent(view.light ? 0.88 : 0.85)
-                : fg.withAlphaComponent(view.light ? 0.14 : 0.20)
+                ? NSColor.systemRed.withAlphaComponent(isLight ? 0.88 : 0.85)
+                : fg.withAlphaComponent(isLight ? 0.14 : 0.20)
             let cancelText: NSColor = confirmActions.cancelIsRed ? .white : fg
             var buttons: [(title: String, width: CGFloat, bg: NSColor, textColor: NSColor, id: String, action: Selector)] = [
                 (confirmActions.primaryTitle, 72, primaryBG, primaryText, "ANEMLL.replyYes", #selector(confirmPrimaryClicked)),
             ]
             if let second = confirmActions.secondaryTitle {
-                buttons.append((second, 72, NSColor.systemBlue.withAlphaComponent(view.light ? 0.85 : 0.80), .white, "ANEMLL.replySecond", #selector(confirmSecondaryClicked)))
+                buttons.append((second, 72, NSColor.systemBlue.withAlphaComponent(isLight ? 0.85 : 0.80), .white, "ANEMLL.replySecond", #selector(confirmSecondaryClicked)))
             }
             buttons.append((confirmActions.cancelTitle, 72, cancelBG, cancelText, "ANEMLL.replyNo", #selector(confirmCancelClicked)))
 
@@ -1010,7 +1379,7 @@ final class ReplyBubble: NSPanel {
             let micText = confirmActions.listeningText ?? ""
             let micWidth: CGFloat = micText.isEmpty ? 0 : 104
             let groupWidth = totalButtonsWidth + (micWidth > 0 ? micWidth + 10 : 0)
-            var x = max(24, round((bubbleSize.width - groupWidth) / 2))
+            var x = max(24, round((bubbleWidth - groupWidth) / 2))
 
             for item in buttons {
                 let btn = BubbleCloseButton(frame: NSRect(x: x, y: rowY, width: item.width, height: btnHeight))
@@ -1026,37 +1395,36 @@ final class ReplyBubble: NSPanel {
                 btn.setAccessibilityLabel(item.title)
                 btn.target = self
                 btn.action = item.action
-                view.addSubview(btn)
+                footerContainer.addSubview(btn)
                 x += item.width + gap
             }
 
             if !micText.isEmpty {
                 let micLabel = NSTextField(labelWithString: micText)
                 micLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
-                micLabel.textColor = (view.light ? NSColor.systemGreen.blended(withFraction: 0.35, of: .black) : NSColor.systemGreen) ?? .systemGreen
+                micLabel.textColor = (isLight ? NSColor.systemGreen.blended(withFraction: 0.35, of: .black) : NSColor.systemGreen) ?? .systemGreen
                 micLabel.frame = NSRect(x: x + 2, y: rowY + 4, width: micWidth, height: 18)
                 micLabel.setAccessibilityIdentifier("ANEMLL.replyListeningNote")
-                view.addSubview(micLabel)
+                footerContainer.addSubview(micLabel)
             }
         }
 
         if guidedNotice != nil {
-            let fg: NSColor = view.light ? .black : .white
             let noticeLabel = NSTextField(labelWithString: "Guided Mode is ON (asking every step)")
             noticeLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
-            noticeLabel.textColor = view.light ? NSColor.systemOrange.blended(withFraction: 0.35, of: .black) ?? .systemOrange : .systemOrange
-            noticeLabel.frame = NSRect(x: 18, y: 8, width: bubbleSize.width - 178, height: 18)
+            noticeLabel.textColor = isLight ? NSColor.systemOrange.blended(withFraction: 0.35, of: .black) ?? .systemOrange : .systemOrange
+            noticeLabel.frame = NSRect(x: 18, y: 8, width: bubbleWidth - 178, height: 18)
             noticeLabel.setAccessibilityIdentifier("ANEMLL.replyGuidedNote")
-            view.addSubview(noticeLabel)
+            footerContainer.addSubview(noticeLabel)
             self.guidedLabel = noticeLabel
 
-            let turnOffBtn = BubbleCloseButton(frame: NSRect(x: bubbleSize.width - 156, y: 6, width: 68, height: 21))
+            let turnOffBtn = BubbleCloseButton(frame: NSRect(x: bubbleWidth - 156, y: 6, width: 68, height: 21))
             turnOffBtn.title = "Turn Off"
             turnOffBtn.font = .systemFont(ofSize: 11, weight: .semibold)
             turnOffBtn.isBordered = false
             turnOffBtn.wantsLayer = true
             turnOffBtn.layer?.cornerRadius = 10
-            turnOffBtn.layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(view.light ? 0.22 : 0.32).cgColor
+            turnOffBtn.layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(isLight ? 0.22 : 0.32).cgColor
             turnOffBtn.contentTintColor = fg
             turnOffBtn.attributedTitle = NSAttributedString(
                 string: "Turn Off",
@@ -1066,10 +1434,10 @@ final class ReplyBubble: NSPanel {
             turnOffBtn.setAccessibilityIdentifier("ANEMLL.replyGuidedOff")
             turnOffBtn.target = self
             turnOffBtn.action = #selector(guidedTurnOffClicked)
-            view.addSubview(turnOffBtn)
+            footerContainer.addSubview(turnOffBtn)
             self.guidedTurnOffButton = turnOffBtn
 
-            let settingsBtn = BubbleCloseButton(frame: NSRect(x: bubbleSize.width - 82, y: 6, width: 66, height: 21))
+            let settingsBtn = BubbleCloseButton(frame: NSRect(x: bubbleWidth - 82, y: 6, width: 66, height: 21))
             settingsBtn.title = "Settings"
             settingsBtn.isBordered = false
             settingsBtn.wantsLayer = true
@@ -1083,41 +1451,7 @@ final class ReplyBubble: NSPanel {
             settingsBtn.setAccessibilityIdentifier("ANEMLL.replyGuidedSettings")
             settingsBtn.target = self
             settingsBtn.action = #selector(guidedSettingsClicked)
-            view.addSubview(settingsBtn)
-        }
-
-        view.onDrag = { [weak self] origin, pointer in
-            guard let self else { return }
-            let targetScreen = NSScreen.screens.first(where: { $0.frame.contains(pointer) }) ?? self.screen ?? activeScreen
-            self.setFrame(self.clampedFrame(origin: origin, size: self.frame.size, on: targetScreen), display: true)
-        }
-        view.onDragEnd = { [weak self] in
-            self?.savePlacement()
-        }
-        view.onReset = { [weak self] in
-            guard let self else { return }
-            self.preferences.removeObject(forKey: Self.placementKey)
-            let resetScreen = self.screen ?? activeScreen
-            self.setFrame(self.targetFrame(size: self.frame.size, on: resetScreen), display: true)
-        }
-
-        timer = Task { [weak self] in
-            guard !Task.isCancelled, let self else { return }
-            contentView = view
-            orderFrontRegardless()
-            invalidateShadow()
-            NSAccessibility.post(element:label,notification:.announcementRequested,userInfo:[
-                .announcement:text, .priority:NSAccessibilityPriorityLevel.medium.rawValue
-            ])
-            // VoiceControl hides a pending question on reply, cancellation or expiry.
-            if untilAnswered { return }
-            var lifetime = ReplyLifetime(text)
-            while lifetime.remaining > 0 {
-                do { try await Task.sleep(nanoseconds:100_000_000) } catch { return }
-                let hoveringOrDragging = view.isDragging || self.frame.contains(NSEvent.mouseLocation)
-                lifetime.advance(0.1,hovering:hoveringOrDragging)
-            }
-            hide()
+            footerContainer.addSubview(settingsBtn)
         }
     }
 }
@@ -1292,6 +1626,7 @@ private struct CustomAPISettingsView: View {
     }
 }
 
+#if !COMMAND_PANEL_TESTS
 final class ModelManagerWindow: NSWindow {
     init(host: HostViewModel, voice: VoiceControl, manager: ModelManager = .shared) {
         super.init(
@@ -2456,3 +2791,4 @@ private struct MacOS27AccessibilityGuideView: View {
         }
     }
 }
+#endif
