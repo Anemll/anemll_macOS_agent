@@ -29,7 +29,7 @@ import Combine
         Task.detached(priority:.utility) { _ = DesktopDirectory.installedApps() }
 
         popover = NSPopover()
-        popover.contentSize = NSSize(width: 420, height: 470)
+        popover.contentSize = NSSize(width: 420, height: 540)
         popover.behavior = .transient
         let contentView = ContentView(onHide: { [weak self] in
             self?.popover.performClose(nil)

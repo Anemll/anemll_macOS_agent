@@ -24,20 +24,23 @@ struct ContentView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            // Show onboarding if needed
-            if vm.showOnboarding {
-                OnboardingView()
-            } else if managingClients && vm.serverRunning {
-                ClientAccessView { managingClients = false }
-            } else if showingHistory {
-                PreviousCommandsView(voice: vm.voice, onBack: { showingHistory = false })
-            } else {
-                mainContentView
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 10) {
+                // Show onboarding if needed
+                if vm.showOnboarding {
+                    OnboardingView()
+                } else if managingClients && vm.serverRunning {
+                    ClientAccessView { managingClients = false }
+                } else if showingHistory {
+                    PreviousCommandsView(voice: vm.voice, onBack: { showingHistory = false })
+                } else {
+                    mainContentView
+                }
             }
+            .padding(12)
+            .frame(width: 420)
         }
-        .padding(12)
-        .frame(width: 420)
+        .frame(width: 420, height: 540)
         .onAppear { vm.refreshPermissions() }
         .onChange(of: vm.serverRunning) { running in
             if !running { managingClients = false }
@@ -57,9 +60,14 @@ struct ContentView: View {
                 Circle()
                     .fill(agentReady ? .green : .orange)
                     .frame(width: 8, height: 8)
-                Text(agentReady ? "Ready" : "Setup Needed")
+                Text(agentReady ? "Ready" : "Setup")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                Button("About") {
+                    vm.voice.openAbout?()
+                }
+                .controlSize(.small)
+                .help("About Anemll Agent Host, links, and license agreement")
                 Button("Hide") {
                     onHide?()
                 }

@@ -2,11 +2,11 @@
 
 All notable changes to AnemllAgentHost are documented here.
 
-## 0.5.2 - 2026-12-27 (Build 69)
+## 0.5.2 - 2026-12-27 (Build 70)
 
 ### Added
 
-- **About Anemll Agent Host** window accessible from the menu bar footer and `Settings ▾`, with clickable links to `anemll.com`, `@anemll` on X, GitHub, Hugging Face models, full Apache 2.0 / "AS IS" liability disclaimer, and third-party model/dataset attributions.
+- **About Anemll Agent Host** window accessible from the top header, footer, and `Settings ▾`, with clickable links to `anemll.com`, `@anemll` on X, GitHub, Hugging Face models, full Apache 2.0 / "AS IS" liability disclaimer, and third-party model/dataset attributions.
 
 - **Local Core AI Voice & Vision Desktop Agent** running in-process on Apple Silicon Neural Engine (macOS 27+): Whisper Small EN speech recognition, Gemma 4 E2B + Vision screen inspection & offline planning, EmbeddingGemma 2 semantic label matching, and Jeff v4 hierarchical control ranking.
 - **Agentic Tool-Calling Loop (`VoiceAgentLoop`)** with 20+ structured desktop tools, visibility-first world model, episodic memory, multi-turn sheet/dialog continuation, and seamless fallback from local ANEMLL Forge (`Qwen 35B-A3B`) or custom OpenAI-compatible URL APIs to local Core AI Gemma 4 E2B.
