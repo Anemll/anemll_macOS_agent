@@ -1,117 +1,208 @@
-# macOS Agent Host (menu bar UI driver)
+# ANEMLL Agent Host for macOS
 
 [![ANEMLL](https://img.shields.io/badge/ANEMLL-GitHub-blue)](https://github.com/Anemll/anemll_macOS_agent)
+[![Hugging Face Models](https://img.shields.io/badge/Hugging%20Face-Core%20AI%20Models-yellow)](https://huggingface.co/anemll/anemll-agent-coreai)
+[![License](https://img.shields.io/badge/License-Apache%202.0-green)](LICENSE)
 
-This repo contains a minimal macOS menu bar app (AnemllAgentHost) that exposes a localhost HTTP API for UI automation (screenshot, click, type). The instructions below are formatted for Claude Code/Codex to use the service via SSH + curl.
+**Fast, private voice control for your Mac.**
 
-## MCP (Model Context Protocol) endpoint
+ANEMLL Agent Host is a macOS menu bar app that lets you control your Mac by voice or keyboard. Hold **⌥Z** (Option-Z), say **“Open Safari”** and release. While you read, try **“Scroll down”** or **“Zoom in.”** The app starts transcribing as you speak and can run these common commands without waiting for a language model to plan the next step.
 
-The same localhost server also exposes an MCP JSON-RPC endpoint (Streamable HTTP style) at:
+**The entire task can run privately on your Mac.** Local models recognize your speech, interpret the screen and plan actions. Once installed, they work offline without a cloud account or API key. You can also connect an [OpenAI-compatible API](#what-stays-on-your-mac) of your choice.
 
-- `POST http://127.0.0.1:8765/mcp`
+**[Download ANEMLL Agent Host for macOS](https://huggingface.co/anemll/anemll-agent-coreai/resolve/main/releases/AnemllAgentHost-latest.dmg?download=true)** · Apple silicon · macOS 27 or later
 
-Auth is the same as the REST endpoints: `Authorization: Bearer $ANEMLL_TOKEN` (or `?token=...` if your MCP client can’t set headers).
+Signed by Anemll LLC and notarized by Apple. The app includes ANEMLL Forge. Choose your models during [setup](#quick-start). 
 
-Quick sanity check (list tools):
+## From UI automation to voice control
+
+We built the original ANEMLL Agent Host to help us develop software. It let coding agents inspect a running app, operate its controls and check the result on screen. We added speech and a **macOS desktop world model** so you can use those same capabilities directly, by voice or keyboard.
+
+The project brings together several years of ANEMLL research on running models efficiently on Apple silicon. Consider a request like **“Make this a PDF.”**
+
+- **Speech and screen context.** [Whisper](Whisper.md) transcribes your request locally. The [desktop world model](docs/CC-world-model.md) helps the agent work out what “this” refers to by tracking visible windows, tabs and controls across displays and Spaces. If a window is hidden, the agent can remember where it was. It must see the window again before acting on its contents.
+- **Matching by meaning.** Our [embeddings work](https://github.com/Anemll/anemll-embeddings) uses EmbeddingGemma 2 to connect your words to controls such as **Export as PDF…**, even if you never said “export.” Gemma 4 E2B Vision can inspect the screen locally when labels alone leave gaps.
+- **Fast decisions.** Building on our [System 1 research](https://github.com/Anemll/system1-ane), we adapted Jeff, a small model that ranks likely controls in parallel with the planner. This optional second opinion cannot trigger a click on its own.
+- **Multi-step planning.** We optimized Qwen inference in [ANEMLL Forge](https://github.com/Anemll/anemll-forge) so Qwen 35B can plan tasks on your Mac. For example, the planner can choose **Export as PDF…**, then inspect the dialog that opens before deciding what to do next.
+
+## Quick start
+
+1. Open the downloaded disk image, drag **AnemllAgentHost.app** into **Applications** and launch it. You can reopen **Setup & Models…** from the menu bar at any time.
+2. Follow the permission guide for **Screen Recording** to see the screen, **Accessibility** to operate controls and **Microphone** for voice input. If macOS asks for **System & App Protection Override**, review the requested access in System Settings.
+3. Review the model licenses and select **Download & Install**. The app downloads the Core AI pack from Hugging Face and verifies each file against its SHA-256 checksum.
+4. Choose a planner from the table below, set your shortcuts and select **Finish & Open Command Panel**.
+
+| What you want | Choose in setup | What runs where |
+|---|---|---|
+| Basic commands with the smallest download | **Core AI Only** | Gemma 4 E2B runs on your Mac using the Core AI pack. This mode is limited to basic voice and vision tasks. |
+| Full multi-step control on your Mac | **ANEMLL Forge (Local or LAN)** | Choose the bundled server at `127.0.0.1:8081`. Select **Open Forge App** to download the separate Qwen4-35B-A3B IQ2_S weights. |
+| A planner on another Mac | **ANEMLL Forge (Local or LAN)** | Enter the address of a Forge server you trust on your network. |
+| Your own model endpoint | **Custom OpenAI-Compatible URL API** | Enter a local or hosted endpoint. The app stores API keys in macOS Keychain. |
+
+### What stays on your Mac
+
+For fully local inference, choose **Core AI Only** or run **Forge on this Mac**. Your audio, command text and screen context stay on the Mac during inference. Model downloads and update checks contact Hugging Face. Actions you request in online apps still use those apps’ network connections.
+
+**With a remote planner**, speech recognition stays local. The planner can receive the transcribed command and desktop context such as window titles, control labels and text read from the screen. If local Gemma Vision needs help, a remote vision model may also receive an image of the active window.
+
+For a custom API, **Allow this API as remote Vision fallback** is on by default. Turn it off to keep images local. The planner can still receive text.
+
+### Using the command panel
+
+| Task | How |
+|---|---|
+| Give one command | Hold **⌥Z** (Option-Z), speak and release. The microphone returns to muted. |
+| Give several commands | Press **⌥A** (Option-A) and pause between commands. Say **“mute”** or press **⌥A** again to stop listening. |
+| Type a command | Choose **Type** in the menu bar, enter the command in **Control computer** and press **Return**. |
+| Review or repeat a command | Open **Recent** on the panel or **Settings → Previous Commands**. Choose **Why**, **Edit** or **Retry**. |
+| Approve each step | Turn on **Settings → Guided mode**. Answer **yes** or **no** when prompted. |
+
+The agent asks for confirmation before sensitive actions such as quitting an app or sending a message. You can answer by voice. The floating panel leaves keyboard focus in your active app while you speak.
+
+Change either shortcut in the menu bar. Use the panel’s **Planner** menu to start or stop local Forge and check its connection.
+
+### Local models and updates
+
+The host runs native Swift and C with Apple Core AI and requires no Python runtime.
+
+| Core AI model | Purpose | Approximate download |
+|---|---|---:|
+| Whisper small.en | English speech recognition | 485 MB |
+| Gemma 4 E2B + Vision | Screen inspection and basic offline planning | 2.79 GB |
+| EmbeddingGemma 2 | Matching requests to apps, controls and menu items | 564 MB |
+| Jeff for macOS (optional) | Ranking likely controls | 1.53 GB |
+
+See [model credits and licenses](#acknowledgments--upstream-credits). Use **Check Updates** in the menu bar to check for app and model updates. The updater verifies the app signature and checksums and reuses unchanged model files.
+
+### Diagnostics
+
+Local transcript logging is **off by default**. To include spoken commands in the owner-only diagnostic log, enable **Settings → Log transcripts locally (CC.log)** or launch with `--cc-transcripts`. The log rotates at 1 MiB.
+
+```sh
+tail -n 60 -F "$HOME/Library/Logs/AnemllAgentHost/CC.log"
+```
+
+---
+
+## Architecture & Documentation
+
+- [Architecture Overview](docs/CC-architecture.md)
+- [Agentic Tool-Calling Loop](docs/CC-agentic-loop.md)
+- [Persistent Desktop World Model](docs/CC-world-model.md)
+- [Recent Commands & Retry Design](docs/CC-command-history.md)
+- [Installer & Model Manager Spec](docs/CC-installer-spec.md)
+- [Repository Engineering Rules](AGENTS.md)
+- [Native Whisper Notes](Whisper.md) & [Gemma Notes](Gemma/README.md)
+
+---
+
+## Building from Source
+
+Requires **Apple silicon** and **Xcode** with the **macOS 27 SDK** (`CoreAI` framework). Follow the [native build instructions](Gemma/README.md#build) to prepare the sibling Forge E2B sources and SentencePiece dependency first.
+
+For local-only testing, omit the development flags `--qwen-test` and `--qwen-m6b`. They enable remote test servers, including for vision requests.
+
+```sh
+# Build Release app bundle
+xcodebuild -project AnemllAgentHost.xcodeproj \
+  -scheme AnemllAgentHost \
+  -configuration Release \
+  -derivedDataPath build/CC build
+
+# Package a thin notarized DMG (embeds bundled AnemllForgeMac if present)
+scripts/build-dmg.sh \
+  --out build/AnemllAgentHost.dmg \
+  --sign "Developer ID Application: <Your Team>" \
+  --notarize --keychain-profile <keychain-profile>
+```
+
+---
+
+## Optional External MCP / HTTP Bridge (`127.0.0.1:8765`)
+
+> Only needed if you want external coding agents (**Claude Code**, **Codex**, **Pi**, or custom MCP clients) to inspect or operate windows via HTTP/MCP. Local Computer Control does **not** require this bridge.
+
+Expand **External MCP / HTTP Bridge (Optional)** in the menu bar popover to start/stop the localhost server, rotate tokens, install agent skills, or manage scoped client tokens.
+
+### Client Access & Scoped Tokens
+
+Choose **Client access…** when the bridge is running to issue least-privilege tokens per client. Every token can list window IDs, app names, geometry, and pointer positions; grant additional scopes as needed:
+
+| Permission | What the client can do |
+| --- | --- |
+| **Text, titles and OCR** | Read window titles, inspect accessible controls, and request window OCR |
+| **Window images** | Receive inline PNGs of windows (may contain readable private text) |
+| **Point, click and scroll** | Operate the virtual Agent pointer in a window (adding Text enables guarded links and field replacement) |
+
+- Scoped clients must supply both `window_id` and `pid` and cannot target the host itself, send system input, capture whole displays, write files, or open arbitrary new pages.
+- Stopping/restarting the bridge or rotating the main token revokes all client tokens.
+- Mutating REST/MCP input calls accept an optional UUID `request_id` for idempotent retries (in-memory cap: 1,024 keys per credential per session).
+
+### MCP Endpoint
+
+Streamable HTTP JSON-RPC endpoint at `POST http://127.0.0.1:8765/mcp` with `Authorization: Bearer $ANEMLL_TOKEN`:
 
 ```bash
 curl -s \
   -H "Authorization: Bearer $ANEMLL_TOKEN" \
   -H "Content-Type: application/json" \
-  -X POST "$ANEMLL_HOST/mcp" \
+  -X POST "http://127.0.0.1:8765/mcp" \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
 ```
 
-## Base64-first Capture (Recommended)
+### Capture Formats & Coordinates
 
-For fastest agent loops, request **inline base64 images** to avoid extra file reads:
+- **Window OCR (text-only models):** returns recognized text and window-relative `click_x`/`click_y` offsets without encoding a PNG:
+  ```json
+  {"window_id":123,"pid":456,"ocr":true,"cursor":false,"save_to_file":false,"return_base64":false,"max_dimension":1120,"resize_mode":"scale"}
+  ```
+- **Inline PNG (vision models):** set `"return_base64":true` and `"save_to_file":false`.
+- Global screen points and image pixels both start at the top-left. Pass `capture_id` + `space: "image_pixels"` to map pixel offsets back to window coordinates cleanly.
 
-```bash
-curl -s -H "Authorization: Bearer $ANEMLL_TOKEN" \
-  -H "Content-Type: application/json" \
-  -X POST "$ANEMLL_HOST/capture" \
-  -d '{"title":"iPhone Mirroring","return_base64":true,"max_dimension":"playwright"}'
-```
+### Virtual Agent Pointer & Window Inspection
 
-## Overview tips
-- Use the lowest macOS screen resolution (1344x756) to reduce coordinate drift.
-- If testing iPhone UI, use iPhone screen sharing and keep the mirrored iPhone near the top-left of the screen.
+- REST and MCP default to the separate virtual **Agent** cursor (blue arrow badge, click-through, auto-hides after 6 s) without moving your physical mouse.
+- Check `GET /health` for `default_pointer == "agent"` and `system_input_allowed == false` before sending input. Physical system input requires both explicit opt-in (**Gear → Allow system input until Stop**) and `"pointer":"system"` on each request.
 
-## First-Time Setup (Onboarding)
+| REST action | MCP tool | Default behavior |
+|---|---|---|
+| `POST /inspect_window` | `anemll_inspect_window` | Snapshot visible Accessibility controls (excludes field values & secure fields) |
+| `POST /move` | `anemll_move` | Move the blue virtual arrow to `x`, `y` |
+| `POST /click` | `anemll_click` | Press accessible control at `x`, `y` |
+| `POST /scroll` | `anemll_scroll` | Scroll at `x`, `y` or last agent position |
+| `POST /focus` | `anemll_focus_window` | Anchor agent pointer in a window without stealing keyboard focus |
+| `POST /click_window` | `anemll_click_window` | Press accessible control in a specific window (supports `link_url`, `expected_role`, `expected_title`) |
+| `POST /scroll_window` | `anemll_scroll_window` | Adjust accessible scroll bar in a window (`unit: "fraction"`) |
+| `POST /set_text_window` | `anemll_set_text_window` | Replace a supported field’s value (supports `expected_value` guard) |
 
-When you first launch the app, an **onboarding wizard** guides you through granting the required macOS permissions:
+### Agent Skills & Pi Extension
 
-### Step 1: Screen Recording Permission
-1. Click **"Enable"** next to "Screen Recording"
-2. macOS will prompt you to open System Settings
-3. In **System Settings → Privacy & Security → Screen Recording**, toggle **AnemllAgentHost** ON
-4. Return to the app and click **"Check Permissions"**
+- **Install Skills** (in the bridge section) or `./install-skill.sh` installs the bundled [ANEMLL skill](AnemllAgentHost/skills/SKILL.md) to `~/.claude/skills/`, `~/.codex/skills/custom/`, and `~/.agents/skills/`.
+- `./install-skill.sh --pi` installs the optional [Pi skill & extension](pi/anemll-macos-agent/SKILL.md). For optional remote SSH vision in Pi (`/mac vision WINDOW_ID [question]`), set `ANEMLL_VISION_SSH_HOST` to a trusted host running ANEMLL Forge on loopback port `8099` (override via `ANEMLL_VISION_SSH_PORT`).
+- See **[CLAUDE_INSTRUCTIONS.md](CLAUDE_INSTRUCTIONS.md)** for full HTTP / MCP API reference.
 
-### Step 2: Accessibility Permission
-1. Click **"Enable"** next to "Accessibility"
-2. macOS will prompt you to open System Settings
-3. In **System Settings → Privacy & Security → Accessibility**, toggle **AnemllAgentHost** ON
-4. Return to the app and click **"Check Permissions"**
+### Permissions Reset (Recompile / Stale TCC Cache)
 
-### Step 3: Complete Setup
-1. Once both permissions show green checkmarks, click **"Done"**
-2. The server will start automatically
-3. Copy the Bearer token to share with your Claude agent
+If you recompile with a different signing identity and macOS caches stale permissions, use **Gear (⚙️) → Reset & Restart** to clear TCC entries and re-grant permissions cleanly. Updates signed by the same Developer ID team (`Anemll LLC`) preserve permissions automatically.
 
-> **Tip**: If permissions don't take effect, use the gear menu (⚙️) and select **"Restart App"**.
+---
 
-## After Reinstall or Recompile
+## Acknowledgments & Upstream Credits
 
-If you reinstall or recompile the app, macOS may cache stale permissions:
+- **Google DeepMind** — [Gemma 4 E2B IT](https://huggingface.co/google/gemma-4-E2B-it) and [EmbeddingGemma 2](https://huggingface.co/google/embeddinggemma-2) (Apache 2.0 / Gemma Terms of Use & Prohibited Use Policy)
+- **OpenAI**, **Georgi Gerganov** & contributors — [Whisper small.en](https://github.com/openai/whisper), `ggml`, and `whisper.cpp` (MIT)
+- **Qwen Team (Alibaba Cloud)** & **mstrasser** — [Qwen3.5-0.8B](https://huggingface.co/Qwen/Qwen3.5-0.8B) and [Jeff v1.3](https://huggingface.co/mstrasser/jeff-base) (Apache 2.0)
+  - **MacPaw Research** — [Screen2AX-Tree](https://huggingface.co/datasets/macpaw-research/Screen2AX-Tree) (Apache 2.0), public macOS accessibility tree dataset used in training the optional Jeff macOS v4 UI control classifier
 
-1. Open the app and click the **gear menu** (⚙️)
-2. Select **"Reset Permissions"** to clear TCC database entries
-3. Select **"Restart App"** (or quit and relaunch manually)
-4. The onboarding wizard will appear again to re-grant permissions
+See [ACKNOWLEDGMENTS.md on Hugging Face](https://huggingface.co/anemll/anemll-agent-coreai/blob/main/ACKNOWLEDGMENTS.md) for full model-level attribution and SHA-256 details.
 
-Alternatively, use **"Reset & Restart"** to do both steps at once.
+---
 
-## Skill Sync
+## License & Disclaimer ("AS IS")
 
-The app includes a bundled skill file for **Claude Code and Codex**. If you see **"Skill update available"**:
-1. Click **"Sync"** to copy the latest skill to:
-   - `~/.claude/skills/anemll-macos-agent/`
-   - `~/.codex/skills/custom/anemll-macos-agent/`
-2. This keeps your agent skill definitions in sync with the app version
+Licensed under the **Apache License, Version 2.0** — see [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
-## Quick Reference
+> **DISCLAIMER OF WARRANTY & LIMITATION OF LIABILITY ("AS IS"):**
+> THIS SOFTWARE, INSTALLER, AND ALL ASSOCIATED MODEL WEIGHTS ARE PROVIDED STRICTLY **"AS IS"** AND **"AS AVAILABLE"**, WITHOUT WARRANTY, REPRESENTATION, GUARANTEE, OR PROMISE OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING WITHOUT LIMITATION ANY WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, ACCURACY, SAFETY, OR NON-INFRINGEMENT. TO THE MAXIMUM EXTENT PERMITTED BY APPLICABLE LAW, IN NO EVENT SHALL **ANEMLL LLC** OR ITS CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING DATA LOSS, UNINTENDED DESKTOP ACTIONS, SYSTEM MALFUNCTION, OR COMMERCIAL LOSS) ARISING OUT OF OR IN CONNECTION WITH THE USE OF THIS SOFTWARE OR MODELS. YOU ASSUME ALL RISK AND SOLE RESPONSIBILITY FOR REVIEWING AND AUTHORIZING ALL ACTIONS PERFORMED ON YOUR SYSTEM.
 
-| Action | How |
-|--------|-----|
-| Start/Stop server | Click "Start" or "Stop" button |
-| Rotate token | Click "Rotate Token" |
-| Copy token | Click clipboard icon next to token |
-| Toggle cursor overlay | Use "Cursor Overlay" toggle |
-| Restart app | Gear menu → "Restart App" |
-| Reset permissions | Gear menu → "Reset Permissions" |
-| Reset + restart | Gear menu → "Reset & Restart" |
-| Open Privacy settings | Gear menu → "Open Privacy Settings" |
-| Sync skill file | Click "Sync" when update available (Claude + Codex) |
-
-## Context (informational only)
-
-- The Agent runs on a host Mac with Xcode and the app installed (menu bar UI visible).
-- Claude runs inside Cursor and connects to that same host via SSH (Cursor server environment).
-- Claude and the Agent are therefore on the same host.
-- With this setup, Claude can view/control the app, run QC, and perform verification tasks.
-
-## Claude Code/Codex Instructions
-
-See **[CLAUDE_INSTRUCTIONS.md](CLAUDE_INSTRUCTIONS.md)** for detailed API documentation and usage instructions for Claude Code agents.
-
-## License
-
-Apache License 2.0 - See [LICENSE](LICENSE) for the full text.
-
-### Attribution
-
-If you use or redistribute this software, you must retain the [NOTICE](NOTICE) file or include the following attribution in your documentation or legal notices:
-
-> "This product includes software developed by ANEMLL."
-
-Copyright 2026 ANEMLL
+Copyright 2026 ANEMLL LLC.

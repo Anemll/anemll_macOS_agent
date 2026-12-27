@@ -8,7 +8,14 @@ final class HostViewModel: ObservableObject {
     private static let bindHost = "127.0.0.1"
     private static let serverPort: UInt16 = 8765
 
+    let voice: VoiceControl
+    private let tabs: PanelTabController
     @Published var serverRunning: Bool = false
+    @Published private(set) var clientGrants: [ClientGrant] = []
+    private var copiedGrant: (id: UUID?, change: Int)?
+    private var clipboardExpiry: Task<Void, Never>?
+    private let credentialBoard: NSPasteboard
+    @Published private(set) var agentActivity: AgentPointer.Activity?
     @Published var token: String = UUID().uuidString
     @Published var lastStatus: String = "Idle"
 
@@ -21,34 +28,40 @@ final class HostViewModel: ObservableObject {
 
     // Skill sync
     @Published var skillNeedsSync: Bool = false
-    @Published var bundledSkillVersion: String = ""
-    @Published var installedSkillVersion: String = ""
-    @Published var installedCodexSkillVersion: String = ""
-
     private var server: LocalHTTPServer?
-    private let cursorOverlay = CursorOverlay()
+    private var cursorOverlay: CursorOverlay? { didSet { tabs.cursorOverlay = cursorOverlay } }
 
     var serverAddress: String {
         "\(Self.bindHost):\(Self.serverPort)"
     }
 
-    var debugURL: String {
+    private func debugURL(viewerToken: String) -> String? {
         var components = URLComponents()
         components.scheme = "http"
         components.host = Self.bindHost
         components.port = Int(Self.serverPort)
         components.path = "/debug"
-        components.queryItems = [URLQueryItem(name: "token", value: token)]
-        return components.url?.absoluteString ?? "http://\(Self.bindHost):\(Self.serverPort)/debug?token=\(token)"
+        components.queryItems = [URLQueryItem(name: "token", value: viewerToken)]
+        return components.url?.absoluteString
     }
 
-    @Published var showCursorOverlay: Bool = true {
-        didSet {
-            updateCursorOverlayStatus()
-        }
+    @Published var showAgentCursor = true {
+        didSet { cursorOverlay?.enabled = showAgentCursor }
     }
 
-    init() {
+    @Published var allowSystemInput = false {
+        didSet { server?.setSystemInputAllowed(allowSystemInput) }
+    }
+
+    init(credentialBoard: NSPasteboard = .general) {
+        self.credentialBoard = credentialBoard
+        let model = GemmaClassifier()
+        voice = VoiceControl(model: model, execute: { command, target in
+            return try await ActionCoordinator.shared.perform {
+                try await VoiceActions.execute(command, atStart: target)
+            }
+        })
+        tabs = PanelTabController(voice: voice, model: model)
         // Check permissions on startup (inline to avoid MainActor isolation issue in init)
         screenCaptureAllowed = CGPreflightScreenCaptureAccess()
         accessibilityAllowed = AXIsProcessTrusted()
@@ -57,45 +70,14 @@ final class HostViewModel: ObservableObject {
             showOnboarding = true
             onboardingStep = screenCaptureAllowed ? 1 : 0
         }
-        // Check skill sync
-        checkSkillSyncInternal()
+        checkSkillSync()
     }
 
-    /// Internal sync check for init (avoids MainActor re-entrancy)
-    private func checkSkillSyncInternal() {
-        // Get bundled skill version from app resources
-        if let bundledPath = Bundle.main.path(forResource: "SKILL", ofType: "md", inDirectory: "skills") {
-            bundledSkillVersion = getSkillVersion(at: bundledPath)
-        } else {
-            // Try alternate location
-            let altPath = Bundle.main.bundlePath + "/Contents/Resources/skills/SKILL.md"
-            if FileManager.default.fileExists(atPath: altPath) {
-                bundledSkillVersion = getSkillVersion(at: altPath)
-            }
-        }
-
-        // Get installed skill versions (Claude + Codex)
-        let claudePath = NSHomeDirectory() + "/.claude/skills/anemll-macos-agent/SKILL.md"
-        if FileManager.default.fileExists(atPath: claudePath) {
-            installedSkillVersion = getSkillVersion(at: claudePath)
-        } else {
-            installedSkillVersion = "Not installed"
-        }
-
-        let codexCustomPath = NSHomeDirectory() + "/.codex/skills/custom/anemll-macos-agent/SKILL.md"
-        let codexPath = NSHomeDirectory() + "/.codex/skills/anemll-macos-agent/SKILL.md"
-        if FileManager.default.fileExists(atPath: codexCustomPath) {
-            installedCodexSkillVersion = getSkillVersion(at: codexCustomPath)
-        } else if FileManager.default.fileExists(atPath: codexPath) {
-            installedCodexSkillVersion = getSkillVersion(at: codexPath)
-        } else {
-            installedCodexSkillVersion = "Not installed"
-        }
-
-        // Check if sync needed (versions differ or not installed)
-        let needsClaudeSync = installedSkillVersion != bundledSkillVersion
-        let needsCodexSync = installedCodexSkillVersion != bundledSkillVersion
-        skillNeedsSync = (needsClaudeSync || needsCodexSync) && !bundledSkillVersion.isEmpty
+    func suspendPanel() {
+        voice.dismiss()
+        clearClientCopy()
+        server?.revokeViewer()
+        allowSystemInput = false
     }
 
     private func checkOnboardingNeeded() {
@@ -125,26 +107,120 @@ final class HostViewModel: ObservableObject {
     }
 
     func rotateToken() {
+        clearClientCopy()
         token = UUID().uuidString
         server?.setBearerToken(token)
+        clientGrants = []
         lastStatus = "Rotated token"
     }
 
+    // Child tokens are never displayed in the panel, in model context or in logs.
+    func createClient(name: String, scopes: Set<ClientScope>) throws {
+        guard serverRunning, let server else { throw VoiceFailure("Start the server first.") }
+        let (grant, secret) = try server.issueGrant(name: name, scopes: scopes)
+        guard copyCredential(secret, id: grant.id) else {
+            server.revokeGrant(id: grant.id)
+            throw VoiceFailure("The token could not be copied. No client was added.")
+        }
+        clientGrants = server.clientGrants
+    }
+
+    func copyOwnerCredential(debug: Bool = false) {
+        let value: String
+        if debug {
+            guard let server, let secret = try? server.issueViewerToken(), let url = debugURL(viewerToken: secret) else {
+                lastStatus = "Start the server to use the debug viewer."
+                return
+            }
+            value = url
+        } else { value = token }
+        if copyCredential(value, id: nil) {
+            lastStatus = debug ? "Debug link valid for 5 minutes. Copied for 60 seconds." : "Token copied for 60 seconds"
+        } else {
+            if debug { server?.revokeViewer() }
+            lastStatus = "Could not copy to the clipboard."
+        }
+    }
+
+    private func copyCredential(_ secret: String, id: UUID?) -> Bool {
+        let board = credentialBoard
+        let item = NSPasteboardItem()
+        guard item.setString(secret, forType: .string),
+              item.setData(Data(), forType: .init("org.nspasteboard.ConcealedType")),
+              item.setData(Data(), forType: .init("org.nspasteboard.TransientType")) else { return false }
+        clearClientCopy()
+        board.clearContents()
+        guard board.writeObjects([item]) else { return false }
+        let change = board.changeCount
+        copiedGrant = (id, change)
+        // Anchor expiry at the copy, even if the main actor is busy before
+        // the task starts. Do not coalesce this with a later wake-up.
+        let deadline = ContinuousClock.now + .seconds(60)
+        clipboardExpiry = Task { [weak self] in
+            do { try await Task.sleep(until: deadline, tolerance: .zero) } catch { return }
+            guard !Task.isCancelled, self?.copiedGrant?.change == change else { return }
+            self?.clearClientCopy()
+        }
+        return true
+    }
+
+    private func clearClientCopy() {
+        clipboardExpiry?.cancel()
+        clipboardExpiry = nil
+        if let copy = copiedGrant, credentialBoard.changeCount == copy.change {
+            credentialBoard.clearContents()
+        }
+        copiedGrant = nil
+    }
+
+    func revokeClient(_ id: UUID) {
+        if copiedGrant?.id == id { clearClientCopy() }
+        server?.revokeGrant(id: id)
+        clientGrants = server?.clientGrants ?? []
+    }
+
+#if HOST_MENU_TESTS
+    /// Test only. No listener, command hot key, system clipboard or live client.
+    func attachFixture(_ fixture: LocalHTTPServer) {
+        server = fixture
+        serverRunning = true
+        showOnboarding = false
+    }
+#endif
+
     func startServer() {
+        guard server == nil else { return }
         do {
-            let s = LocalHTTPServer(bindHost: Self.bindHost, port: Self.serverPort, bearerToken: token)
+            let overlay = CursorOverlay()
+            overlay.onActivity = { [weak self] activity in self?.agentActivity = activity }
+            overlay.enabled = showAgentCursor
+            let s = LocalHTTPServer(bindHost: Self.bindHost, port: Self.serverPort,
+                                    bearerToken: token, pointer: overlay.pointer)
+            s.onWillAct = { [weak self] in self?.tabs.invalidate() }
+            s.openBackgroundURL = { url in
+                let workspace = NSWorkspace.shared
+                guard let safari = workspace.urlForApplication(withBundleIdentifier: "com.apple.Safari") else {
+                    throw AutomationInput.Failure(503, "browser_unavailable", "Safari is unavailable.")
+                }
+                let config = NSWorkspace.OpenConfiguration()
+                config.activates = false
+                config.promptsUserIfNeeded = false
+                config.addsToRecentItems = false
+                _ = try await workspace.open([url], withApplicationAt: safari, configuration: config)
+            }
             s.onLog = { msg in
                 print("[LocalHTTPServer] \(msg)")
             }
-            s.onState = { [weak self] state in
+            s.onState = { [weak self, weak s] state in
                 Task { @MainActor in
-                    self?.handleServerState(state)
+                    guard let self, let s, self.server === s else { return }
+                    self.handleServerState(state)
                 }
             }
             try s.start()
             server = s
+            cursorOverlay = overlay
             serverRunning = true
-            updateCursorOverlayStatus()
             lastStatus = "Starting server..."
         } catch {
             serverRunning = false
@@ -159,33 +235,30 @@ final class HostViewModel: ObservableObject {
     }
 
     func stopServer() {
+        allowSystemInput = false
+        tabs.invalidate()
         server?.stop()
+        clearClientCopy()
+        clientGrants = []
         server = nil
         serverRunning = false
-        updateCursorOverlayStatus()
+        cursorOverlay?.stop()
+        cursorOverlay = nil
         lastStatus = "Server stopped"
     }
 
-    private func updateCursorOverlayStatus() {
-        if serverRunning && showCursorOverlay {
-            cursorOverlay.start()
-            lastStatus = "Cursor overlay enabled"
-        } else {
-            cursorOverlay.stop()
-            if showCursorOverlay && !serverRunning {
-                lastStatus = "Cursor overlay paused (server stopped)"
-            } else {
-                lastStatus = "Cursor overlay disabled"
-            }
-        }
-    }
-
     func refreshPermissions() {
+        voice.refresh()
         // Screen capture
+        let wasAllowed = screenCaptureAllowed
         screenCaptureAllowed = CGPreflightScreenCaptureAccess()
+        if screenCaptureAllowed && !wasAllowed {
+            ScreenCaptureBackend.prewarmPermission()
+        }
 
         // Accessibility
         accessibilityAllowed = AXIsProcessTrusted()
+        if !accessibilityAllowed { tabs.invalidate(); tabs.world.invalidate() }
     }
 
     func requestScreenCapture() {
@@ -206,15 +279,21 @@ final class HostViewModel: ObservableObject {
 
         let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
         let trusted = AXIsProcessTrustedWithOptions(opts)
-
-        // If the system prompt didn't appear (sandbox or tccutil reset), open Settings directly
         if !trusted {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            // Also trigger CoreGraphics PostEvent TCC registration and an AX probe —
+            // on macOS 15–27 after a tccutil reset or signing-identity change,
+            // AXIsProcessTrustedWithOptions alone may not re-insert the app row into
+            // System Settings -> Privacy & Security -> Accessibility.
+            _ = CGRequestPostEventAccess()
+            var focused: CFTypeRef?
+            _ = AXUIElementCopyAttributeValue(AXUIElementCreateSystemWide(), kAXFocusedApplicationAttribute as CFString, &focused)
+
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { [weak self] in
                 guard let self else { return }
                 self.refreshPermissions()
                 if !self.accessibilityAllowed {
                     self.openSystemSettingsAccessibility()
-                    self.lastStatus = "Accessibility: enable AnemllAgentHost in System Settings"
+                    self.lastStatus = "Accessibility: enable AnemllAgentHost in System Settings (or click + to add it)"
                 }
             }
         } else {
@@ -225,11 +304,12 @@ final class HostViewModel: ObservableObject {
     }
 
     func resetPermissions() {
+        voice.cancel()
         let bundleID = Bundle.main.bundleIdentifier ?? "com.anemll.AnemllAgentHost"
         lastStatus = "Resetting permissions..."
 
         Task.detached { [bundleID] in
-            let services = ["ScreenCapture", "Accessibility"]
+            let services = ["ScreenCapture", "Accessibility", "Microphone", "SpeechRecognition"]
             var failures: [String] = []
             for service in services {
                 do {
@@ -239,7 +319,7 @@ final class HostViewModel: ObservableObject {
                 }
             }
 
-            await MainActor.run {
+            await MainActor.run { [failures] in
                 self.refreshPermissions()
                 if failures.isEmpty {
                     self.lastStatus = "Reset permissions; quit and relaunch to re-grant"
@@ -294,11 +374,12 @@ final class HostViewModel: ObservableObject {
     }
 
     func resetAndRestart() {
+        voice.cancel()
         let bundleID = Bundle.main.bundleIdentifier ?? "com.anemll.AnemllAgentHost"
         lastStatus = "Resetting permissions and restarting..."
 
         Task.detached { [bundleID] in
-            let services = ["ScreenCapture", "Accessibility"]
+            let services = ["ScreenCapture", "Accessibility", "Microphone", "SpeechRecognition"]
             for service in services {
                 try? Self.runTCCReset(service: service, bundleID: bundleID)
             }
@@ -311,71 +392,51 @@ final class HostViewModel: ObservableObject {
 
     // MARK: - Skill Sync
 
-    func checkSkillSync() {
-        checkSkillSyncInternal()
+    private static let skillPaths = [
+        ".claude/skills/anemll-macos-agent/SKILL.md",
+        ".codex/skills/custom/anemll-macos-agent/SKILL.md",
+        ".agents/skills/anemll-macos-agent/SKILL.md"
+    ]
+
+    private var bundledSkill: Data? {
+        guard let url = Bundle.main.url(forResource: "SKILL", withExtension: "md", subdirectory: "skills")
+        else { return nil }
+        return try? Data(contentsOf: url)
     }
 
-    private func getSkillVersion(at path: String) -> String {
-        guard let content = try? String(contentsOfFile: path, encoding: .utf8) else {
-            return "unknown"
+    // Content can change without a host version bump. Pi has its own opt-in skill.
+    private func checkSkillSync() {
+        guard let source = bundledSkill, !source.isEmpty else { skillNeedsSync = false; return }
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        skillNeedsSync = Self.skillPaths.contains {
+            (try? Data(contentsOf: home.appendingPathComponent($0))) != source
         }
-        // Look for version in the skill file (e.g., "v0.1.8")
-        if let range = content.range(of: #"AnemllAgentHost v[\d.]+"#, options: .regularExpression) {
-            let match = String(content[range])
-            return match.replacingOccurrences(of: "AnemllAgentHost ", with: "")
-        }
-        // Fallback: use file modification date
-        if let attrs = try? FileManager.default.attributesOfItem(atPath: path),
-           let modDate = attrs[.modificationDate] as? Date {
-            let formatter = DateFormatter()
-            formatter.dateFormat = "yyyy-MM-dd"
-            return formatter.string(from: modDate)
-        }
-        return "unknown"
     }
 
     func syncSkill() {
-        // Copy bundled skill to user's Claude and Codex skills directories
-        let claudeDir = NSHomeDirectory() + "/.claude/skills/anemll-macos-agent"
-        let claudePath = claudeDir + "/SKILL.md"
-        let codexDir = NSHomeDirectory() + "/.codex/skills/custom/anemll-macos-agent"
-        let codexPath = codexDir + "/SKILL.md"
-
-        // Find bundled skill
-        var sourcePath: String?
-        if let path = Bundle.main.path(forResource: "SKILL", ofType: "md", inDirectory: "skills") {
-            sourcePath = path
-        } else {
-            let altPath = Bundle.main.bundlePath + "/Contents/Resources/skills/SKILL.md"
-            if FileManager.default.fileExists(atPath: altPath) {
-                sourcePath = altPath
-            }
-        }
-
-        guard let source = sourcePath else {
+        guard let source = bundledSkill, !source.isEmpty else {
             lastStatus = "Bundled skill not found"
             return
         }
-
+        defer { checkSkillSync() }
+        let manager = FileManager.default
+        let home = manager.homeDirectoryForCurrentUser
+        let backups = home.appendingPathComponent("Library/Application Support/AnemllAgentHost/Skill Backups")
+            .appendingPathComponent(UUID().uuidString)
         do {
-            // Create directories if needed
-            try FileManager.default.createDirectory(atPath: claudeDir, withIntermediateDirectories: true)
-            try FileManager.default.createDirectory(atPath: codexDir, withIntermediateDirectories: true)
-
-            // Remove existing files
-            if FileManager.default.fileExists(atPath: claudePath) {
-                try FileManager.default.removeItem(atPath: claudePath)
+            for path in Self.skillPaths {
+                let destination = home.appendingPathComponent(path)
+                if manager.fileExists(atPath: destination.path) {
+                    let previous = try Data(contentsOf: destination)
+                    if previous == source { continue }
+                    let backup = backups.appendingPathComponent(path)
+                    try manager.createDirectory(at: backup.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try previous.write(to: backup, options: .atomic)
+                }
+                try manager.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try source.write(to: destination, options: .atomic)
             }
-            if FileManager.default.fileExists(atPath: codexPath) {
-                try FileManager.default.removeItem(atPath: codexPath)
-            }
-
-            // Copy new file
-            try FileManager.default.copyItem(atPath: source, toPath: claudePath)
-            try FileManager.default.copyItem(atPath: source, toPath: codexPath)
-
-            lastStatus = "Skill synced to Claude + Codex"
-            checkSkillSync()  // Refresh status
+            lastStatus = "Updated Claude, Codex and shared skills"
         } catch {
             lastStatus = "Skill sync failed: \(error.localizedDescription)"
         }
@@ -431,60 +492,6 @@ final class HostViewModel: ObservableObject {
         }
     }
 
-    // MARK: - Install Skills (to Claude & Codex directories only)
-
-    func install() {
-        var results: [String] = []
-
-        // Install skill to both Claude and Codex skill directories
-        // NOTE: Does NOT modify CLAUDE.md to keep user settings safe
-        let claudeDir = NSHomeDirectory() + "/.claude/skills/anemll-macos-agent"
-        let claudePath = claudeDir + "/SKILL.md"
-        let codexDir = NSHomeDirectory() + "/.codex/skills/custom/anemll-macos-agent"
-        let codexPath = codexDir + "/SKILL.md"
-
-        // Find bundled skill
-        var sourcePath: String?
-        if let path = Bundle.main.path(forResource: "SKILL", ofType: "md", inDirectory: "skills") {
-            sourcePath = path
-        } else {
-            let altPath = Bundle.main.bundlePath + "/Contents/Resources/skills/SKILL.md"
-            if FileManager.default.fileExists(atPath: altPath) {
-                sourcePath = altPath
-            }
-        }
-
-        if let source = sourcePath {
-            do {
-                // Create directories if needed
-                try FileManager.default.createDirectory(atPath: claudeDir, withIntermediateDirectories: true)
-                try FileManager.default.createDirectory(atPath: codexDir, withIntermediateDirectories: true)
-
-                // Remove existing files and copy new
-                if FileManager.default.fileExists(atPath: claudePath) {
-                    try FileManager.default.removeItem(atPath: claudePath)
-                }
-                try FileManager.default.copyItem(atPath: source, toPath: claudePath)
-                results.append("Claude")
-
-                if FileManager.default.fileExists(atPath: codexPath) {
-                    try FileManager.default.removeItem(atPath: codexPath)
-                }
-                try FileManager.default.copyItem(atPath: source, toPath: codexPath)
-                results.append("Codex")
-            } catch {
-                lastStatus = "Skill install failed: \(error.localizedDescription)"
-            }
-        }
-
-        if results.isEmpty {
-            lastStatus = "Install failed"
-        } else {
-            lastStatus = "Skills installed: \(results.joined(separator: " + "))"
-            checkSkillSync()  // Refresh status
-        }
-    }
-
     // MARK: - Port Diagnostics
 
     private func isPortInUseError(_ error: Error) -> Bool {
@@ -530,8 +537,7 @@ Quit that app (or the extra AnemllAgentHost instance) and try again.
             serverRunning = true
             lastStatus = "Server started"
         case .failed(let error):
-            serverRunning = false
-            server = nil
+            stopServer()
             if isPortInUseError(error) {
                 lastStatus = portInUseStatus()
                 presentPortInUseAlert()
@@ -539,9 +545,7 @@ Quit that app (or the extra AnemllAgentHost instance) and try again.
                 lastStatus = "Server failed: \(error)"
             }
         case .cancelled:
-            serverRunning = false
-            server = nil
-            lastStatus = "Server stopped"
+            stopServer()
         default:
             break
         }

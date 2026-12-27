@@ -1,0 +1,42 @@
+#!/bin/bash
+# Opt-in desktop-only Pi profile. The regular Pi configuration stays intact.
+set -euo pipefail
+skill_dir="$(dirname "$(realpath "$0")")"
+profile_dir="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/pi-mac"
+if [[ "${1:-}" == --help || ( "${1:-}" == --ui && ( "${2:-}" == help || "${2:-}" == --help ) ) ]]; then
+    printf '%s\n' 'Use pi-mac for Qwen, or pi-mac --ui COMMAND to skip inference.'
+    sed -n '/^## Mac control/,$p' "$skill_dir/SKILL.md"
+    exit 0
+fi
+if [[ "${1:-}" == --clear-history ]]; then
+    rm -f -- "$profile_dir/prompts.json"
+    echo 'Cleared saved pi-mac prompts. Full sessions are unchanged.'
+    exit 0
+fi
+if [[ -z "${ANEMLL_TOKEN:-}" ]]; then
+    if [[ ! -t 0 ]]; then
+        echo 'STOP. No local host token. Start pi-mac in Terminal and enter it at the hidden prompt. Never request tokens in chat or search files for them.' >&2
+        exit 1
+    fi
+    read -r -s -p "AnemllAgentHost token (hidden): " ANEMLL_TOKEN
+    printf '\n' >&2
+    export ANEMLL_TOKEN
+fi
+if [[ "${1:-}" == --ui ]]; then
+    shift
+    exec node "$skill_dir/mac-ui.mjs" "$@"
+fi
+export PI_OFFLINE=1
+# Recall typed prompts without loading old OCR into the model's context.
+# Opt in to Pi's full transcripts separately, isolated from coding sessions.
+umask 077
+session_args=(--no-session)
+case "${1:-}" in
+    --no-history|--no-session) export PI_MAC_HISTORY=0; shift ;;
+    -c|--continue|-r|--resume|--session|--session-id|--fork)
+        session_args=(--session-dir "$profile_dir/sessions") ;;
+esac
+exec pi --provider anemll-m5 --model qwen4-35b-a3b-m5 --thinking off \
+    --no-context-files --no-skills --no-prompt-templates "${session_args[@]}" \
+    --no-extensions --extension "$skill_dir/ui.ts" --tools mac_ui \
+    --system-prompt "$(sed -n '/^## Mac control$/,/^## Direct commands$/ { /^##/d; p; }' "$skill_dir/SKILL.md")" "$@"

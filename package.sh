@@ -79,10 +79,7 @@ cp -R "${APP_PATH}" "${STAGING_DIR}/"
 # Generate DMG background image (arrow between app and Applications)
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 BG_IMAGE="${SCRIPT_DIR}/dmg_background.png"
-if [ -f "${SCRIPT_DIR}/dmg_background.py" ]; then
-    echo "   Generating background image..."
-    python3 "${SCRIPT_DIR}/dmg_background.py"
-fi
+xcrun swift "${SCRIPT_DIR}/dmg_background.swift" "${BG_IMAGE}"
 
 # Check if create-dmg is available (brew install create-dmg)
 if command -v create-dmg &>/dev/null; then

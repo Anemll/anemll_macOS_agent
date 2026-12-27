@@ -18,3 +18,24 @@ Packages/
 dmg-staging/
 dmg_background.png
 AnemllAgentHost.app/
+output/
+
+# Python caches
+**/__pycache__/
+*.pyc
+
+# Local design reviews, handoffs, competitor analysis & session transcripts
+/docs/CC-*.md
+!/docs/CC-architecture.md
+!/docs/CC-agentic-loop.md
+!/docs/CC-world-model.md
+!/docs/CC-command-history.md
+!/docs/CC-installer-spec.md
+
+# Recorded-session replay tests & machine-specific checks
+/Tests/*Replay*.swift
+/Tests/*-replay.sh
+/Tests/*-replay.py
+/Tests/M6*.swift
+/Tests/run-m6-*.sh
+/Tests/check-m6-*.py

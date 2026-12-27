@@ -1,12 +1,13 @@
 import Foundation
-import AppKit
 import CoreGraphics
-import ImageIO
-import UniformTypeIdentifiers
 import Vision
 
 enum ScreenAndInput {
-    enum Err: Error { case screenCaptureNotAllowed; case captureFailed; case writeFailed; case windowNotFound }
+    enum Err: Error {
+        case screenCaptureNotAllowed, captureFailed, writeFailed
+        case windowNotFound, windowPointOutside, windowChanged, capturePointUnavailable
+        case displayNotFound, stopped
+    }
     enum CoordinateSpace: String {
         case screenPoints
         case imagePixels
@@ -24,133 +25,171 @@ enum ScreenAndInput {
         }
     }
 
-    private struct DisplayInfo {
+    private struct DisplayInfo: Equatable {
         let id: CGDirectDisplayID
         let bounds: CGRect
         let pixelWidth: Int
         let pixelHeight: Int
+        let rotation: Double
+    }
 
-        var scale: CGFloat {
-            guard bounds.width > 0 else { return 1 }
-            return CGFloat(pixelWidth) / bounds.width
+    private struct Screenshot {
+        let id: String
+        let display: DisplayInfo
+        let geometry: CaptureGeometry
+    }
+
+    // The click-through panel is visual feedback, never an automation target.
+    private static let overlayLock = NSLock()
+    private static var overlayID: CGWindowID?
+    static var overlayWindowID: CGWindowID? {
+        get { overlayLock.withLock { overlayID } }
+        set { overlayLock.withLock { overlayID = newValue } }
+    }
+
+    private static let screenshotLock = NSLock()
+    private static var screenshots: [Screenshot] = []
+
+    /// A window ID alone can outlive the surface it identified. Bind reads to
+    /// the observed owner and frame and discard stale results before disclosure.
+    struct WindowStamp {
+        let id: CGWindowID
+        let pid: pid_t
+        let bounds: CGRect
+        let onScreen: Bool
+        // Keep only a change signal in the short capture history.
+        private let titleSignature: Int?
+
+        init?(id: CGWindowID, pid expectedPID: pid_t?, info: [String: Any]) {
+            guard id != kCGNullWindowID, info["id"] as? Int == Int(id),
+                  let owner = info["pid"] as? Int, let pid = pid_t(exactly: owner), pid > 0,
+                  expectedPID == nil || expectedPID == pid,
+                  let bounds = ScreenAndInput.rect(from: info) else { return nil }
+            self.id = id
+            self.pid = pid
+            self.bounds = bounds
+            self.onScreen = info["on_screen"] as? Bool == true
+            self.titleSignature = (info["title"] as? String)?.hashValue
+        }
+
+        func matches(_ current: [String: Any]?, allowMove: Bool = false) -> Bool {
+            guard let current, let next = WindowStamp(id: id, pid: pid, info: current) else { return false }
+            return onScreen == next.onScreen && titleSignature == next.titleSignature &&
+                bounds.size == next.bounds.size && (allowMove || bounds.origin == next.bounds.origin)
+        }
+
+        @discardableResult
+        func validate() throws -> [String: Any] {
+            guard let info = ScreenAndInput.getWindowInfo(windowID: id), matches(info) else { throw Err.windowChanged }
+            return info
         }
     }
 
-    private static var lastCaptureScale: Double?
-    private static var lastCaptureBounds: CGRect?
+    private struct WindowCapture {
+        let id: String
+        let stamp: WindowStamp
+        let geometry: CaptureGeometry
+    }
 
-    // Writes /tmp/anemll_last.png and returns info JSON
-    // maxDimension: if > 0, resizes image to keep largest dimension under this limit
-    // resizeMode: .crop trims (keeps top-left if no cursor), .scale resizes proportionally
+    private static let windowCaptureLock = NSLock()
+    private static var windowCaptures: [WindowCapture] = []
+
+    enum CaptureCursor {
+        case hidden
+        case physical
+        case agent(AgentPointer.Position?)
+    }
+
+    private static func checkCapture(_ shouldContinue: () -> Bool) throws {
+        try Task.checkCancellation()
+        guard shouldContinue() else { throw CancellationError() }
+    }
+
     static func takeScreenshot(
-        path: String = "/tmp/anemll_last.png",
-        includeCursor: Bool = true,
+        path: String? = "/tmp/anemll_last.png",
+        displayID: CGDirectDisplayID? = nil,
+        cursor: CaptureCursor = .physical,
         maxDimension: Int = 0,
         resizeMode: ResizeMode = .scale,
-        returnBase64: Bool = false
-    ) throws -> [String: Any] {
-        guard CGPreflightScreenCaptureAccess() else {
-            throw Err.screenCaptureNotAllowed
-        }
+        returnBase64: Bool = false,
+        shouldContinue: () -> Bool = { true }
+    ) async throws -> [String: Any] {
+        try checkCapture(shouldContinue)
+        guard CGPreflightScreenCaptureAccess() else { throw Err.screenCaptureNotAllowed }
+        guard let display = displayInfo(id: displayID ?? CGMainDisplayID()) else { throw Err.displayNotFound }
+        let frameSource = try await ScreenCaptureBackend.frameSource(for: .display(display.id))
+        try checkCapture(shouldContinue)
+        let image = try await frameSource()
+        try checkCapture(shouldContinue)
 
-        // Capture main display (use .optionOnScreenOnly for speed)
-        let image = CGWindowListCreateImage(.infinite,
-                                            .optionOnScreenOnly,
-                                            kCGNullWindowID,
-                                            [.bestResolution])
-        guard let cgImage = image else {
-            throw Err.captureFailed
+        let pointer: CGPoint?
+        var markerBounds: CGRect?
+        switch cursor {
+        case .hidden:
+            pointer = nil
+        case .physical:
+            pointer = mouseLocation()
+        case .agent(let position):
+            let feedback = position.flatMap(AgentPointer.feedback(for:))
+            pointer = feedback?.point
+            markerBounds = feedback?.bounds
         }
-
-        let display = mainDisplayInfo()
-        if let display {
-            updateLastCaptureScale(pixelWidth: cgImage.width, pixelHeight: cgImage.height, display: display)
-        }
-
-        let baseImage: CGImage
-        if includeCursor, let withCursor = drawCursorOverlay(on: cgImage) {
-            baseImage = withCursor
+        let nativePixel = cursorPixel(pointer, in: display.bounds, image: image)
+        let capture = CaptureImage(image, maxDimension: maxDimension, mode: resizeMode, cursor: nativePixel)
+        let geometry = capture.geometry(in: display.bounds)
+        var info = capture.resizeInfo
+        info["ok"] = true
+        info["w"] = capture.image.width
+        info["h"] = capture.image.height
+        info["ts"] = Int(Date().timeIntervalSince1970)
+        info["display_id"] = Int(display.id)
+        info["screen_w"] = display.bounds.width
+        info["screen_h"] = display.bounds.height
+        info["screen_x"] = display.bounds.minX
+        info["screen_y"] = display.bounds.minY
+        info["screen_scale"] = CGFloat(image.width) / display.bounds.width
+        info["screen_pixel_w"] = image.width
+        info["screen_pixel_h"] = image.height
+        let png: Data?
+        if path != nil || returnBase64 {
+            try checkCapture(shouldContinue)
+            let marked = imageWithCursor(capture.image, point: pointer, geometry: geometry, cursor: cursor,
+                                         markerBounds: markerBounds)
+            png = try CaptureImage.pngData(marked)
         } else {
-            baseImage = cgImage
+            png = nil
         }
-
-        // Apply resizing if maxDimension is specified and image exceeds it
-        let finalImage: CGImage
-        var resizeInfo: [String: Any]? = nil
-
-        if maxDimension > 0 && (baseImage.width > maxDimension || baseImage.height > maxDimension) {
-            switch resizeMode {
-            case .crop:
-                let (cropped, info) = cropImageToMaxDimension(
-                    baseImage,
-                    maxDimension: maxDimension,
-                    cursorPosition: nil
-                )
-                finalImage = cropped ?? baseImage
-                resizeInfo = info
-                resizeInfo?["mode"] = "crop"
-            case .scale:
-                let (scaled, info) = scaleImageToMaxDimension(
-                    baseImage,
-                    maxDimension: maxDimension
-                )
-                finalImage = scaled ?? baseImage
-                resizeInfo = info
-                resizeInfo?["mode"] = "scale"
+        if returnBase64, let png { info["image_base64"] = png.base64EncodedString() }
+        try checkCapture(shouldContinue)
+        guard displayInfo(id: display.id) == display else { throw Err.displayNotFound }
+        let screenshot = Screenshot(id: UUID().uuidString, display: display, geometry: geometry)
+        try screenshotLock.withLock {
+            // Publish the file and its coordinate mapping in the same order.
+            try checkCapture(shouldContinue)
+            if let path, let png {
+                try png.write(to: URL(fileURLWithPath: path), options: .atomic)
+                info["path"] = path
             }
-        } else {
-            finalImage = baseImage
+            screenshots.append(screenshot)
+            if screenshots.count > 16 { screenshots.removeFirst() }
         }
-
-        try writePNG(cgImage: finalImage, to: URL(fileURLWithPath: path))
-        var info: [String: Any] = [
-            "ok": true,
-            "path": path,
-            "w": finalImage.width,
-            "h": finalImage.height,
-            "ts": Int(Date().timeIntervalSince1970)
-        ]
-        if returnBase64, let base64 = imageToBase64(cgImage: finalImage) {
-            info["image_base64"] = base64
-        }
-        if let resize = resizeInfo {
-            info["resized"] = true
-            info["resize_mode"] = resize["mode"]
-            info["original_w"] = resize["original_w"]
-            info["original_h"] = resize["original_h"]
-            if let trimX = resize["trim_x"] { info["trim_x"] = trimX }
-            if let trimY = resize["trim_y"] { info["trim_y"] = trimY }
-            if let scale = resize["scale"] { info["scale"] = scale }
-        }
-        if let display {
-            let scale = effectiveScale(display: display)
-            info["screen_w"] = Double(display.bounds.width)
-            info["screen_h"] = Double(display.bounds.height)
-            info["screen_x"] = Double(display.bounds.origin.x)
-            info["screen_y"] = Double(display.bounds.origin.y)
-            info["screen_scale"] = Double(scale)
-            info["screen_pixel_w"] = Int(round(Double(display.bounds.width) * scale))
-            info["screen_pixel_h"] = Int(round(Double(display.bounds.height) * scale))
-        }
+        info["screenshot_id"] = screenshot.id
         return info
     }
 
-    static func click(x: Double, y: Double, space: CoordinateSpace = .screenPoints, clickCount: Int = 1, button: CGMouseButton = .left) -> Bool {
-        guard let pt = screenPoint(x: x, y: y, space: space) else { return false }
-
+    static func click(at point: CGPoint, button: CGMouseButton = .left) -> Bool {
         let (downType, upType): (CGEventType, CGEventType) = switch button {
         case .left: (.leftMouseDown, .leftMouseUp)
         case .right: (.rightMouseDown, .rightMouseUp)
         default: (.otherMouseDown, .otherMouseUp)
         }
 
-        guard let down = CGEvent(mouseEventSource: nil, mouseType: downType, mouseCursorPosition: pt, mouseButton: button),
-              let up = CGEvent(mouseEventSource: nil, mouseType: upType, mouseCursorPosition: pt, mouseButton: button)
+        guard let down = CGEvent(mouseEventSource: nil, mouseType: downType, mouseCursorPosition: point, mouseButton: button),
+              let up = CGEvent(mouseEventSource: nil, mouseType: upType, mouseCursorPosition: point, mouseButton: button)
         else { return false }
 
-        // Set click count for double/triple clicks
-        down.setIntegerValueField(.mouseEventClickState, value: Int64(clickCount))
-        up.setIntegerValueField(.mouseEventClickState, value: Int64(clickCount))
+        down.setIntegerValueField(.mouseEventClickState, value: 1)
+        up.setIntegerValueField(.mouseEventClickState, value: 1)
 
         down.post(tap: .cghidEventTap)
         usleep(10_000)
@@ -159,14 +198,12 @@ enum ScreenAndInput {
     }
 
     /// Double-click at coordinates
-    static func doubleClick(x: Double, y: Double, space: CoordinateSpace = .screenPoints) -> Bool {
-        guard let pt = screenPoint(x: x, y: y, space: space) else { return false }
-
+    static func doubleClick(at point: CGPoint) -> Bool {
         // First click
-        guard let down1 = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left),
-              let up1 = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left),
-              let down2 = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left),
-              let up2 = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left)
+        guard let down1 = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left),
+              let up1 = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left),
+              let down2 = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left),
+              let up2 = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left)
         else { return false }
 
         down1.setIntegerValueField(.mouseEventClickState, value: 1)
@@ -184,30 +221,47 @@ enum ScreenAndInput {
         return true
     }
 
-    /// Right-click at coordinates
-    static func rightClick(x: Double, y: Double, space: CoordinateSpace = .screenPoints) -> Bool {
-        return click(x: x, y: y, space: space, clickCount: 1, button: .right)
-    }
-
-    static func move(x: Double, y: Double, space: CoordinateSpace = .screenPoints) -> Bool {
-        guard let pt = screenPoint(x: x, y: y, space: space) else { return false }
-        guard let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) else {
+    static func move(to point: CGPoint) -> Bool {
+        guard let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left) else {
             return false
         }
         move.post(tap: .cghidEventTap)
         return true
     }
 
+    /// Smooth Quartz left-button drag from `start` to `end` (sliders, video scrubbers,
+    /// scroll thumbs, split dividers).
+    static func drag(from start: CGPoint, to end: CGPoint, steps: Int = 12) -> Bool {
+        guard let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: start, mouseButton: .left),
+              let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: start, mouseButton: .left),
+              let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: end, mouseButton: .left)
+        else { return false }
+        down.setIntegerValueField(.mouseEventClickState, value: 1)
+        up.setIntegerValueField(.mouseEventClickState, value: 1)
+
+        move.post(tap: .cghidEventTap)
+        usleep(12_000)
+        down.post(tap: .cghidEventTap)
+        usleep(18_000)
+        let n = max(2, min(30, steps))
+        for i in 1...n {
+            let t = CGFloat(i) / CGFloat(n)
+            let pt = CGPoint(x: start.x + (end.x - start.x) * t, y: start.y + (end.y - start.y) * t)
+            if let dragEv = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: pt, mouseButton: .left) {
+                dragEv.post(tap: .cghidEventTap)
+            }
+            usleep(12_000)
+        }
+        up.post(tap: .cghidEventTap)
+        return true
+    }
+
     // Scroll by dx/dy in pixels. Positive dy scrolls up, negative dy scrolls down.
-    static func scroll(dx: Double = 0, dy: Double, isContinuous: Bool = true) -> Bool {
-        let wheel1 = Int32(dy.rounded())
-        let wheel2 = Int32(dx.rounded())
-        guard let ev = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: wheel1, wheel2: wheel2, wheel3: 0) else {
+    static func scroll(dx: Int32, dy: Int32) -> Bool {
+        guard let ev = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) else {
             return false
         }
-        if isContinuous {
-            ev.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
-        }
+        ev.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
         ev.post(tap: .cghidEventTap)
         return true
     }
@@ -216,19 +270,16 @@ enum ScreenAndInput {
         return CGEvent(source: nil)?.location
     }
 
-    static func imageLocation(fromScreen point: CGPoint) -> CGPoint? {
-        guard let display = mainDisplayInfo() else { return nil }
-        let scale = effectiveScale(display: display)
-        if scale <= 0 { return nil }
-
-        let xPx = (Double(point.x) - Double(display.bounds.origin.x)) * scale
-        let yPx = (Double(display.bounds.height) - (Double(point.y) - Double(display.bounds.origin.y))) * scale
-        return CGPoint(x: xPx, y: yPx)
+    static func imageLocation(fromScreen point: CGPoint, screenshotID: String? = nil) -> CGPoint? {
+        guard let geometry = screenshotGeometry(id: screenshotID) else { return nil }
+        let pixel = geometry.pixel(fromPoint: point)
+        return geometry.contains(pixel: pixel) ? pixel : nil
     }
 
-    static func type(text: String) -> Bool {
+    static func type(text: String, shouldContinue: () -> Bool) -> Bool {
         // Type by Unicode injection
         for scalar in text.unicodeScalars {
+            guard shouldContinue() else { return false }
             let value = scalar.value
             let utf16: [UniChar]
             if value <= 0xFFFF {
@@ -256,54 +307,6 @@ enum ScreenAndInput {
         return true
     }
 
-    private static func writePNG(cgImage: CGImage, to url: URL) throws {
-        // Write atomically to avoid readers seeing partial PNGs.
-        let tmpURL = URL(fileURLWithPath: url.path + ".tmp")
-        guard let dest = CGImageDestinationCreateWithURL(tmpURL as CFURL,
-                                                         UTType.png.identifier as CFString,
-                                                         1,
-                                                         nil)
-        else { throw Err.writeFailed }
-
-        CGImageDestinationAddImage(dest, cgImage, nil)
-        if !CGImageDestinationFinalize(dest) {
-            throw Err.writeFailed
-        }
-
-        guard isValidPNG(at: tmpURL) else {
-            try? FileManager.default.removeItem(at: tmpURL)
-            throw Err.writeFailed
-        }
-
-        _ = try FileManager.default.replaceItemAt(url, withItemAt: tmpURL)
-    }
-
-    private static func isValidPNG(at url: URL) -> Bool {
-        guard let fh = try? FileHandle(forReadingFrom: url) else { return false }
-        defer { try? fh.close() }
-
-        let sig = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
-        if let data = try? fh.read(upToCount: 8), data == sig {
-            return true
-        }
-        return false
-    }
-
-    // MARK: - Base64 encoding
-
-    /// Encodes a CGImage to PNG base64 string
-    static func imageToBase64(cgImage: CGImage) -> String? {
-        let mutableData = NSMutableData()
-        guard let dest = CGImageDestinationCreateWithData(mutableData, UTType.png.identifier as CFString, 1, nil) else {
-            return nil
-        }
-        CGImageDestinationAddImage(dest, cgImage, nil)
-        guard CGImageDestinationFinalize(dest) else {
-            return nil
-        }
-        return (mutableData as Data).base64EncodedString()
-    }
-
     // MARK: - OCR using Vision framework
 
     /// OCR result for a detected text element
@@ -317,234 +320,128 @@ enum ScreenAndInput {
     }
 
     /// Performs OCR on a CGImage and returns detected text with bounding boxes
-    /// Coordinates are in image pixels (top-left origin)
-    static func performOCR(on cgImage: CGImage) -> [OCRResult] {
-        var results: [OCRResult] = []
-
-        let requestHandler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-
-        let request = VNRecognizeTextRequest { request, error in
-            guard error == nil,
-                  let observations = request.results as? [VNRecognizedTextObservation] else {
-                return
-            }
-
-            let imageWidth = CGFloat(cgImage.width)
-            let imageHeight = CGFloat(cgImage.height)
-
-            for observation in observations {
-                guard let topCandidate = observation.topCandidates(1).first else { continue }
-
-                // Convert normalized coordinates to image pixels
-                // Vision uses bottom-left origin with normalized coords (0-1)
-                let boundingBox = observation.boundingBox
-
-                let x = Int(boundingBox.origin.x * imageWidth)
-                let y = Int((1.0 - boundingBox.origin.y - boundingBox.height) * imageHeight)  // Flip Y
-                let w = Int(boundingBox.width * imageWidth)
-                let h = Int(boundingBox.height * imageHeight)
-
-                results.append(OCRResult(
-                    text: topCandidate.string,
-                    x: x, y: y, w: w, h: h,
-                    confidence: topCandidate.confidence
-                ))
-            }
+    /// Vision returns normalized boxes. Convert directly to the caller's
+    /// top-left pixel grid, rounding only once even when we skipped a resize.
+    static func performOCR(on image: CGImage, reportingSize: CGSize? = nil) throws -> [OCRResult] {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .fast
+        request.usesLanguageCorrection = false
+        try VNImageRequestHandler(cgImage: image).perform([request])
+        let width = reportingSize?.width ?? CGFloat(image.width)
+        let height = reportingSize?.height ?? CGFloat(image.height)
+        return (request.results ?? []).compactMap { observation in
+            guard let candidate = observation.topCandidates(1).first else { return nil }
+            let box = observation.boundingBox
+            return OCRResult(
+                text: candidate.string,
+                x: Int(box.minX * width),
+                y: Int((1 - box.maxY) * height),
+                w: Int(box.width * width),
+                h: Int(box.height * height),
+                confidence: candidate.confidence
+            )
         }
-
-        request.recognitionLevel = .accurate
-        request.usesLanguageCorrection = true
-
-        do {
-            try requestHandler.perform([request])
-        } catch {
-            // OCR failed, return empty results
-        }
-
-        return results
     }
 
-    /// Converts OCR results to dictionary format for JSON response
-    static func ocrResultsToDictArray(_ results: [OCRResult]) -> [[String: Any]] {
-        return results.map { result in
-            [
-                "text": result.text,
-                "x": result.x,
-                "y": result.y,
-                "w": result.w,
-                "h": result.h,
-                "confidence": Double(result.confidence)
+    private static func cursorPixel(_ point: CGPoint?, in bounds: CGRect, image: CGImage) -> CGPoint? {
+        guard let point, bounds.width > 0, bounds.height > 0 else { return nil }
+        let geometry = CaptureGeometry(
+            imageSize: CGSize(width: image.width, height: image.height),
+            visibleBounds: bounds
+        )
+        let pixel = geometry.pixel(fromPoint: point)
+        return geometry.contains(pixel: pixel) ? pixel : nil
+    }
+
+    private static func imageWithCursor(
+        _ image: CGImage, point: CGPoint?, geometry: CaptureGeometry, cursor: CaptureCursor,
+        markerBounds: CGRect? = nil
+    ) -> CGImage {
+        guard let point else { return image }
+        let pixel = geometry.pixel(fromPoint: point)
+        guard geometry.contains(pixel: pixel) else { return image }
+        guard let context = CGContext(
+            data: nil, width: image.width, height: image.height, bitsPerComponent: 8,
+            bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return image }
+
+        context.draw(image, in: CGRect(origin: .zero, size: geometry.imageSize))
+        if let markerBounds {
+            let start = geometry.pixel(fromPoint: markerBounds.origin)
+            let end = geometry.pixel(fromPoint: CGPoint(x: markerBounds.maxX, y: markerBounds.maxY))
+            context.clip(to: CGRect(x: start.x, y: geometry.imageSize.height - end.y,
+                                    width: end.x - start.x, height: end.y - start.y))
+        }
+        let center = CGPoint(x: pixel.x, y: geometry.imageSize.height - pixel.y)
+        let color: CGColor
+        if case .agent = cursor {
+            color = CGColor(red: 0.06, green: 0.6, blue: 1, alpha: 1)
+        } else {
+            color = CGColor(red: 1, green: 0.1, blue: 0.1, alpha: 0.9)
+        }
+        context.setStrokeColor(color)
+        context.setFillColor(color)
+        context.setLineWidth(3)
+        context.strokeEllipse(in: CGRect(x: center.x - 12, y: center.y - 12, width: 24, height: 24))
+        context.fillEllipse(in: CGRect(x: center.x - 2, y: center.y - 2, width: 4, height: 4))
+        return context.makeImage() ?? image
+    }
+
+    static func listDisplays() -> [[String: Any]] {
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return [] }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        guard CGGetActiveDisplayList(count, &ids, &count) == .success else { return [] }
+        let mainID = CGMainDisplayID()
+        return ids.prefix(Int(count)).compactMap { id in
+            guard let display = displayInfo(id: id) else { return nil }
+            return [
+                "id": Int(id),
+                "main": id == mainID,
+                "bounds": [
+                    "x": display.bounds.minX, "y": display.bounds.minY,
+                    "w": display.bounds.width, "h": display.bounds.height
+                ],
+                "pixel_w": display.pixelWidth,
+                "pixel_h": display.pixelHeight,
+                "rotation": display.rotation
             ]
         }
     }
 
-    private static func drawCursorOverlay(on cgImage: CGImage) -> CGImage? {
-        let width = cgImage.width
-        let height = cgImage.height
-        let colorSpace = cgImage.colorSpace ?? CGColorSpaceCreateDeviceRGB()
-        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
-        guard let ctx = CGContext(data: nil,
-                                  width: width,
-                                  height: height,
-                                  bitsPerComponent: 8,
-                                  bytesPerRow: 0,
-                                  space: colorSpace,
-                                  bitmapInfo: bitmapInfo)
-        else { return nil }
-
-        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
-
-        guard let mousePt = mouseLocation(),
-              let imgPt = imageLocation(fromScreen: mousePt)
-        else { return ctx.makeImage() }
-
-        let x = CGFloat(imgPt.x)
-        let y = CGFloat(imgPt.y)
-        let yFlip = CGFloat(height) - y
-
-        let radius: CGFloat = 12
-        let strokeWidth: CGFloat = 3
-        ctx.setStrokeColor(CGColor(red: 1.0, green: 0.2, blue: 0.2, alpha: 0.9))
-        ctx.setLineWidth(strokeWidth)
-        ctx.strokeEllipse(in: CGRect(x: x - radius, y: yFlip - radius, width: radius * 2, height: radius * 2))
-
-        // Small center dot for visibility
-        ctx.setFillColor(CGColor(red: 1.0, green: 0.2, blue: 0.2, alpha: 0.9))
-        ctx.fillEllipse(in: CGRect(x: x - 2, y: yFlip - 2, width: 4, height: 4))
-
-        return ctx.makeImage()
-    }
-
-    /// Draws cursor overlay for window captures
-    /// windowBounds is from CGWindowListCopyWindowInfo (origin top-left in Quartz screen coords)
-    /// Returns nil only if cursor position cannot be determined or is far outside window
-    private static func drawCursorOverlayForWindow(on cgImage: CGImage, windowBounds: CGRect) -> CGImage? {
-        guard let mousePt = mouseLocation() else { return nil }
-
-        // Mouse location from CGEvent is in Quartz coordinates (origin top-left of main display)
-        // Window bounds from CGWindowListCopyWindowInfo are also in Quartz coordinates (origin top-left)
-        // So we can directly compare them!
-
-        // Calculate cursor position relative to window's top-left corner
-        // mousePt.y is already in top-left origin (Quartz global coordinates)
-        var relativeX = mousePt.x - windowBounds.origin.x
-        var relativeY = mousePt.y - windowBounds.origin.y
-
-        // Check if cursor is outside window bounds
-        let padding: CGFloat = 30  // Padding to allow cursor ring to show at edges
-        let isOutside = relativeX < -padding || relativeX > windowBounds.width + padding ||
-                        relativeY < -padding || relativeY > windowBounds.height + padding
-
-        if isOutside {
-            // Cursor is too far outside window, don't draw
-            return nil
-        }
-
-        // Clamp to window bounds (keep cursor visible even if slightly outside)
-        relativeX = max(0, min(relativeX, windowBounds.width))
-        relativeY = max(0, min(relativeY, windowBounds.height))
-
-        // Calculate scale between window points and image pixels
-        // Window capture images are typically at 2x retina scale
-        let scaleX = CGFloat(cgImage.width) / windowBounds.width
-        let scaleY = CGFloat(cgImage.height) / windowBounds.height
-
-        // Convert to image pixel coordinates (top-left origin in image)
-        let imgX = relativeX * scaleX
-        let imgY = relativeY * scaleY
-
-        // Draw the overlay
-        let width = cgImage.width
-        let height = cgImage.height
-        let colorSpace = cgImage.colorSpace ?? CGColorSpaceCreateDeviceRGB()
-        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
-        guard let ctx = CGContext(data: nil,
-                                  width: width,
-                                  height: height,
-                                  bitsPerComponent: 8,
-                                  bytesPerRow: 0,
-                                  space: colorSpace,
-                                  bitmapInfo: bitmapInfo)
-        else { return nil }
-
-        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
-
-        // CGContext has origin at bottom-left, so flip Y for drawing
-        // imgY is from top, so we need: height - imgY
-        let yFlip = CGFloat(height) - imgY
-
-        // Draw cursor ring (red circle with better visibility)
-        let radius: CGFloat = 14
-        let strokeWidth: CGFloat = 4
-        ctx.setStrokeColor(CGColor(red: 1.0, green: 0.1, blue: 0.1, alpha: 1.0))
-        ctx.setLineWidth(strokeWidth)
-        ctx.strokeEllipse(in: CGRect(x: imgX - radius, y: yFlip - radius, width: radius * 2, height: radius * 2))
-
-        // Draw center dot (filled)
-        ctx.setFillColor(CGColor(red: 1.0, green: 0.1, blue: 0.1, alpha: 1.0))
-        ctx.fillEllipse(in: CGRect(x: imgX - 3, y: yFlip - 3, width: 6, height: 6))
-
-        return ctx.makeImage()
-    }
-
-    private static func updateLastCaptureScale(pixelWidth: Int, pixelHeight: Int, display: DisplayInfo) {
-        let w = Double(display.bounds.width)
-        let h = Double(display.bounds.height)
-        guard w > 0, h > 0 else { return }
-
-        let sx = Double(pixelWidth) / w
-        let sy = Double(pixelHeight) / h
-        let scale = normalizedScale(sx, sy)
-        guard scale > 0.1, scale < 10 else { return }
-
-        lastCaptureScale = scale
-        lastCaptureBounds = display.bounds
-    }
-
-    private static func effectiveScale(display: DisplayInfo) -> Double {
-        if let lastScale = lastCaptureScale,
-           let lastBounds = lastCaptureBounds,
-           abs(lastBounds.width - display.bounds.width) < 0.5,
-           abs(lastBounds.height - display.bounds.height) < 0.5,
-           lastScale > 0.1, lastScale < 10 {
-            return lastScale
-        }
-
-        if let backing = NSScreen.main?.backingScaleFactor, backing > 0 {
-            return Double(backing)
-        }
-
-        return Double(display.scale)
-    }
-
-    private static func normalizedScale(_ sx: Double, _ sy: Double) -> Double {
-        guard sx.isFinite, sy.isFinite, sx > 0, sy > 0 else { return 0 }
-        if abs(sx - sy) <= 0.05 {
-            return (sx + sy) / 2.0
-        }
-        return 0
-    }
-
-    private static func mainDisplayInfo() -> DisplayInfo? {
-        let id = CGMainDisplayID()
+    private static func displayInfo(id: CGDirectDisplayID) -> DisplayInfo? {
+        guard CGDisplayIsActive(id) != 0 else { return nil }
         let bounds = CGDisplayBounds(id)
-        let pixelWidth = Int(CGDisplayPixelsWide(id))
-        let pixelHeight = Int(CGDisplayPixelsHigh(id))
-        return DisplayInfo(id: id, bounds: bounds, pixelWidth: pixelWidth, pixelHeight: pixelHeight)
+        let width = CGDisplayPixelsWide(id)
+        let height = CGDisplayPixelsHigh(id)
+        guard bounds.width > 0, bounds.height > 0, width > 0, height > 0 else { return nil }
+        return DisplayInfo(id: id, bounds: bounds, pixelWidth: width, pixelHeight: height, rotation: CGDisplayRotation(id))
     }
 
-    private static func screenPoint(x: Double, y: Double, space: CoordinateSpace) -> CGPoint? {
+    private static func screenshotGeometry(id: String?) -> CaptureGeometry? {
+        let screenshot = screenshotLock.withLock {
+            if let id { return screenshots.first(where: { $0.id == id }) }
+            return screenshots.last
+        }
+        if let screenshot {
+            guard screenshot.display == displayInfo(id: screenshot.display.id) else { return nil }
+            return screenshot.geometry
+        }
+        guard id == nil, let display = displayInfo(id: CGMainDisplayID()) else { return nil }
+        return CaptureGeometry(
+            imageSize: CGSize(width: display.pixelWidth, height: display.pixelHeight),
+            visibleBounds: display.bounds
+        )
+    }
+
+    static func screenPoint(from point: CGPoint, space: CoordinateSpace, screenshotID: String?) -> CGPoint? {
         switch space {
         case .screenPoints:
-            return CGPoint(x: x, y: y)
+            return point
         case .imagePixels:
-            guard let display = mainDisplayInfo() else { return nil }
-            let scale = effectiveScale(display: display)
-            if scale <= 0 { return nil }
-
-            let xPt = x / scale + Double(display.bounds.origin.x)
-            let yPt = (Double(display.bounds.height) - (y / scale)) + Double(display.bounds.origin.y)
-            return CGPoint(x: xPt, y: yPt)
+            guard let geometry = screenshotGeometry(id: screenshotID), geometry.contains(pixel: point) else { return nil }
+            return geometry.point(fromImage: point)
         }
     }
 
@@ -564,6 +461,11 @@ enum ScreenAndInput {
         case scale  // Scale down proportionally (loses pixel accuracy for clicks)
     }
 
+    private static func milliseconds(since start: ContinuousClock.Instant) -> Double {
+        let delta = start.duration(to: .now).components
+        return Double(delta.seconds) * 1_000 + Double(delta.attoseconds) / 1e15
+    }
+
     /// Captures a specific window by ID, PID, app name, or title
     /// Priority: windowID > pid > app > title (uses first match)
     /// maxDimension: if > 0, resizes image to keep largest dimension under this limit
@@ -576,320 +478,172 @@ enum ScreenAndInput {
         app: String? = nil,
         title: String? = nil,
         path: String? = "/tmp/anemll_window.png",
-        includeCursor: Bool = true,
+        cursor: CaptureCursor = .physical,
         maxDimension: Int = 0,
         resizeMode: ResizeMode = .crop,
         returnBase64: Bool = false,
-        runOCR: Bool = false
+        runOCR: Bool = false,
+        onRead: (CGWindowID, pid_t, CGSize) -> Void = { _, _, _ in },
+        shouldContinue: () -> Bool = { true }
+    ) async throws -> [String: Any] {
+        let started = ContinuousClock.now
+        try checkCapture(shouldContinue)
+        guard CGPreflightScreenCaptureAccess() else { throw Err.screenCaptureNotAllowed }
+        guard let id = findWindowID(windowID: windowID, pid: pid, app: app, title: title),
+              let info = getWindowInfo(windowID: id),
+              let stamp = WindowStamp(id: id, pid: pid, info: info)
+        else { throw Err.windowNotFound }
+        let frameSource = try await ScreenCaptureBackend.frameSource(for: .window(stamp))
+        try checkCapture(shouldContinue)
+        let image = try await frameSource()
+        try checkCapture(shouldContinue)
+        onRead(id, stamp.pid, stamp.bounds.size)
+        return try processWindowFrame(image, stamp: stamp, started: started,
+                                      cursor: cursor, maxDimension: maxDimension, resizeMode: resizeMode,
+                                      path: path, returnBase64: returnBase64, runOCR: runOCR,
+                                      shouldContinue: shouldContinue)
+    }
+
+    static func processWindowFrame(
+        _ image: CGImage, stamp: WindowStamp, started: ContinuousClock.Instant,
+        cursor: CaptureCursor, maxDimension: Int, resizeMode: ResizeMode,
+        path: String?, returnBase64: Bool, runOCR: Bool, shouldContinue: () -> Bool = { true }
     ) throws -> [String: Any] {
-        guard CGPreflightScreenCaptureAccess() else {
-            throw Err.screenCaptureNotAllowed
+        try checkCapture(shouldContinue)
+        let captureMS = milliseconds(since: started)
+        let resizeStart = ContinuousClock.now
+        let bounds = stamp.bounds
+        let needsPNG = path != nil || returnBase64
+        let point: CGPoint?
+        switch cursor {
+        case .hidden:
+            point = nil
+        case .physical:
+            point = mouseLocation()
+        case .agent(let position):
+            point = position?.point(in: stamp.id, owner: stamp.pid, bounds: bounds)
         }
-
-        // Find the target window
-        guard let targetWindowID = findWindowID(windowID: windowID, pid: pid, app: app, title: title) else {
-            throw Err.windowNotFound
-        }
-
-        // Get window bounds for cursor overlay calculation
-        let windowInfo = getWindowInfo(windowID: targetWindowID)
-        let windowBounds: CGRect?
-        if let bounds = windowInfo?["bounds"] as? [String: Double],
-           let x = bounds["x"], let y = bounds["y"],
-           let w = bounds["w"], let h = bounds["h"] {
-            windowBounds = CGRect(x: x, y: y, width: w, height: h)
-        } else {
-            windowBounds = nil
-        }
-
-        // Capture the specific window
-        guard let cgImage = CGWindowListCreateImage(
-            .null,
-            .optionIncludingWindow,
-            targetWindowID,
-            [.bestResolution, .boundsIgnoreFraming]
-        ) else {
-            throw Err.captureFailed
-        }
-
-        // Apply cursor overlay if requested and cursor is within window bounds
-        var processedImage: CGImage
-        var cursorPositionInImage: CGPoint? = nil
-
-        if includeCursor, let bounds = windowBounds {
-            // Calculate cursor position in image coordinates for trimming
-            if let mousePt = mouseLocation(), let mainScreen = NSScreen.main {
-                let screenHeight = mainScreen.frame.height
-                let mouseYTopLeft = screenHeight - mousePt.y
-                let relativeX = mousePt.x - bounds.origin.x
-                let relativeY = mouseYTopLeft - bounds.origin.y
-
-                let scaleX = CGFloat(cgImage.width) / bounds.width
-                let scaleY = CGFloat(cgImage.height) / bounds.height
-
-                let imgX = relativeX * scaleX
-                let imgY = relativeY * scaleY
-
-                // Check if cursor is within window
-                if imgX >= 0 && imgX < CGFloat(cgImage.width) &&
-                   imgY >= 0 && imgY < CGFloat(cgImage.height) {
-                    cursorPositionInImage = CGPoint(x: imgX, y: imgY)
-                }
-            }
-
-            if let withCursor = drawCursorOverlayForWindow(on: cgImage, windowBounds: bounds) {
-                processedImage = withCursor
-            } else {
-                processedImage = cgImage
-            }
-        } else {
-            processedImage = cgImage
-        }
-
-        // Apply resizing if maxDimension is specified and image exceeds it
-        let finalImage: CGImage
-        var resizeInfo: [String: Any]? = nil
-
-        if maxDimension > 0 && (processedImage.width > maxDimension || processedImage.height > maxDimension) {
-            switch resizeMode {
-            case .crop:
-                let (cropped, info) = cropImageToMaxDimension(
-                    processedImage,
-                    maxDimension: maxDimension,
-                    cursorPosition: cursorPositionInImage
-                )
-                finalImage = cropped ?? processedImage
-                resizeInfo = info
-                resizeInfo?["mode"] = "crop"
-
-            case .scale:
-                let (scaled, info) = scaleImageToMaxDimension(
-                    processedImage,
-                    maxDimension: maxDimension
-                )
-                finalImage = scaled ?? processedImage
-                resizeInfo = info
-                resizeInfo?["mode"] = "scale"
-            }
-        } else {
-            finalImage = processedImage
-        }
-
-        // Write to file if path is provided
-        if let path = path {
-            try writePNG(cgImage: finalImage, to: URL(fileURLWithPath: path))
-        }
-
-        var info: [String: Any] = [
-            "ok": true,
-            "w": finalImage.width,
-            "h": finalImage.height,
-            "window_id": Int(targetWindowID),
-            "ts": Int(Date().timeIntervalSince1970)
-        ]
-
-        if let path = path {
-            info["path"] = path
-        }
-
-        // Add resize info if image was resized
-        if let resize = resizeInfo {
-            info["resized"] = true
-            info["resize_mode"] = resize["mode"]
-            info["original_w"] = resize["original_w"]
-            info["original_h"] = resize["original_h"]
-            if let trimX = resize["trim_x"] { info["trim_x"] = trimX }
-            if let trimY = resize["trim_y"] { info["trim_y"] = trimY }
-            if let scale = resize["scale"] { info["scale"] = scale }
-        }
-
-        if let app = windowInfo?["app"] {
-            info["app"] = app
-        }
-        if let title = windowInfo?["title"] {
-            info["title"] = title
-        }
-        if let pid = windowInfo?["pid"] {
-            info["pid"] = pid
-        }
-        if let bounds = windowInfo?["bounds"] {
-            info["bounds"] = bounds
-        }
-
-        // Add base64 image if requested
-        if returnBase64 {
-            if let base64 = imageToBase64(cgImage: finalImage) {
-                info["image_base64"] = base64
-            }
-        }
-
-        // Run OCR if requested
+        let nativePixel = cursorPixel(point, in: bounds, image: image)
+        let capture = CaptureImage(image, maxDimension: maxDimension, mode: resizeMode,
+                                   cursor: nativePixel, ocrOnly: runOCR && !needsPNG)
+        let windowGeometry = capture.geometry(in: CGRect(origin: .zero, size: bounds.size))
+        var result = capture.resizeInfo
+        result["capture_ms"] = captureMS
+        result["resize_ms"] = milliseconds(since: resizeStart)
+        result["ok"] = true
+        result["w"] = Int(windowGeometry.imageSize.width)
+        result["h"] = Int(windowGeometry.imageSize.height)
+        result["window_id"] = Int(stamp.id)
+        result["ts"] = Int(Date().timeIntervalSince1970)
         if runOCR {
-            let ocrResults = performOCR(on: finalImage)
-
-            // Calculate scale factor for converting OCR pixel coords to window point coords
-            // OCR returns image pixels, but /click_window expects window points
-            var ocrScale: Double = 1.0
-            if let bounds = windowBounds {
-                // Scale is image pixels / window points
-                ocrScale = Double(finalImage.width) / Double(bounds.width)
+            try checkCapture(shouldContinue)
+            let ocrStart = ContinuousClock.now
+            let results: [OCRResult]
+            do {
+                results = try performOCR(on: capture.image, reportingSize: windowGeometry.imageSize)
+            } catch {
+                results = []
+                result["ocr_error"] = error.localizedDescription
             }
-
-            // Convert OCR results with scale-adjusted coordinates for clicking
-            var ocrDicts = ocrResultsToDictArray(ocrResults)
-            for i in 0..<ocrDicts.count {
-                // Add click_x, click_y that are ready to use with /click_window offset_x, offset_y
-                if let x = ocrDicts[i]["x"] as? Int,
-                   let y = ocrDicts[i]["y"] as? Int,
-                   let w = ocrDicts[i]["w"] as? Int,
-                   let h = ocrDicts[i]["h"] as? Int {
-                    // Center of the text bounding box, converted to window points
-                    let centerX = Double(x) + Double(w) / 2.0
-                    let centerY = Double(y) + Double(h) / 2.0
-                    ocrDicts[i]["click_x"] = Int(centerX / ocrScale)
-                    ocrDicts[i]["click_y"] = Int(centerY / ocrScale)
-                }
+            result["ocr_ms"] = milliseconds(since: ocrStart)
+            result["ocr_input_w"] = capture.image.width
+            result["ocr_input_h"] = capture.image.height
+            result["ocr"] = results.map { observation -> [String: Any] in
+                let center = CGPoint(
+                    x: CGFloat(observation.x) + CGFloat(observation.w) / 2,
+                    y: CGFloat(observation.y) + CGFloat(observation.h) / 2
+                )
+                let click = windowGeometry.point(fromImage: center)
+                return [
+                    "text": observation.text,
+                    "x": observation.x,
+                    "y": observation.y,
+                    "w": observation.w,
+                    "h": observation.h,
+                    "confidence": Double(observation.confidence),
+                    "click_x": Int(click.x),
+                    "click_y": Int(click.y)
+                ]
             }
-
-            info["ocr"] = ocrDicts
-            info["ocr_count"] = ocrResults.count
-            info["ocr_scale"] = ocrScale
+            result["ocr_count"] = results.count
+            result["ocr_scale"] = windowGeometry.imageSize.width / windowGeometry.visibleBounds.width
         }
-
-        return info
-    }
-
-    /// Crops an image to fit within maxDimension, preserving the region containing the cursor
-    /// Returns the cropped image and info about the crop operation
-    private static func cropImageToMaxDimension(
-        _ image: CGImage,
-        maxDimension: Int,
-        cursorPosition: CGPoint?
-    ) -> (CGImage?, [String: Any]) {
-        let width = image.width
-        let height = image.height
-        let maxDim = CGFloat(maxDimension)
-
-        var cropRect = CGRect(x: 0, y: 0, width: width, height: height)
-        var info: [String: Any] = [
-            "original_w": width,
-            "original_h": height
-        ]
-
-        // Trim width if needed
-        if CGFloat(width) > maxDim {
-            let excess = CGFloat(width) - maxDim
-
-            if let cursor = cursorPosition {
-                // Cursor-aware trimming for width
-                let cursorX = cursor.x
-
-                if cursorX < maxDim / 2 {
-                    // Cursor in left half - keep left, trim from right
-                    cropRect.origin.x = 0
-                } else if cursorX > CGFloat(width) - maxDim / 2 {
-                    // Cursor in right portion - keep right, trim from left
-                    cropRect.origin.x = excess
-                } else {
-                    // Cursor in middle - center the crop around cursor
-                    cropRect.origin.x = cursorX - maxDim / 2
-                }
-            } else {
-                // No cursor - trim from right (keep top-left)
-                cropRect.origin.x = 0
-            }
-            cropRect.size.width = maxDim
+        let png: Data?
+        if needsPNG {
+            try checkCapture(shouldContinue)
+            let encodeStart = ContinuousClock.now
+            let marked = imageWithCursor(capture.image, point: point, geometry: capture.geometry(in: bounds), cursor: cursor)
+            png = try CaptureImage.pngData(marked)
+            if returnBase64 { result["image_base64"] = png?.base64EncodedString() }
+            result["encode_ms"] = milliseconds(since: encodeStart)
+        } else {
+            png = nil
+            result["encode_ms"] = 0.0
         }
-
-        // Trim height if needed
-        if CGFloat(height) > maxDim {
-            let excess = CGFloat(height) - maxDim
-
-            if let cursor = cursorPosition {
-                // Cursor-aware trimming for height
-                let cursorY = cursor.y
-
-                if cursorY < maxDim / 2 {
-                    // Cursor in top half - keep top, trim from bottom
-                    cropRect.origin.y = 0
-                } else if cursorY > CGFloat(height) - maxDim / 2 {
-                    // Cursor in bottom portion - keep bottom, trim from top
-                    cropRect.origin.y = excess
-                } else {
-                    // Cursor in middle - center the crop around cursor
-                    cropRect.origin.y = cursorY - maxDim / 2
-                }
-            } else {
-                // No cursor - trim from bottom (keep top)
-                cropRect.origin.y = 0
-            }
-            cropRect.size.height = maxDim
+        // A tab switch or resize during Vision or PNG encoding invalidates the
+        // image and its offsets. Do not publish that frame to disk or the client.
+        try checkCapture(shouldContinue)
+        let info = try stamp.validate()
+        for key in ["app", "title", "pid", "bounds"] { result[key] = info[key] }
+        try checkCapture(shouldContinue)
+        if let png, let path {
+            try png.write(to: URL(fileURLWithPath: path), options: .atomic)
+            result["path"] = path
         }
-
-        info["trim_x"] = Int(cropRect.origin.x)
-        info["trim_y"] = Int(cropRect.origin.y)
-
-        // CGImage.cropping uses bottom-left origin, but our coordinates are top-left
-        // Need to flip Y for the crop rect
-        let flippedY = CGFloat(height) - cropRect.origin.y - cropRect.size.height
-        let cgCropRect = CGRect(
-            x: cropRect.origin.x,
-            y: flippedY,
-            width: cropRect.size.width,
-            height: cropRect.size.height
+        let observation = WindowCapture(
+            id: UUID().uuidString, stamp: stamp, geometry: windowGeometry
         )
-
-        let cropped = image.cropping(to: cgCropRect)
-        return (cropped, info)
+        windowCaptureLock.withLock {
+            windowCaptures.append(observation)
+            if windowCaptures.count > 16 { windowCaptures.removeFirst() }
+        }
+        result["capture_id"] = observation.id
+        result["total_ms"] = milliseconds(since: started)
+        return result
     }
 
-    /// Scales an image proportionally to fit within maxDimension
-    /// Returns the scaled image and info about the scale operation
-    /// WARNING: Scaling loses pixel accuracy - click coordinates must be multiplied by scale factor
-    private static func scaleImageToMaxDimension(
-        _ image: CGImage,
-        maxDimension: Int
-    ) -> (CGImage?, [String: Any]) {
-        let width = image.width
-        let height = image.height
-        let maxDim = CGFloat(maxDimension)
+    static func offsetFromCapture(
+        _ captureID: String, windowID: CGWindowID, pid: pid_t?, pixel: CGPoint
+    ) throws -> (offset: CGPoint, pid: pid_t, size: CGSize) {
+        let capture = windowCaptureLock.withLock { windowCaptures.first(where: { $0.id == captureID }) }
+        guard let capture, capture.stamp.id == windowID,
+              pid == nil || pid == capture.stamp.pid,
+              capture.geometry.contains(pixel: pixel),
+              capture.stamp.matches(getWindowInfo(windowID: windowID), allowMove: true)
+        else { throw Err.capturePointUnavailable }
+        return (capture.geometry.point(fromImage: pixel), capture.stamp.pid, capture.stamp.bounds.size)
+    }
 
-        var info: [String: Any] = [
-            "original_w": width,
-            "original_h": height
-        ]
-
-        // Calculate scale factor to fit within maxDimension
-        let scale = min(maxDim / CGFloat(width), maxDim / CGFloat(height))
-        let newWidth = Int(CGFloat(width) * scale)
-        let newHeight = Int(CGFloat(height) * scale)
-
-        info["scale"] = Double(scale)
-
-        // Create scaled image
-        let colorSpace = image.colorSpace ?? CGColorSpaceCreateDeviceRGB()
-        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
-        guard let ctx = CGContext(data: nil,
-                                  width: newWidth,
-                                  height: newHeight,
-                                  bitsPerComponent: 8,
-                                  bytesPerRow: 0,
-                                  space: colorSpace,
-                                  bitmapInfo: bitmapInfo)
-        else { return (nil, info) }
-
-        ctx.interpolationQuality = .high
-        ctx.draw(image, in: CGRect(x: 0, y: 0, width: newWidth, height: newHeight))
-
-        return (ctx.makeImage(), info)
+    private static func rect(from info: [String: Any]) -> CGRect? {
+        guard let bounds = info["bounds"] as? [String: Double],
+              let x = bounds["x"], let y = bounds["y"],
+              let width = bounds["w"], let height = bounds["h"],
+              x.isFinite, y.isFinite, width.isFinite, height.isFinite, width > 0, height > 0
+        else { return nil }
+        return CGRect(x: x, y: y, width: width, height: height)
     }
 
     // MARK: - Burst capture
 
+    /// A requested interval may be a full minute. Check revocation during
+    /// longer waits so a stopped burst can promptly discard its partial files.
+    static func waitForFrame(
+        until deadline: ContinuousClock.Instant, shouldContinue: () -> Bool
+    ) async throws {
+        let clock = ContinuousClock()
+        while true {
+            try Task.checkCancellation()
+            guard shouldContinue() else { throw Err.stopped }
+            let now = clock.now
+            guard now < deadline else { return }
+            try await clock.sleep(until: min(deadline, now.advanced(by: .milliseconds(100))))
+        }
+    }
+
     /// Captures multiple frames rapidly for animation/video analysis
     /// - count: number of frames to capture (default 10)
     /// - intervalMs: milliseconds between captures (default 100 = 10 fps)
-    /// - Returns array of capture info dictionaries, images saved as burst_0.png, burst_1.png, etc.
+    /// - Returns the paths of the frames written for this request.
     static func burstCapture(
         windowID: CGWindowID? = nil,
         pid: pid_t? = nil,
@@ -899,248 +653,119 @@ enum ScreenAndInput {
         intervalMs: Int = 100,
         maxDimension: Int = 0,
         resizeMode: ResizeMode = .crop,
-        basePath: String = "/tmp/anemll_burst"
-    ) throws -> [String: Any] {
+        basePath: String = "/tmp/anemll_burst_\(UUID().uuidString)",
+        onRead: (CGWindowID, pid_t, CGSize) -> Void = { _, _, _ in },
+        shouldContinue: () -> Bool = { true }
+    ) async throws -> [String: Any] {
+        guard shouldContinue() else { throw Err.stopped }
         guard CGPreflightScreenCaptureAccess() else {
             throw Err.screenCaptureNotAllowed
         }
 
-        let isWindowCapture = windowID != nil || pid != nil || app != nil || title != nil
-        var targetWindowID: CGWindowID? = nil
-
-        if isWindowCapture {
-            guard let winID = findWindowID(windowID: windowID, pid: pid, app: app, title: title) else {
+        let target: ScreenCaptureBackend.Target
+        if windowID != nil || pid != nil || app != nil || title != nil {
+            guard let winID = findWindowID(windowID: windowID, pid: pid, app: app, title: title),
+                  let info = getWindowInfo(windowID: winID),
+                  let stamp = WindowStamp(id: winID, pid: pid, info: info)
+            else {
                 throw Err.windowNotFound
             }
-            targetWindowID = winID
+            target = .window(stamp)
+        } else {
+            target = .display(CGMainDisplayID())
         }
+        let frameSource = try await ScreenCaptureBackend.frameSource(for: target)
 
         var frames: [[String: Any]] = []
-        let startTime = Date()
-
-        for i in 0..<count {
-            let framePath = "\(basePath)_\(i).png"
-
-            // Capture frame
-            let cgImage: CGImage?
-            if let winID = targetWindowID {
-                cgImage = CGWindowListCreateImage(
-                    .null,
-                    .optionIncludingWindow,
-                    winID,
-                    [.bestResolution, .boundsIgnoreFraming]
-                )
-            } else {
-                cgImage = CGWindowListCreateImage(
-                    .infinite,
-                    .optionOnScreenOnly,
-                    kCGNullWindowID,
-                    [.bestResolution]
-                )
-            }
-
-            guard let image = cgImage else { continue }
-
-            // Apply resizing if needed
-            var finalImage = image
-            var resizeInfo: [String: Any]? = nil
-
-            if maxDimension > 0 && (image.width > maxDimension || image.height > maxDimension) {
-                switch resizeMode {
-                case .crop:
-                    let (cropped, info) = cropImageToMaxDimension(image, maxDimension: maxDimension, cursorPosition: nil)
-                    if let cropped = cropped { finalImage = cropped }
-                    resizeInfo = info
-                case .scale:
-                    let (scaled, info) = scaleImageToMaxDimension(image, maxDimension: maxDimension)
-                    if let scaled = scaled { finalImage = scaled }
-                    resizeInfo = info
+        var complete = false
+        defer {
+            if !complete {
+                for frame in frames {
+                    if let path = frame["path"] as? String { try? FileManager.default.removeItem(atPath: path) }
                 }
             }
+        }
+        let startTime = ContinuousClock.now
 
-            // Write frame
+        let frameCount = max(1, min(count, 100))
+        let interval = max(10, min(intervalMs, 60_000))
+        let clock = ContinuousClock()
+        var nextFrame = clock.now
+        for i in 0..<frameCount {
+            try await waitForFrame(until: nextFrame, shouldContinue: shouldContinue)
+            nextFrame = clock.now.advanced(by: .milliseconds(interval))
+            let image: CGImage
             do {
-                try writePNG(cgImage: finalImage, to: URL(fileURLWithPath: framePath))
+                image = try await frameSource()
+            } catch Err.windowChanged {
+                throw Err.windowChanged
+            } catch {
+                try Task.checkCancellation()
+                continue
+            }
+            guard shouldContinue() else { throw Err.stopped }
+            if case .window(let stamp) = target { onRead(stamp.id, stamp.pid, stamp.bounds.size) }
+
+            let capture = CaptureImage(image, maxDimension: maxDimension, mode: resizeMode)
+            var frameInfo = capture.resizeInfo
+            guard let data = try? CaptureImage.pngData(capture.image) else { continue }
+            guard shouldContinue() else { throw Err.stopped }
+            if case .window(let stamp) = target { try stamp.validate() }
+            let path = "\(basePath)_\(i).png"
+            do {
+                try data.write(to: URL(fileURLWithPath: path), options: .atomic)
             } catch {
                 continue
             }
 
-            var frameInfo: [String: Any] = [
-                "frame": i,
-                "path": framePath,
-                "w": finalImage.width,
-                "h": finalImage.height,
-                "ts": Int(Date().timeIntervalSince1970 * 1000)
-            ]
-
-            if let resize = resizeInfo {
-                frameInfo["original_w"] = resize["original_w"]
-                frameInfo["original_h"] = resize["original_h"]
-            }
-
+            frameInfo["path"] = path
+            frameInfo["frame"] = i
+            frameInfo["w"] = capture.image.width
+            frameInfo["h"] = capture.image.height
+            frameInfo["ts"] = Int(Date().timeIntervalSince1970 * 1000)
             frames.append(frameInfo)
-
-            // Wait for next frame (except after last frame)
-            if i < count - 1 {
-                usleep(UInt32(intervalMs * 1000))
-            }
         }
 
-        let duration = Date().timeIntervalSince(startTime)
+        try Task.checkCancellation()
+        guard shouldContinue() else { throw Err.stopped }
+        guard !frames.isEmpty else { throw Err.captureFailed }
+        complete = true
+        let elapsed = startTime.duration(to: .now).components
+        let duration = Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1_000_000_000_000_000_000
 
         return [
             "ok": true,
             "count": frames.count,
-            "requested": count,
-            "interval_ms": intervalMs,
+            "requested": frameCount,
+            "interval_ms": interval,
             "duration_ms": Int(duration * 1000),
             "fps": frames.count > 1 ? Double(frames.count - 1) / duration : 0,
             "frames": frames
         ]
     }
 
-    /// Moves the cursor to a position within a specific window
-    /// By default moves to the center of the window
-    /// offsetX/offsetY are relative to the window's top-left corner (in points)
-    /// If offsetX/offsetY are nil, cursor moves to center
-    static func moveCursorToWindow(
-        windowID: CGWindowID? = nil,
-        pid: pid_t? = nil,
-        app: String? = nil,
-        title: String? = nil,
-        offsetX: Double? = nil,
-        offsetY: Double? = nil
-    ) throws -> [String: Any] {
-        // Find the target window
-        guard let targetWindowID = findWindowID(windowID: windowID, pid: pid, app: app, title: title) else {
-            throw Err.windowNotFound
-        }
+    static func windowPoint(
+        windowID: CGWindowID?, pid: pid_t?, app: String?, title: String?,
+        offset: CGPoint?, expectedSize: CGSize? = nil
+    ) throws -> (CGPoint, [String: Any]) {
+        guard let id = findWindowID(windowID: windowID, pid: pid, app: app, title: title),
+              var info = getWindowInfo(windowID: id),
+              info["on_screen"] as? Bool == true,
+              pid.map({ Int($0) == info["pid"] as? Int }) ?? true,
+              let bounds = rect(from: info)
+        else { throw Err.windowNotFound }
+        if let expectedSize, expectedSize != bounds.size { throw Err.windowChanged }
 
-        // Get window bounds
-        guard let windowInfo = getWindowInfo(windowID: targetWindowID),
-              let bounds = windowInfo["bounds"] as? [String: Double],
-              let winX = bounds["x"],
-              let winY = bounds["y"],
-              let winW = bounds["w"],
-              let winH = bounds["h"]
-        else {
-            throw Err.windowNotFound
-        }
+        let point = offset.map { CGPoint(x: bounds.minX + $0.x, y: bounds.minY + $0.y) }
+            ?? CGPoint(x: bounds.midX, y: bounds.midY)
+        guard point.x >= bounds.minX, point.x < bounds.maxX,
+              point.y >= bounds.minY, point.y < bounds.maxY
+        else { throw Err.windowPointOutside }
 
-        // Calculate target position
-        let targetX: Double
-        let targetY: Double
-
-        if let offX = offsetX, let offY = offsetY {
-            // Use provided offset from window's top-left
-            targetX = winX + offX
-            targetY = winY + offY
-        } else {
-            // Default to center of window
-            targetX = winX + winW / 2.0
-            targetY = winY + winH / 2.0
-        }
-
-        // Move the cursor
-        guard let moveEvent = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: CGPoint(x: targetX, y: targetY), mouseButton: .left) else {
-            throw Err.captureFailed
-        }
-        moveEvent.post(tap: .cghidEventTap)
-
-        var info: [String: Any] = [
-            "ok": true,
-            "window_id": Int(targetWindowID),
-            "cursor_x": targetX,
-            "cursor_y": targetY
-        ]
-
-        if let app = windowInfo["app"] {
-            info["app"] = app
-        }
-        if let title = windowInfo["title"] {
-            info["title"] = title
-        }
-        if let pid = windowInfo["pid"] {
-            info["pid"] = pid
-        }
-        info["bounds"] = bounds
-
-        return info
-    }
-
-    /// Clicks at a position within a specific window
-    /// offsetX/offsetY are relative to the window's top-left corner (in points)
-    /// If offsetX/offsetY are nil, clicks at center of window
-    static func clickInWindow(
-        windowID: CGWindowID? = nil,
-        pid: pid_t? = nil,
-        app: String? = nil,
-        title: String? = nil,
-        offsetX: Double? = nil,
-        offsetY: Double? = nil
-    ) throws -> [String: Any] {
-        // Find the target window
-        guard let targetWindowID = findWindowID(windowID: windowID, pid: pid, app: app, title: title) else {
-            throw Err.windowNotFound
-        }
-
-        // Get window bounds
-        guard let windowInfo = getWindowInfo(windowID: targetWindowID),
-              let bounds = windowInfo["bounds"] as? [String: Double],
-              let winX = bounds["x"],
-              let winY = bounds["y"],
-              let winW = bounds["w"],
-              let winH = bounds["h"]
-        else {
-            throw Err.windowNotFound
-        }
-
-        // Calculate target position
-        let targetX: Double
-        let targetY: Double
-
-        if let offX = offsetX, let offY = offsetY {
-            // Use provided offset from window's top-left
-            targetX = winX + offX
-            targetY = winY + offY
-        } else {
-            // Default to center of window
-            targetX = winX + winW / 2.0
-            targetY = winY + winH / 2.0
-        }
-
-        let pt = CGPoint(x: targetX, y: targetY)
-
-        // Perform click
-        guard let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left),
-              let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left)
-        else {
-            throw Err.captureFailed
-        }
-
-        down.post(tap: .cghidEventTap)
-        usleep(10_000)
-        up.post(tap: .cghidEventTap)
-
-        var info: [String: Any] = [
-            "ok": true,
-            "window_id": Int(targetWindowID),
-            "click_x": targetX,
-            "click_y": targetY
-        ]
-
-        if let app = windowInfo["app"] {
-            info["app"] = app
-        }
-        if let title = windowInfo["title"] {
-            info["title"] = title
-        }
-        if let pid = windowInfo["pid"] {
-            info["pid"] = pid
-        }
-        info["bounds"] = bounds
-
-        return info
+        info.removeValue(forKey: "id")
+        info.removeValue(forKey: "on_screen")
+        info["window_id"] = Int(id)
+        return (point, info)
     }
 
     /// Find a window ID based on various criteria
@@ -1150,18 +775,15 @@ enum ScreenAndInput {
         app: String?,
         title: String?
     ) -> CGWindowID? {
-        // If windowID is provided directly, verify it exists and return it
-        if let windowID = windowID {
-            let windows = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] ?? []
-            let exists = windows.contains { ($0[kCGWindowNumber as String] as? Int) == Int(windowID) }
-            return exists ? windowID : nil
-        }
+        // Callers fetch the live window metadata next, which also verifies an explicit ID.
+        if let windowID { return windowID == overlayWindowID ? nil : windowID }
 
         // Otherwise search through windows
         let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
 
+        let overlay = overlayWindowID.map(Int.init)
         for window in windows {
-            guard let winID = window[kCGWindowNumber as String] as? Int else { continue }
+            guard let winID = window[kCGWindowNumber as String] as? Int, winID != overlay else { continue }
 
             // Match by PID
             if let targetPID = pid {
@@ -1204,8 +826,8 @@ enum ScreenAndInput {
     }
 
     /// Get info for a specific window by ID
-    private static func getWindowInfo(windowID: CGWindowID) -> [String: Any]? {
-        let windows = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] ?? []
+    static func getWindowInfo(windowID: CGWindowID) -> [String: Any]? {
+        let windows = CGWindowListCopyWindowInfo(.optionIncludingWindow, windowID) as? [[String: Any]] ?? []
 
         for window in windows {
             guard let winID = window[kCGWindowNumber as String] as? Int, winID == Int(windowID) else { continue }
@@ -1220,6 +842,9 @@ enum ScreenAndInput {
             }
             if let windowName = window[kCGWindowName as String] as? String, !windowName.isEmpty {
                 info["title"] = windowName
+            }
+            if let onScreen = window[kCGWindowIsOnscreen as String] as? Bool {
+                info["on_screen"] = onScreen
             }
             if let bounds = window[kCGWindowBounds as String] as? [String: Any] {
                 if let x = bounds["X"] as? Double,
@@ -1236,7 +861,7 @@ enum ScreenAndInput {
         return nil
     }
 
-    static func listWindows(onScreenOnly: Bool = true) -> [[String: Any]] {
+    static func listWindows(onScreenOnly: Bool = true, includeOverlay: Bool = false) -> [[String: Any]] {
         let options: CGWindowListOption = onScreenOnly
             ? [.optionOnScreenOnly, .excludeDesktopElements]
             : [.optionAll]
@@ -1245,8 +870,10 @@ enum ScreenAndInput {
             return []
         }
 
+        let overlay = includeOverlay ? nil : overlayWindowID.map(Int.init)
         var results: [[String: Any]] = []
         for window in windowList {
+            if let overlay, window[kCGWindowNumber as String] as? Int == overlay { continue }
             var info: [String: Any] = [:]
 
             if let windowID = window[kCGWindowNumber as String] as? Int {

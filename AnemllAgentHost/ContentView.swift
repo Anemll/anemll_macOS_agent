@@ -1,12 +1,26 @@
 import SwiftUI
+import AVFoundation
+import Carbon.HIToolbox
 import CoreGraphics
 import ApplicationServices
 
 struct ContentView: View {
     @EnvironmentObject var vm: HostViewModel
+    @ObservedObject private var updater = AppUpdater.shared
+    @ObservedObject private var modelManager = ModelManager.shared
+    @State private var managingClients = false
+    @State private var showingHistory = false
+    @State private var showMCPBridge = false
+    var onHide: (() -> Void)? = nil
 
     private var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "0"
+        return "\(version) (\(build))"
+    }
+
+    private var agentReady: Bool {
+        vm.screenCaptureAllowed && vm.accessibilityAllowed
     }
 
     var body: some View {
@@ -14,18 +28,26 @@ struct ContentView: View {
             // Show onboarding if needed
             if vm.showOnboarding {
                 OnboardingView()
+            } else if managingClients && vm.serverRunning {
+                ClientAccessView { managingClients = false }
+            } else if showingHistory {
+                PreviousCommandsView(voice: vm.voice, onBack: { showingHistory = false })
             } else {
                 mainContentView
             }
         }
         .padding(12)
+        .frame(width: 420)
         .onAppear { vm.refreshPermissions() }
+        .onChange(of: vm.serverRunning) { running in
+            if !running { managingClients = false }
+        }
     }
 
     private var mainContentView: some View {
         VStack(alignment: .leading, spacing: 10) {
             // Header
-            HStack {
+            HStack(spacing: 6) {
                 Text("Anemll Agent Host")
                     .font(.headline)
                 Text("v\(appVersion)")
@@ -33,21 +55,41 @@ struct ContentView: View {
                     .foregroundStyle(.secondary)
                 Spacer()
                 Circle()
-                    .fill(vm.serverRunning ? .green : .red)
-                    .frame(width: 10, height: 10)
-                Text(vm.serverRunning ? "Running" : "Stopped")
+                    .fill(agentReady ? .green : .orange)
+                    .frame(width: 8, height: 8)
+                Text(agentReady ? "Ready" : "Setup Needed")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                Button("Hide") {
+                    onHide?()
+                }
+                .controlSize(.small)
+                .help("Hide this menu popover")
+            }
+
+            if updater.isBannerVisible {
+                UpdateBannerView(updater: updater)
+            }
+
+            if !modelManager.outdatedPackages.isEmpty || modelManager.isDownloadingAny {
+                ModelWeightsUpdateBannerView(manager: modelManager) {
+                    vm.voice.openModelManager?()
+                }
             }
 
             Divider()
 
-            // Permissions section
+            // Primary section: Local Computer Control Agent
+            VoiceSection(voice: vm.voice, onOpenHistory: { showingHistory = true })
+
+            Divider()
+
+            // macOS Permissions & Cursor
             permissionsSection
 
             Divider()
 
-            // Server section
+            // Optional External MCP / HTTP Bridge (collapsed by default)
             serverSection
 
             // Skill sync warning
@@ -55,9 +97,9 @@ struct ContentView: View {
                 skillSyncSection
             }
 
-            Spacer()
+            Divider()
 
-            // Footer
+            // App-level Footer
             footerSection
         }
     }
@@ -85,7 +127,7 @@ struct ContentView: View {
                 Spacer()
                 if !vm.accessibilityAllowed {
                     Button("Enable") {
-                        vm.openSystemSettingsAccessibility()
+                        vm.requestAccessibility()
                     }
                     .buttonStyle(.borderless)
                     .font(.caption)
@@ -98,13 +140,17 @@ struct ContentView: View {
                 }
                 .font(.caption)
 
-                Toggle("Cursor Overlay", isOn: $vm.showCursorOverlay)
+                Toggle("Show agent cursor", isOn: $vm.showAgentCursor)
                     .toggleStyle(.switch)
                     .font(.caption)
+                    .help("Show a blue, click-through badge for window reads, scrolling, clicks and edits. Hiding it keeps your mouse independent.")
 
                 Spacer()
 
                 Menu {
+                    Toggle("Allow system input until Stop", isOn: $vm.allowSystemInput)
+                        .disabled(!vm.serverRunning)
+                    Divider()
                     Button("Reset Permissions") {
                         vm.resetPermissions()
                     }
@@ -115,6 +161,10 @@ struct ContentView: View {
                     Button("Restart App") {
                         vm.restartApp()
                     }
+                    Button("Check for Updates…") {
+                        Task { await updater.checkForUpdates(quiet: false) }
+                    }
+                    .disabled(updater.isBusy)
                     Button("Open Privacy Settings") {
                         vm.openSystemSettingsPrivacy()
                     }
@@ -128,66 +178,77 @@ struct ContentView: View {
     }
 
     private var serverSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text("Server")
-                    .font(.subheadline)
-                    .bold()
-                Spacer()
-                Text(vm.serverAddress)
-                    .font(.caption)
+        DisclosureGroup(isExpanded: $showMCPBridge) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Only needed for external coding agents (Claude Code, Codex, MCP clients). Not required for local Computer Control.")
+                    .font(.caption2)
                     .foregroundStyle(.secondary)
-            }
 
-            HStack {
-                Button(vm.serverRunning ? "Stop" : "Start") {
-                    vm.serverRunning ? vm.stopServer() : vm.startServer()
+                HStack {
+                    Button(vm.serverRunning ? "Stop Bridge" : "Start Bridge") {
+                        vm.serverRunning ? vm.stopServer() : vm.startServer()
+                    }
+                    .controlSize(.small)
+                    Button("Rotate Token") {
+                        vm.rotateToken()
+                    }
+                    .controlSize(.small)
+                    Button("Install Skills") {
+                        vm.syncSkill()
+                    }
+                    .controlSize(.small)
+                    .help("Install the Claude, Codex and shared ~/.agents skills")
+                    Spacer()
                 }
-                Button("Rotate Token") {
-                    vm.rotateToken()
-                }
-                Button("Install Skills") {
-                    vm.install()
-                }
-                .help("Install skills to ~/.claude and ~/.codex directories")
-                Spacer()
-            }
 
-            HStack {
-                Text("Token:")
+                HStack {
+                    Text("Main token").font(.caption).foregroundStyle(.secondary)
+                    Text("••••••••").font(.system(.caption, design: .monospaced))
+                        .accessibilityLabel("Hidden")
+                    Spacer()
+                    Button("Copy main token") { vm.copyOwnerCredential() }
                     .font(.caption)
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Button(action: {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(vm.token, forType: .string)
-                    vm.lastStatus = "Token copied"
-                }) {
-                    Image(systemName: "doc.on.doc")
+                    .buttonStyle(.borderless)
+                    .help("Copy the full-access token for 60 seconds.")
+                }
+
+                HStack {
+                    Button("Client access…") { managingClients = true }
+                        .disabled(!vm.serverRunning)
                         .font(.caption)
+                        .buttonStyle(.borderless)
+                        .help("Create and revoke limited tokens for individual clients.")
+                    Spacer()
+                    Button("Copy Debug URL") {
+                        vm.copyOwnerCredential(debug: true)
+                    }
+                    .font(.caption)
+                    .buttonStyle(.borderless)
+                    .disabled(!vm.serverRunning)
+                    .help("Copy a viewer-only link valid for five minutes. Replaces the previous link.")
                 }
-                .buttonStyle(.borderless)
-                .help("Copy token")
             }
-
-            Text(vm.token)
-                .font(.system(.caption, design: .monospaced))
-                .textSelection(.enabled)
-                .padding(6)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color(nsColor: .windowBackgroundColor).opacity(0.6))
-                .cornerRadius(6)
-
-            HStack {
+            .padding(.top, 4)
+        } label: {
+            HStack(spacing: 6) {
+                Text("External MCP / HTTP Bridge")
+                    .font(.subheadline.weight(.medium))
+                Text("Optional")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(Color.secondary.opacity(0.14))
+                    .cornerRadius(4)
                 Spacer()
-                Button("Copy Debug URL") {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(vm.debugURL, forType: .string)
-                    vm.lastStatus = "Debug URL copied"
+                if vm.allowSystemInput {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
                 }
-                .font(.caption)
-                .buttonStyle(.borderless)
-                .help("Copy /debug URL with token")
+                Text(vm.serverRunning ? ":8765 On" : "Off")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(vm.serverRunning ? .green : .secondary)
             }
         }
     }
@@ -211,13 +272,23 @@ struct ContentView: View {
 
     private var footerSection: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Button("Quit") { NSApp.terminate(nil) }
-                Button("Restart") { vm.restartApp() }
+            HStack(spacing: 8) {
+                Button("Quit App") { NSApp.terminate(nil) }
+                    .controlSize(.small)
+                Button("Restart App") { vm.restartApp() }
+                    .controlSize(.small)
+                Button(updater.isBusy ? "Checking…" : "Check Updates") {
+                    Task { await updater.checkForUpdates(quiet: false) }
+                }
+                .controlSize(.small)
+                .disabled(updater.isBusy)
+                .help("Check Hugging Face for newer notarized builds and install directly")
                 Spacer()
+                Button("Hide") { onHide?() }
+                    .controlSize(.small)
             }
             Text(vm.lastStatus)
-                .font(.caption)
+                .font(.caption2)
                 .foregroundStyle(.secondary)
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -244,7 +315,7 @@ struct OnboardingView: View {
                 Spacer()
             }
 
-            Text("This app needs permissions to capture screens and control the mouse/keyboard for UI automation.")
+            Text("The agent uses screen captures and Accessibility to operate controls with its own virtual cursor.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
@@ -267,7 +338,7 @@ struct OnboardingView: View {
             OnboardingStepView(
                 stepNumber: 2,
                 title: "Accessibility",
-                description: "Required for mouse clicks and typing",
+                description: "Required to press controls and edit text",
                 isComplete: vm.accessibilityAllowed,
                 isCurrent: vm.onboardingStep == 1
             ) {
@@ -404,5 +475,704 @@ struct StalePermissionHelpView: View {
         .padding(8)
         .background(Color.orange.opacity(0.1))
         .cornerRadius(8)
+    }
+}
+
+private struct VoiceSection: View {
+    @ObservedObject var voice: VoiceControl
+    @ObservedObject private var forge = ModelManager.shared.forgeSupervisor
+    var onOpenHistory: () -> Void = {}
+    private enum HotkeyTarget { case toggle, pushToTalk }
+    @State private var editingVocabulary = false
+    @State private var vocabulary = ""
+    @State private var recordingTarget: HotkeyTarget? = nil
+    @State private var keyMonitor: Any?
+    @State private var hotkeyError: String?
+
+    private var buttonLabel: String {
+        switch voice.phase {
+        case .idle: return "Listen"
+        case .listening: return "Mute"
+        default: return "Cancel"
+        }
+    }
+
+    var body: some View {
+        VStack(alignment:.leading,spacing:8) {
+            HStack(alignment: .top, spacing: 8) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Label("Computer Control Agent", systemImage: "waveform")
+                        .font(.subheadline.bold())
+                    Text("Local Voice & Vision (Gemma E2B + Whisper)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                HStack(spacing: 4) {
+                    Menu {
+                        Button("Record Custom Toggle Shortcut…") {
+                            startRecordingHotkey(.toggle)
+                        }
+                        Divider()
+                        ForEach(VoiceShortcut.presets, id: \.label) { preset in
+                            Button {
+                                hotkeyError = voice.updateHotkey(preset.shortcut)
+                            } label: {
+                                if voice.hotkey == preset.shortcut {
+                                    Label(preset.label, systemImage: "checkmark")
+                                } else {
+                                    Text(preset.label)
+                                }
+                            }
+                        }
+                    } label: {
+                        Text(voice.hotkeyDisplay)
+                            .font(.caption.monospaced().weight(.semibold))
+                    }
+                    .menuStyle(.borderedButton)
+                    .controlSize(.small)
+                    .fixedSize()
+                    .help("Toggle Listening shortcut (press to start/stop listening)")
+
+                    Toggle("", isOn: Binding(get: { voice.shortcutEnabled }, set: voice.setShortcut))
+                        .labelsHidden()
+                        .toggleStyle(.switch).controlSize(.small)
+                        .help("Press \(voice.hotkeyDisplay) to toggle listening on or off.")
+                }
+            }
+
+            // Push-to-Command (hold to speak, release to execute in background — works even when muted)
+            HStack(spacing: 6) {
+                Image(systemName: "hand.tap")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Text("Push-to-Command (hold & release)")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Menu {
+                    Button("Record Custom Push-to-Command…") {
+                        startRecordingHotkey(.pushToTalk)
+                    }
+                    Divider()
+                    ForEach(VoiceShortcut.pushToTalkPresets, id: \.label) { preset in
+                        Button {
+                            hotkeyError = voice.updatePushToTalkHotkey(preset.shortcut)
+                        } label: {
+                            if voice.pushToTalkHotkey == preset.shortcut {
+                                Label(preset.label, systemImage: "checkmark")
+                            } else {
+                                Text(preset.label)
+                            }
+                        }
+                    }
+                } label: {
+                    Text(voice.pushToTalkDisplay)
+                        .font(.caption2.monospaced().weight(.semibold))
+                }
+                .menuStyle(.borderedButton)
+                .controlSize(.mini)
+                .fixedSize()
+                .help("Hold \(voice.pushToTalkDisplay) to speak even while muted; release to execute immediately")
+
+                Toggle("", isOn: Binding(get: { voice.pushToTalkEnabled }, set: voice.setPushToTalk))
+                    .labelsHidden()
+                    .toggleStyle(.switch).controlSize(.mini)
+                    .help("Hold \(voice.pushToTalkDisplay) to speak and release to execute in background.")
+            }
+
+            if let target = recordingTarget {
+                HStack(spacing: 8) {
+                    Image(systemName: "keyboard")
+                        .foregroundStyle(Color.accentColor)
+                    Text("Press new \(target == .pushToTalk ? "Push-to-Command" : "Toggle") key (e.g. ⌥Z, ⌥Space, or F6)… Esc cancels")
+                        .font(.caption2.weight(.medium))
+                    Spacer()
+                    Button("Cancel") { stopRecordingHotkey() }
+                        .controlSize(.mini)
+                }
+                .padding(6)
+                .background(Color.accentColor.opacity(0.12))
+                .cornerRadius(6)
+            }
+            if let hotkeyError {
+                Text(hotkeyError)
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+            }
+            if voice.guidedMode {
+                HStack(spacing: 6) {
+                    Image(systemName: "hand.raised.fill")
+                        .foregroundStyle(.orange)
+                    Text("Guided Mode is ON · Confirming every step")
+                        .font(.caption2.weight(.medium))
+                    Spacer()
+                    Button("Turn Off") { voice.setGuidedMode(false) }
+                        .controlSize(.mini)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(Color.orange.opacity(0.12))
+                .cornerRadius(6)
+            }
+
+            HStack(spacing: 8) {
+                Button(buttonLabel) {
+                    if voice.phase == .idle { voice.toggle() }
+                    else { voice.cancel() }
+                }
+                .buttonStyle(.borderedProminent).controlSize(.small)
+                if voice.phase == .idle {
+                    Button("Type") { voice.typeCommand() }
+                        .controlSize(.small)
+                        .accessibilityIdentifier("ANEMLL.typeCommand")
+                        .help("Open the command panel without using the microphone.")
+                }
+                if voice.phase == .listening && !voice.transcript.isEmpty {
+                    Button("Finish") { voice.submit() }.controlSize(.small)
+                }
+                Spacer()
+                Button("Setup & Models…") { voice.openModelManager?() }
+                    .controlSize(.small)
+                Menu {
+                    Toggle("Preview actions (dry run)",isOn:Binding(get:{voice.previewOnly},set:voice.setPreviewOnly))
+                        .disabled(voice.phase != .idle && !(voice.phase == .listening && voice.transcript.isEmpty))
+                        .accessibilityIdentifier("ANEMLL.actionPreview")
+                    Toggle("Guided mode (confirm every step)",isOn:Binding(get:{voice.guidedMode},set:voice.setGuidedMode))
+                        .accessibilityIdentifier("ANEMLL.guidedMode")
+                    Divider()
+                    Button("Previous Commands (\(voice.recentCommands.count))…") {
+                        onOpenHistory()
+                    }
+                    Button("Open Transcript Log (CC.log)…") {
+                        voice.openTranscriptLog()
+                    }
+                    Divider()
+                    Toggle("Planner (LLM) server",isOn:Binding(get:{ voice.qwenTest },set:{ voice.setQwenTest($0) }))
+                        .disabled(!voice.qwenTest && !voice.canChangeServer)
+                    ForEach(QwenAdvisor.Server.visibleCases,id:\.self) { server in
+                        Button {
+                            voice.selectQwenServer(server)
+                        } label: {
+                            if voice.qwenServer == server {
+                                Label(server.title, systemImage: "checkmark")
+                            } else {
+                                Text(server.title)
+                            }
+                        }
+                        .disabled(!voice.canChangeServer)
+                    }
+                    Button("Configure Remote / URL API…") { voice.openCustomAPISettings?() }
+                        .disabled(!voice.canChangeServer)
+                    Divider()
+                    Toggle("Log transcripts locally (CC.log)",isOn:$voice.logTranscripts)
+                    Toggle("Use app & window hints",isOn:Binding(
+                        get:{ voice.useDesktopHints },set:voice.setDesktopHints)).disabled(voice.phase != .idle)
+                    Toggle("Native EmbeddingGemma matching",isOn:Binding(
+                        get:{ voice.useNativeIndex },set:voice.setNativeIndex))
+                        .disabled(!voice.hasNativeIndex || !voice.useDesktopHints || voice.phase != .idle)
+                    Button("Speech vocabulary…") {
+                        vocabulary = voice.vocabulary.joined(separator:", ")
+                        editingVocabulary = true
+                    }.disabled(voice.phase != .idle)
+                    Button("Change toggle shortcut (\(voice.hotkeyDisplay))…") {
+                        startRecordingHotkey(.toggle)
+                    }
+                    Button("Change push-to-command (\(voice.pushToTalkDisplay))…") {
+                        startRecordingHotkey(.pushToTalk)
+                    }
+                    Divider()
+                    Button("Choose Gemma folder…") { voice.chooseFolder() }.disabled(voice.phase != .idle)
+                    Divider()
+                    Button("Check for Updates…") {
+                        Task { await AppUpdater.shared.checkForUpdates(quiet: false) }
+                    }
+                    .disabled(AppUpdater.shared.isBusy)
+                    Button("Reinstall / Update Forge…") {
+                        Task { await AppUpdater.shared.reinstallOrUpdateForge() }
+                    }
+                    .disabled(AppUpdater.shared.isBusy)
+                    Button("Microphone settings…") { openPrivacy("Microphone") }
+                } label: {
+                    Label("Settings", systemImage: "slider.horizontal.3")
+                        .font(.caption)
+                }
+                .menuStyle(.borderedButton)
+                .controlSize(.small)
+                .fixedSize()
+            }
+            HStack(spacing:12) {
+                Label("Microphone",systemImage:voice.microphone == .authorized ? "checkmark.circle.fill" : "mic")
+                Label("Whisper",systemImage:voice.hasWhisper ? "checkmark.circle.fill" : "exclamationmark.triangle")
+                Spacer()
+                if voice.qwenTest {
+                    if voice.qwenAvailability.unavailable {
+                        HStack(spacing: 4) {
+                            Circle().fill(.red).frame(width: 6, height: 6)
+                            Text("Disconnected · \(voice.qwenTitle)")
+                                .foregroundStyle(.red)
+                        }
+                    } else if voice.qwenAvailability == .online {
+                        HStack(spacing: 4) {
+                            Circle().fill(.green).frame(width: 6, height: 6)
+                            Text(voice.qwenTitle)
+                                .foregroundStyle(.green)
+                        }
+                    } else {
+                        Text("Connecting · \(voice.qwenTitle)")
+                            .foregroundStyle(.orange)
+                    }
+                } else if forge.isLocalServerActive {
+                    Button("Connect to Forge") {
+                        voice.connectLocalForge()
+                    }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.orange)
+                    .help("Local Forge is running on :8081 — click to connect Planner (LLM)")
+                } else {
+                    HStack(spacing: 4) {
+                        Circle().fill(.red).frame(width: 6, height: 6)
+                        Text("Offline · disconnected")
+                            .foregroundStyle(.red)
+                    }
+                }
+            }
+            .font(.caption2).foregroundStyle(.secondary)
+            if forge.hasBundledForgeApp {
+                let localLost = !forge.isLocalServerActive && !forge.isStarting && voice.qwenTest && voice.qwenServer == .m5
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(forge.isLocalServerActive ? Color.green : (forge.isStarting ? Color.orange : (localLost ? Color.red : Color.secondary.opacity(0.45))))
+                        .frame(width: 7, height: 7)
+                    Text("Local Forge v\(VoiceModelPaths.installedForgeVersionString()) (:8081)")
+                        .font(.caption2.weight(.medium))
+                    Text(forge.isLocalServerActive ? "Running" : (forge.isStarting ? "Starting…" : (localLost ? "Disconnected" : "Stopped")))
+                        .font(.caption2)
+                        .foregroundStyle(forge.isLocalServerActive ? .green : (forge.isStarting ? .orange : (localLost ? .red : .secondary)))
+                    Spacer()
+                    if forge.isLocalServerActive || forge.isStarting {
+                        Button("Stop") {
+                            forge.stop(userRequested: true)
+                        }
+                        .controlSize(.mini)
+                    } else {
+                        Button("Start") {
+                            forge.startBundledForgeAppServer()
+                            voice.connectLocalForge()
+                        }
+                        .controlSize(.mini)
+                        .buttonStyle(.borderedProminent)
+                    }
+                    Button("Open Forge") {
+                        _ = forge.openBundledForgeAppUI()
+                    }
+                    .controlSize(.mini)
+                    .help("Open the ANEMLL Forge app window")
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(Color.secondary.opacity(0.08))
+                .cornerRadius(6)
+            }
+            Text(voice.status).font(.caption).lineLimit(3).fixedSize(horizontal:false,vertical:true)
+            if !voice.transcript.isEmpty {
+                Text(verbatim:voice.transcript).font(.caption).lineLimit(2).foregroundStyle(.secondary)
+            }
+        }
+        .onAppear {
+            voice.refresh()
+            Task {
+                let online = await forge.probeLocalPort()
+                if online && !voice.qwenTest && !voice.userDisabledPlanner && voice.phase == .idle && voice.transcript.isEmpty && ModelManager.shared.plannerMode != .coreAIOnly {
+                    voice.selectQwenServer(.m5)
+                    voice.setQwenTest(true, userInitiated: false)
+                }
+            }
+        }
+        .onDisappear { stopRecordingHotkey() }
+        .alert("Speech vocabulary",isPresented:$editingVocabulary) {
+            TextField("Names separated by commas",text:$vocabulary)
+            Button("Save") { voice.setVocabulary(vocabulary) }
+            Button("Cancel",role:.cancel) {}
+        } message: {
+            Text("Whisper prioritizes the first names that fit its short local prompt. Separate names with commas. Leave blank to clear.")
+        }
+        .help("Open an app by name. For drafts, run /mac voice in Pi and leave that tab active.")
+    }
+
+    private func openPrivacy(_ pane:String) {
+        if let url = URL(string:"x-apple.systempreferences:com.apple.preference.security?Privacy_" + pane) {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    private func startRecordingHotkey(_ target: HotkeyTarget) {
+        stopRecordingHotkey()
+        hotkeyError = nil
+        recordingTarget = target
+        let wasToggleEnabled = voice.shortcutEnabled
+        let wasPTTEnabled = voice.pushToTalkEnabled
+        if wasToggleEnabled { voice.setShortcut(false) }
+        if wasPTTEnabled { voice.setPushToTalk(false) }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            if event.keyCode == UInt16(kVK_Escape) {
+                stopRecordingHotkey()
+                if wasToggleEnabled { voice.setShortcut(true) }
+                if wasPTTEnabled { voice.setPushToTalk(true) }
+                return nil
+            }
+            guard let captured = VoiceShortcut.from(event: event) else {
+                hotkeyError = "Include ⌘, ⌥, or ⌃ (or use a Function key like F5/F6)."
+                return nil
+            }
+            stopRecordingHotkey()
+            if wasToggleEnabled { voice.setShortcut(true) }
+            if wasPTTEnabled { voice.setPushToTalk(true) }
+            hotkeyError = (target == .pushToTalk)
+                ? voice.updatePushToTalkHotkey(captured)
+                : voice.updateHotkey(captured)
+            return nil
+        }
+    }
+
+    private func stopRecordingHotkey() {
+        recordingTarget = nil
+        if let monitor = keyMonitor {
+            NSEvent.removeMonitor(monitor)
+            keyMonitor = nil
+        }
+    }
+}
+
+private struct UpdateBannerView: View {
+    @ObservedObject var updater: AppUpdater
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            switch updater.state {
+            case .idle:
+                EmptyView()
+            case .checking:
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Checking Hugging Face for updates…")
+                        .font(.caption)
+                    Spacer()
+                }
+            case .upToDate(let version, let build):
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                    Text("Up to date · v\(version) (b\(build)) · Forge v\(VoiceModelPaths.installedForgeVersionString())")
+                        .font(.caption)
+                    Spacer()
+                    Button("Reinstall Forge") {
+                        Task { await updater.reinstallOrUpdateForge() }
+                    }
+                    .controlSize(.mini)
+                    Button { updater.dismissBanner() } label: {
+                        Image(systemName: "xmark").font(.caption2)
+                    }
+                    .buttonStyle(.plain)
+                }
+            case .available(let info):
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.down.circle.fill")
+                            .foregroundStyle(Color.accentColor)
+                        Text("Update available: \(info.displayVersion)")
+                            .font(.caption.weight(.semibold))
+                        if let bytes = info.bytes, bytes > 0 {
+                            Text("· \(ModelManager.formatBytes(bytes))")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Later") { updater.dismissBanner() }
+                            .controlSize(.mini)
+                        Button("Update Now") { updater.startUpdate(info) }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.mini)
+                    }
+                    if let notes = info.notes, !notes.isEmpty {
+                        Text(notes)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Text("Includes ANEMLL Forge v\(info.displayForgeVersion). Keeps macOS permissions and downloaded models.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            case .forgeAvailable(let info):
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .foregroundStyle(Color.accentColor)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("ANEMLL Forge update: v\(info.displayForgeVersion)")
+                            .font(.caption.weight(.semibold))
+                        Text("Updates bundled Forge directly from Hugging Face without restarting permissions.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Later") { updater.dismissBanner() }
+                        .controlSize(.mini)
+                    Button("Update Forge") {
+                        Task { await updater.reinstallOrUpdateForge(from: info) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.mini)
+                }
+            case .downloading(let info, let progress, let written, let total):
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("Downloading \(info.displayVersion)…")
+                            .font(.caption.weight(.medium))
+                        Spacer()
+                        Text("\(Int((progress * 100).rounded()))%")
+                            .font(.caption2.monospacedDigit())
+                        Button("Cancel") { updater.cancelDownload() }
+                            .controlSize(.mini)
+                    }
+                    ProgressView(value: progress)
+                    if total > 0 {
+                        Text("\(ModelManager.formatBytes(written)) / \(ModelManager.formatBytes(total)) from Hugging Face")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            case .downloadingForge(let info, let progress, let written, let total):
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("Downloading ANEMLL Forge v\(info.displayForgeVersion)…")
+                            .font(.caption.weight(.medium))
+                        Spacer()
+                        Text("\(Int((progress * 100).rounded()))%")
+                            .font(.caption2.monospacedDigit())
+                        Button("Cancel") { updater.cancelDownload() }
+                            .controlSize(.mini)
+                    }
+                    ProgressView(value: progress)
+                    if total > 0 {
+                        Text("\(ModelManager.formatBytes(written)) / \(ModelManager.formatBytes(total)) from Hugging Face")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            case .verifying(let msg), .installing(let msg):
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(msg)
+                        .font(.caption)
+                    Spacer()
+                }
+            case .forgeInstalled(let version):
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                    Text("ANEMLL Forge v\(version) reinstalled from Hugging Face.")
+                        .font(.caption)
+                    Spacer()
+                    Button { updater.dismissBanner() } label: {
+                        Image(systemName: "xmark").font(.caption2)
+                    }
+                    .buttonStyle(.plain)
+                }
+            case .manualInstall(_, let message):
+                HStack(spacing: 6) {
+                    Image(systemName: "info.circle.fill")
+                        .foregroundStyle(Color.accentColor)
+                    Text(message)
+                        .font(.caption2)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    Button { updater.dismissBanner() } label: {
+                        Image(systemName: "xmark").font(.caption2)
+                    }
+                    .buttonStyle(.plain)
+                }
+            case .failed(let message):
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text(message)
+                            .font(.caption2)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                        Button { updater.dismissBanner() } label: {
+                            Image(systemName: "xmark").font(.caption2)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    HStack(spacing: 8) {
+                        Button("Retry") {
+                            Task { await updater.checkForUpdates(quiet: false) }
+                        }
+                        .controlSize(.mini)
+                        Button("Open Releases ↗") {
+                            updater.openReleasesPage()
+                        }
+                        .controlSize(.mini)
+                    }
+                }
+            }
+        }
+        .padding(8)
+        .background(bannerBackground)
+        .cornerRadius(8)
+    }
+
+    private var bannerBackground: Color {
+        switch updater.state {
+        case .failed: return Color.orange.opacity(0.12)
+        case .upToDate, .forgeInstalled: return Color.green.opacity(0.12)
+        default: return Color.accentColor.opacity(0.12)
+        }
+    }
+}
+
+private struct ModelWeightsUpdateBannerView: View {
+    @ObservedObject var manager: ModelManager
+    let onOpenSetup: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            if let overall = manager.overallDownloadSummary {
+                HStack(spacing: 6) {
+                    Text("Updating model weights…")
+                        .font(.caption.weight(.semibold))
+                    Spacer()
+                    Text("\(Int((overall.progress * 100).rounded()))%")
+                        .font(.caption2.monospacedDigit())
+                    Button("Setup…") { onOpenSetup() }
+                        .controlSize(.mini)
+                }
+                ProgressView(value: overall.progress)
+                Text("\(ModelManager.formatBytes(overall.downloadedBytes)) / \(ModelManager.formatBytes(overall.totalBytes))")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            } else if !manager.outdatedPackages.isEmpty {
+                let names = manager.outdatedPackageList.map(\.name).joined(separator: ", ")
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                        .foregroundStyle(.orange)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Model weight update available")
+                            .font(.caption.weight(.semibold))
+                        Text("\(names) · \(ModelManager.formatBytes(manager.totalOutdatedBytes)) changed")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Update") { manager.updateAllOutdated() }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.mini)
+                }
+            }
+        }
+        .padding(8)
+        .background(Color.orange.opacity(0.12))
+        .cornerRadius(8)
+    }
+}
+
+private struct PreviousCommandsView: View {
+    @ObservedObject var voice: VoiceControl
+    let onBack: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Button {
+                    onBack()
+                } label: {
+                    Label("Back", systemImage: "chevron.left")
+                        .font(.caption)
+                }
+                .controlSize(.small)
+                Text("Previous Commands (\(voice.recentCommands.count))")
+                    .font(.headline)
+                Spacer()
+                Button("Open CC.log") {
+                    voice.openTranscriptLog()
+                }
+                .controlSize(.small)
+            }
+
+            Divider()
+
+            if voice.recentCommands.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("No commands run in this session yet.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Text("Press \(voice.hotkeyDisplay) or click Listen / Type to issue a command. Recent commands appear here so you can inspect, edit, or retry them.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 12)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(voice.recentCommands) { rec in
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(alignment: .top, spacing: 6) {
+                                    Circle()
+                                        .fill(rec.status == "completed" ? Color.green : (rec.status == "failed" ? Color.orange : Color.blue))
+                                        .frame(width: 7, height: 7)
+                                        .padding(.top, 4)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(verbatim: rec.utterance)
+                                            .font(.subheadline.weight(.medium))
+                                            .fixedSize(horizontal: false, vertical: true)
+                                        if !rec.summary.isEmpty {
+                                            Text(verbatim: rec.summary)
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(2)
+                                        }
+                                    }
+                                    Spacer()
+                                }
+                                HStack(spacing: 6) {
+                                    Spacer()
+                                    Button("Edit") {
+                                        onBack()
+                                        voice.editCommand(rec.utterance)
+                                    }
+                                    .controlSize(.mini)
+                                    .help("Load into Control computer box to edit before running")
+                                    Button("Retry") {
+                                        onBack()
+                                        voice.retryTask(rec.id)
+                                    }
+                                    .controlSize(.mini)
+                                    .buttonStyle(.borderedProminent)
+                                }
+                            }
+                            .padding(8)
+                            .background(Color.secondary.opacity(0.08))
+                            .cornerRadius(6)
+                        }
+                    }
+                }
+                .frame(maxHeight: 300)
+            }
+
+            Divider()
+
+            HStack {
+                Button("Open in Command Panel") {
+                    onBack()
+                    voice.openRecentCommands()
+                }
+                .controlSize(.small)
+                Spacer()
+                Button("Done") { onBack() }
+                    .controlSize(.small)
+            }
+        }
     }
 }

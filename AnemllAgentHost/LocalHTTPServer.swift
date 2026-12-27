@@ -5,8 +5,25 @@ import CoreGraphics
 final class LocalHTTPServer {
     enum ServerError: Error { case startFailed(String) }
 
+    fileprivate static let scopeDenied = AutomationInput.Failure(
+        403, "scope_denied", "This client does not have permission for that operation."
+    )
+
+    enum CaptureOperation: String {
+        case screenshot
+        case capture
+        case burst
+
+        init?(toolName: String) {
+            guard toolName.hasPrefix("anemll_") else { return nil }
+            self.init(rawValue: String(toolName.dropFirst("anemll_".count)))
+        }
+    }
+
     var onLog: ((String) -> Void)?
     var onState: ((NWListener.State) -> Void)?
+    var onWillAct: (@MainActor () -> Void)?
+    var openBackgroundURL: (@MainActor (URL) async throws -> Void)?
 
     // Debug viewer state: sequence-based to avoid relying on filesystem mtime resolution.
     private static let debugCaptureLock = NSLock()
@@ -35,24 +52,46 @@ final class LocalHTTPServer {
 
     private let host: NWEndpoint.Host
     private let port: NWEndpoint.Port
+    private let inputSession: ActionSession
+    private let pointer: AgentPointer
     private var listener: NWListener?
-    private var bearerToken: String
+    convenience init(bindHost: String, port: UInt16, bearerToken: String, pointer: AgentPointer = AgentPointer()) {
+        self.init(bindHost: bindHost, port: port, session: ActionSession(token: bearerToken), pointer: pointer)
+    }
 
-    init(bindHost: String, port: UInt16, bearerToken: String) {
+    init(bindHost: String, port: UInt16, session: ActionSession, pointer: AgentPointer = AgentPointer()) {
         self.host = NWEndpoint.Host(bindHost)
         self.port = NWEndpoint.Port(rawValue: port)!
-        self.bearerToken = bearerToken
+        self.inputSession = session
+        self.pointer = pointer
+    }
+
+    // Local menu only. Remote clients cannot mint grants or enable system input.
+    var clientGrants: [ClientGrant] { inputSession.clientGrants }
+
+    func issueGrant(name: String, scopes: Set<ClientScope>) throws -> (grant: ClientGrant, token: String) {
+        try inputSession.issueGrant(name: name, scopes: scopes)
+    }
+
+    func revokeGrant(id: UUID) { inputSession.revokeGrant(id: id) }
+
+    func issueViewerToken() throws -> String { try inputSession.issueViewerToken() }
+    func revokeViewer() { inputSession.revokeViewer() }
+
+    func setSystemInputAllowed(_ allowed: Bool) {
+        inputSession.setSystemInputAllowed(allowed)
     }
 
     func setBearerToken(_ token: String) {
-        self.bearerToken = token
+        inputSession.setToken(token)
     }
 
     func start() throws {
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
+        params.requiredLocalEndpoint = .hostPort(host: host, port: port)
 
-        let l = try NWListener(using: params, on: port)
+        let l = try NWListener(using: params)
         l.newConnectionHandler = { [weak self] conn in
             self?.handle(conn)
         }
@@ -61,14 +100,14 @@ final class LocalHTTPServer {
             self?.onState?(state)
         }
 
-        // Bind to localhost only by rejecting non-127.0.0.1 after accept:
-        // (NWListener doesn't always hard-bind to a host; we enforce in handler.)
         self.listener = l
+        inputSession.setEnabled(true)
         l.start(queue: .global(qos: .userInitiated))
         onLog?("Started on 127.0.0.1:\(port)")
     }
 
     func stop() {
+        inputSession.setEnabled(false)
         listener?.cancel()
         listener = nil
         onLog?("Stopped")
@@ -100,11 +139,24 @@ final class LocalHTTPServer {
                     buffer.append(data)
                 }
 
-                if let req = HTTPRequest.tryParse(data: buffer) {
-                    let response = self.route(req)
+                do {
+                    if let req = try HTTPRequest.tryParse(data: buffer) {
+                        Task {
+                            let response = await self.route(req)
+                            conn.send(content: response.serialize(), completion: .contentProcessed { _ in
+                                conn.cancel()
+                            })
+                        }
+                        return
+                    }
+                } catch let error as HTTPParseError {
+                    let response = HTTPResponse.json(error.status, ["error": "invalid_http_request", "detail": error.localizedDescription])
                     conn.send(content: response.serialize(), completion: .contentProcessed { _ in
                         conn.cancel()
                     })
+                    return
+                } catch {
+                    conn.cancel()
                     return
                 }
 
@@ -120,436 +172,112 @@ final class LocalHTTPServer {
         receiveNext()
     }
 
-    private func route(_ req: HTTPRequest) -> HTTPResponse {
-        guard req.isLocalhost else {
-            return .text(403, "forbidden")
-        }
+    func route(_ req: HTTPRequest) async -> HTTPResponse {
+        onLog?("Request \(req.method) \(req.pathOnly)")
 
-        onLog?("Request \(req.method) \(req.path)")
-
-        // Auth - check header first, then URL query param (for browser access to debug endpoints)
-        var authenticated = false
-
+        var headerToken: String?
         if let auth = req.headers["authorization"] {
             let parts = auth.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
-            if parts.count == 2, parts[0].lowercased() == "bearer" {
-                let token = String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines)
-                authenticated = (token == bearerToken)
+            guard parts.count == 2, parts[0].lowercased() == "bearer" else {
+                return .json(401, ["error": "unauthorized"])
             }
+            headerToken = String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines)
         }
-
-        // Allow token via URL query param for browser access (e.g., /debug?token=xxx)
-        if !authenticated, let urlToken = req.queryParam("token") {
-            authenticated = (urlToken == bearerToken)
-        }
-
-        guard authenticated else {
+        let debug = req.method == "GET" && ["/debug", "/debug/image", "/debug/meta"].contains(req.pathOnly)
+        let legacyQuery = debug || (req.method == "POST" && req.pathOnly == "/mcp")
+        let query = legacyQuery ? req.queryParam("token") : nil
+        guard let ticket = inputSession.authorize(header: headerToken, query: query, viewerRoute: debug) else {
             onLog?("Unauthorized request")
             return .json(401, ["error": "unauthorized"])
         }
+        if debug && !ticket.isOwner && !ticket.isDebug { return .json(403, Self.scopeDenied.payload) }
+        let response = await routeAuthorized(req, ticket: ticket)
+        // The owner may have revoked this client while capture or inference was running.
+        guard inputSession.isCurrent(ticket) else { return .json(401, ["error": "unauthorized"]) }
+        return response
+    }
+
+    private func routeAuthorized(_ req: HTTPRequest, ticket: ActionSession.Ticket) async -> HTTPResponse {
+        let body: [String: Any]
+        if req.method == "POST", req.pathOnly != "/mcp", !req.body.isEmpty {
+            guard let object = req.jsonBody else {
+                return .json(400, ["error": "bad_request", "detail": "Expected a JSON object."])
+            }
+            body = object
+        } else {
+            body = [:]
+        }
+
+        if req.method == "POST" {
+            let name = String(req.pathOnly.dropFirst())
+            if let input = AutomationInput(rawValue: name) {
+                do {
+                    return .json(200, try await performInput(input, args: body, ticket: ticket))
+                } catch let failure as AutomationInput.Failure {
+                    return .json(failure.status, failure.payload)
+                } catch {
+                    return .json(500, ["error": "input_failed", "detail": "\(error)"])
+                }
+            }
+            if let capture = CaptureOperation(rawValue: name) {
+                do {
+                    return .json(200, try await performCapture(capture, args: body, ticket: ticket))
+                } catch let failure as AutomationInput.Failure {
+                    return .json(failure.status, failure.payload)
+                } catch {
+                    return .json(500, ["error": "\(name)_failed", "detail": "\(error)"])
+                }
+            }
+        }
 
         switch (req.method, req.pathOnly) {
+        case ("POST", "/open_url"):
+            do {
+                return .json(200, try await navigate(body, ticket: ticket))
+            } catch let failure as AutomationInput.Failure {
+                return .json(failure.status, failure.payload)
+            } catch {
+                return .json(503, ["error": "navigation_unconfirmed",
+                                   "detail": "Check Safari before retrying. The host could not confirm the request."])
+            }
         case ("GET", "/health"):
             let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"
-            return .json(200, ["ok": true, "version": version])
+            let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "0"
+            let mayEdit = ticket.scopes.isSuperset(of: [.text, .actions])
+            return .json(200, ["ok": true, "version": version, "build": build, "default_pointer": "agent",
+                               "scoped_access": !ticket.isOwner, "scopes": ticket.scopes.map(\.rawValue).sorted(),
+                               "background_navigation": ticket.isOwner && openBackgroundURL != nil,
+                               "system_input_allowed": inputSession.canPost(ticket), "guarded_text": mayEdit,
+                               "guarded_links": mayEdit, "window_inspection": ticket.scopes.contains(.text),
+                               "input_request_ids": ticket.scopes.contains(.actions)])
 
         case ("POST", "/mcp"):
-            return routeMCP(req)
+            return await routeMCP(req, ticket: ticket)
 
         case ("OPTIONS", "/mcp"):
             // Allow non-browser MCP clients that may probe endpoints.
             return HTTPResponse(status: 204, headers: [:], body: Data())
 
         case ("GET", "/mouse"):
-            if let pt = ScreenAndInput.mouseLocation() {
-                var payload: [String: Any] = ["x": Double(pt.x), "y": Double(pt.y), "space": "screen_points"]
-                if let imagePt = ScreenAndInput.imageLocation(fromScreen: pt) {
-                    payload["image_x"] = Double(imagePt.x)
-                    payload["image_y"] = Double(imagePt.y)
-                    payload["image_space"] = "image_pixels"
-                }
-                return .json(200, payload)
-            } else {
+            if !ticket.isOwner, req.queryParam("screenshot_id") != nil {
+                return .json(403, Self.scopeDenied.payload)
+            }
+            guard let info = mouseInfo(screenshotID: req.queryParam("screenshot_id")) else {
                 return .json(500, ["error": "mouse_unavailable"])
             }
-
-        case ("POST", "/screenshot"):
-            do {
-                let body = req.jsonBody ?? [:]
-                let includeCursor = (body["cursor"] as? Bool) ?? true
-                let returnBase64 = (body["return_base64"] as? Bool) ?? false
-
-                // Default to Claude-friendly size if caller doesn't specify
-                let maxDimension: Int
-                if let maxDimVal = body["max_dimension"] {
-                    if let intVal = maxDimVal as? Int {
-                        maxDimension = intVal
-                    } else if let strVal = maxDimVal as? String {
-                        switch strVal.lowercased() {
-                        case "playwright", "default", "claude", "claudecode", "optimal", "recommended":
-                            maxDimension = ScreenAndInput.defaultMaxDimension  // 1120
-                        case "safe", "2000":
-                            maxDimension = ScreenAndInput.safeMaxDimension     // 2000
-                        case "max", "hard", "limit":
-                            maxDimension = ScreenAndInput.hardMaxDimension     // 8000
-                        case "full", "none", "0":
-                            maxDimension = 0
-                        default:
-                            maxDimension = Int(strVal) ?? ScreenAndInput.defaultMaxDimension
-                        }
-                    } else {
-                        maxDimension = ScreenAndInput.defaultMaxDimension
-                    }
-                } else {
-                    maxDimension = ScreenAndInput.defaultMaxDimension
-                }
-
-                let resizeMode: ScreenAndInput.ResizeMode
-                if let modeStr = body["resize_mode"] as? String {
-                    resizeMode = modeStr.lowercased() == "crop" ? .crop : .scale
-                } else {
-                    resizeMode = .scale
-                }
-
-                let info = try ScreenAndInput.takeScreenshot(
-                    includeCursor: includeCursor,
-                    maxDimension: maxDimension,
-                    resizeMode: resizeMode,
-                    returnBase64: returnBase64
-                )
-                return .json(200, info)
-            } catch {
-                return .json(500, ["error": "screenshot_failed", "detail": "\(error)"])
-            }
-
-        case ("POST", "/click"):
-            guard let body = req.jsonBody,
-                  let x = body["x"] as? Double,
-                  let y = body["y"] as? Double
-            else {
-                return .json(400, ["error": "bad_request", "detail": "expected {x,y}"])
-            }
-            let space = ScreenAndInput.CoordinateSpace.parse(body["space"])
-            let ok = ScreenAndInput.click(x: x, y: y, space: space)
-            return .json(ok ? 200 : 500, ["ok": ok])
-
-        case ("POST", "/double_click"):
-            guard let body = req.jsonBody,
-                  let x = body["x"] as? Double,
-                  let y = body["y"] as? Double
-            else {
-                return .json(400, ["error": "bad_request", "detail": "expected {x,y}"])
-            }
-            let space = ScreenAndInput.CoordinateSpace.parse(body["space"])
-            let ok = ScreenAndInput.doubleClick(x: x, y: y, space: space)
-            return .json(ok ? 200 : 500, ["ok": ok])
-
-        case ("POST", "/right_click"):
-            guard let body = req.jsonBody,
-                  let x = body["x"] as? Double,
-                  let y = body["y"] as? Double
-            else {
-                return .json(400, ["error": "bad_request", "detail": "expected {x,y}"])
-            }
-            let space = ScreenAndInput.CoordinateSpace.parse(body["space"])
-            let ok = ScreenAndInput.rightClick(x: x, y: y, space: space)
-            return .json(ok ? 200 : 500, ["ok": ok])
-
-        case ("POST", "/move"):
-            guard let body = req.jsonBody,
-                  let x = body["x"] as? Double,
-                  let y = body["y"] as? Double
-            else {
-                return .json(400, ["error": "bad_request", "detail": "expected {x,y}"])
-            }
-            let space = ScreenAndInput.CoordinateSpace.parse(body["space"])
-            let ok = ScreenAndInput.move(x: x, y: y, space: space)
-            return .json(ok ? 200 : 500, ["ok": ok])
-
-        case ("POST", "/scroll"):
-            guard let body = req.jsonBody else {
-                return .json(400, ["error": "bad_request", "detail": "expected {dx,dy}"])
-            }
-            let dx = body["dx"] as? Double ?? 0
-            let dy = body["dy"] as? Double ?? 0
-            if dx == 0 && dy == 0 {
-                return .json(400, ["error": "bad_request", "detail": "expected non-zero dx or dy"])
-            }
-
-            if let x = body["x"] as? Double, let y = body["y"] as? Double {
-                let space = ScreenAndInput.CoordinateSpace.parse(body["space"])
-                _ = ScreenAndInput.move(x: x, y: y, space: space)
-            }
-
-            let ok = ScreenAndInput.scroll(dx: dx, dy: dy, isContinuous: true)
-            return .json(ok ? 200 : 500, ["ok": ok, "dx": dx, "dy": dy])
-
-        case ("POST", "/type"):
-            guard let body = req.jsonBody,
-                  let text = body["text"] as? String
-            else {
-                return .json(400, ["error": "bad_request", "detail": "expected {text}"])
-            }
-            let ok = ScreenAndInput.type(text: text)
-            return .json(ok ? 200 : 500, ["ok": ok])
+            return .json(200, ticket.visibleFields(info))
 
         case ("GET", "/windows"):
             let onScreenOnly = req.queryParam("on_screen") != "false"
-            let windows = ScreenAndInput.listWindows(onScreenOnly: onScreenOnly)
-            return .json(200, ["ok": true, "count": windows.count, "windows": windows])
+            return .json(200, windowInfo(onScreenOnly: onScreenOnly, ticket: ticket))
 
-        case ("POST", "/capture"):
-            let body = req.jsonBody ?? [:]
-
-            // At least one identifier must be provided
-            let windowID = (body["window_id"] as? Int).map { CGWindowID($0) }
-            let pid = (body["pid"] as? Int).map { pid_t($0) }
-            let app = body["app"] as? String
-            let title = body["title"] as? String
-            let includeCursor = (body["cursor"] as? Bool) ?? true
-
-            // New options for v0.1.4
-            let returnBase64 = (body["return_base64"] as? Bool) ?? false
-            let runOCR = (body["ocr"] as? Bool) ?? false
-
-            // max_dimension: 0 = no resizing, "playwright" = 1120, "safe" = 2000, "max" = 8000, or specific int
-            // "playwright" matches Playwright MCP's 1.15MP target - most reliable for Claude Code
-            let maxDimension: Int
-            if let maxDimVal = body["max_dimension"] {
-                if let intVal = maxDimVal as? Int {
-                    maxDimension = intVal
-                } else if let strVal = maxDimVal as? String {
-                    switch strVal.lowercased() {
-                    case "playwright", "default", "claude", "claudecode", "optimal", "recommended":
-                        maxDimension = ScreenAndInput.defaultMaxDimension  // 1120 (Playwright target)
-                    case "safe", "2000":
-                        maxDimension = ScreenAndInput.safeMaxDimension     // 2000
-                    case "max", "hard", "limit":
-                        maxDimension = ScreenAndInput.hardMaxDimension     // 8000
-                    default:
-                        maxDimension = Int(strVal) ?? 0
-                    }
-                } else {
-                    maxDimension = 0
-                }
-            } else {
-                maxDimension = 0
-            }
-
-            // resize_mode: "crop" (default) preserves pixel accuracy, "scale" resizes proportionally
-            let resizeMode: ScreenAndInput.ResizeMode
-            if let modeStr = body["resize_mode"] as? String {
-                resizeMode = modeStr.lowercased() == "scale" ? .scale : .crop
-            } else {
-                resizeMode = .crop
-            }
-
-            if windowID == nil && pid == nil && app == nil && title == nil {
-                return .json(400, ["error": "bad_request", "detail": "expected at least one of: window_id, pid, app, title"])
-            }
-
-            do {
-                let info = try ScreenAndInput.captureWindow(
-                    windowID: windowID,
-                    pid: pid,
-                    app: app,
-                    title: title,
-                    includeCursor: includeCursor,
-                    maxDimension: maxDimension,
-                    resizeMode: resizeMode,
-                    returnBase64: returnBase64,
-                    runOCR: runOCR
-                )
-                if (info["path"] as? String) == "/tmp/anemll_window.png" {
-                    Self.bumpDebugCapture()
-                }
-                return .json(200, info)
-            } catch ScreenAndInput.Err.windowNotFound {
-                return .json(404, ["error": "window_not_found", "detail": "No matching window found"])
-            } catch ScreenAndInput.Err.screenCaptureNotAllowed {
-                return .json(403, ["error": "screen_capture_not_allowed", "detail": "Screen Recording permission required"])
-            } catch {
-                return .json(500, ["error": "capture_failed", "detail": "\(error)"])
-            }
-
-        case ("POST", "/focus"):
-            let body = req.jsonBody ?? [:]
-
-            // At least one identifier must be provided
-            let windowID = (body["window_id"] as? Int).map { CGWindowID($0) }
-            let pid = (body["pid"] as? Int).map { pid_t($0) }
-            let app = body["app"] as? String
-            let title = body["title"] as? String
-
-            if windowID == nil && pid == nil && app == nil && title == nil {
-                return .json(400, ["error": "bad_request", "detail": "expected at least one of: window_id, pid, app, title"])
-            }
-
-            // Optional offset within window (default: center)
-            let offsetX = body["offset_x"] as? Double
-            let offsetY = body["offset_y"] as? Double
-
-            do {
-                let info = try ScreenAndInput.moveCursorToWindow(
-                    windowID: windowID,
-                    pid: pid,
-                    app: app,
-                    title: title,
-                    offsetX: offsetX,
-                    offsetY: offsetY
-                )
-                return .json(200, info)
-            } catch ScreenAndInput.Err.windowNotFound {
-                return .json(404, ["error": "window_not_found", "detail": "No matching window found"])
-            } catch {
-                return .json(500, ["error": "focus_failed", "detail": "\(error)"])
-            }
-
-        case ("POST", "/click_window"):
-            let body = req.jsonBody ?? [:]
-
-            // At least one identifier must be provided
-            let windowID = (body["window_id"] as? Int).map { CGWindowID($0) }
-            let pid = (body["pid"] as? Int).map { pid_t($0) }
-            let app = body["app"] as? String
-            let title = body["title"] as? String
-
-            if windowID == nil && pid == nil && app == nil && title == nil {
-                return .json(400, ["error": "bad_request", "detail": "expected at least one of: window_id, pid, app, title"])
-            }
-
-            // Optional offset within window (default: center)
-            let offsetX = body["offset_x"] as? Double
-            let offsetY = body["offset_y"] as? Double
-
-            do {
-                let info = try ScreenAndInput.clickInWindow(
-                    windowID: windowID,
-                    pid: pid,
-                    app: app,
-                    title: title,
-                    offsetX: offsetX,
-                    offsetY: offsetY
-                )
-                return .json(200, info)
-            } catch ScreenAndInput.Err.windowNotFound {
-                return .json(404, ["error": "window_not_found", "detail": "No matching window found"])
-            } catch {
-                return .json(500, ["error": "click_window_failed", "detail": "\(error)"])
-            }
-
-        case ("POST", "/scroll_window"):
-            let body = req.jsonBody ?? [:]
-
-            // At least one identifier must be provided
-            let windowID = (body["window_id"] as? Int).map { CGWindowID($0) }
-            let pid = (body["pid"] as? Int).map { pid_t($0) }
-            let app = body["app"] as? String
-            let title = body["title"] as? String
-
-            if windowID == nil && pid == nil && app == nil && title == nil {
-                return .json(400, ["error": "bad_request", "detail": "expected at least one of: window_id, pid, app, title"])
-            }
-
-            let dx = body["dx"] as? Double ?? 0
-            let dy = body["dy"] as? Double ?? 0
-            if dx == 0 && dy == 0 {
-                return .json(400, ["error": "bad_request", "detail": "expected non-zero dx or dy"])
-            }
-
-            let offsetX = body["offset_x"] as? Double
-            let offsetY = body["offset_y"] as? Double
-
-            do {
-                let info = try ScreenAndInput.moveCursorToWindow(
-                    windowID: windowID,
-                    pid: pid,
-                    app: app,
-                    title: title,
-                    offsetX: offsetX,
-                    offsetY: offsetY
-                )
-                let ok = ScreenAndInput.scroll(dx: dx, dy: dy, isContinuous: true)
-                var payload = info
-                payload["ok"] = ok
-                payload["dx"] = dx
-                payload["dy"] = dy
-                return .json(ok ? 200 : 500, payload)
-            } catch ScreenAndInput.Err.windowNotFound {
-                return .json(404, ["error": "window_not_found", "detail": "No matching window found"])
-            } catch {
-                return .json(500, ["error": "scroll_window_failed", "detail": "\(error)"])
-            }
-
-        case ("POST", "/burst"):
-            let body = req.jsonBody ?? [:]
-
-            // Optional window targeting (if none provided, captures full screen)
-            let windowID = (body["window_id"] as? Int).map { CGWindowID($0) }
-            let pid = (body["pid"] as? Int).map { pid_t($0) }
-            let app = body["app"] as? String
-            let title = body["title"] as? String
-
-            // Burst parameters
-            let count = (body["count"] as? Int) ?? 10
-            let intervalMs = (body["interval_ms"] as? Int) ?? 100
-
-            // Resize parameters
-            let maxDimension: Int
-            if let maxDimVal = body["max_dimension"] {
-                if let intVal = maxDimVal as? Int {
-                    maxDimension = intVal
-                } else if let strVal = maxDimVal as? String {
-                    switch strVal.lowercased() {
-                    case "playwright", "default", "claude", "claudecode", "optimal", "recommended":
-                        maxDimension = ScreenAndInput.defaultMaxDimension
-                    case "safe", "2000":
-                        maxDimension = ScreenAndInput.safeMaxDimension
-                    case "max", "hard", "limit":
-                        maxDimension = ScreenAndInput.hardMaxDimension
-                    default:
-                        maxDimension = Int(strVal) ?? 0
-                    }
-                } else {
-                    maxDimension = 0
-                }
-            } else {
-                maxDimension = 0
-            }
-
-            let resizeMode: ScreenAndInput.ResizeMode
-            if let modeStr = body["resize_mode"] as? String {
-                resizeMode = modeStr.lowercased() == "scale" ? .scale : .crop
-            } else {
-                resizeMode = .crop
-            }
-
-            do {
-                let info = try ScreenAndInput.burstCapture(
-                    windowID: windowID,
-                    pid: pid,
-                    app: app,
-                    title: title,
-                    count: min(count, 100),  // Cap at 100 frames
-                    intervalMs: max(intervalMs, 10),  // Min 10ms interval
-                    maxDimension: maxDimension,
-                    resizeMode: resizeMode
-                )
-                return .json(200, info)
-            } catch ScreenAndInput.Err.windowNotFound {
-                return .json(404, ["error": "window_not_found", "detail": "No matching window found"])
-            } catch ScreenAndInput.Err.screenCaptureNotAllowed {
-                return .json(403, ["error": "screen_capture_not_allowed", "detail": "Screen Recording permission required"])
-            } catch {
-                return .json(500, ["error": "burst_failed", "detail": "\(error)"])
-            }
+        case ("GET", "/displays"):
+            return .json(200, displayInfo())
 
         case ("GET", "/debug"):
             // Debug viewer - serves HTML page that shows latest capture without full-page refresh
             // Access via: http://127.0.0.1:8765/debug?token=YOUR_TOKEN (browser-friendly)
             // For SSH tunnel: ssh -L 8765:localhost:8765 user@mac
-            let urlToken = req.queryParam("token") ?? ""
-            let tokenParam = urlToken.isEmpty ? "" : "token=\(urlToken)"
             let html = """
             <!DOCTYPE html>
             <html>
@@ -578,13 +306,24 @@ final class LocalHTTPServer {
                 <script>
                     let lastSeq = 0;
                     let lastMtime = 0;
-                    const tokenParam = "\(tokenParam)";
+                    const token = new URLSearchParams(location.search).get("token");
+                    if (token) history.replaceState(null, "", location.pathname);
+                    const tokenParam = token ? "token=" + encodeURIComponent(token) : "";
                     const metaUrl = tokenParam ? `/debug/meta?${tokenParam}` : "/debug/meta";
                     const imgBase = tokenParam ? `/debug/image?${tokenParam}&t=` : "/debug/image?t=";
 
                     async function poll() {
                         try {
                             const res = await fetch(metaUrl, { cache: "no-store" });
+                            if (res.status === 401 || res.status === 403) {
+                                clearInterval(timer);
+                                document.getElementById("capture").removeAttribute("src");
+                                document.getElementById("capture").style.display = "none";
+                                const notice = document.getElementById("no-img");
+                                notice.textContent = "Viewer access ended. Copy a new debug URL in the host.";
+                                notice.style.display = "block";
+                                return;
+                            }
                             if (!res.ok) return;
                             const data = await res.json();
                             const seq = data.seq || 0;
@@ -602,8 +341,8 @@ final class LocalHTTPServer {
                         }
                     }
 
+                    const timer = setInterval(poll, 2000);
                     poll();
-                    setInterval(poll, 2000);
                 </script>
             </body>
             </html>
@@ -613,6 +352,7 @@ final class LocalHTTPServer {
                 headers: [
                     "Content-Type": "text/html; charset=utf-8",
                     "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+                    "Referrer-Policy": "no-referrer",
                     "Pragma": "no-cache"
                 ],
                 body: Data(html.utf8)
@@ -622,7 +362,7 @@ final class LocalHTTPServer {
             // Serve the last captured window image
             let path = "/tmp/anemll_window.png"
             if let data = try? Data(contentsOf: URL(fileURLWithPath: path)) {
-                return HTTPResponse(status: 200, headers: ["Content-Type": "image/png", "Cache-Control": "no-cache"], body: data)
+                return HTTPResponse(status: 200, headers: ["Content-Type": "image/png", "Cache-Control": "no-store"], body: data)
             } else {
                 // Return a 1x1 transparent PNG if no image exists
                 let emptyPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")!
@@ -642,41 +382,12 @@ final class LocalHTTPServer {
             }
 
         case ("POST", "/calibrate"):
-            // Calibration endpoint: captures window, runs OCR, returns scale and offset info
-            // Agent can use this to measure actual vs expected positions
-            //
-            // Calibration procedure for agents:
-            // 1. POST /calibrate with window identifier (app, title, etc.)
-            // 2. Response includes: window bounds, image dimensions, scale factors
-            // 3. OCR results include both raw pixel coords AND click coords
-            // 4. Agent can click a known element and verify cursor position
-            // 5. If offset observed, agent stores calibration offset for future clicks
-            //
-            // For iPhone mirroring: capture the iPhone window, find a known UI element,
-            // click it, observe if click lands correctly, adjust offset if needed.
-
-            let body = req.jsonBody ?? [:]
-            let windowID = (body["window_id"] as? Int).map { CGWindowID($0) }
-            let pid = (body["pid"] as? Int).map { pid_t($0) }
-            let app = body["app"] as? String
-            let title = body["title"] as? String
-
-            if windowID == nil && pid == nil && app == nil && title == nil {
-                return .json(400, ["error": "bad_request", "detail": "expected at least one of: window_id, pid, app, title"])
-            }
-
             do {
-                // Capture with OCR enabled
-                let captureInfo = try ScreenAndInput.captureWindow(
-                    windowID: windowID,
-                    pid: pid,
-                    app: app,
-                    title: title,
-                    includeCursor: true,
-                    maxDimension: 0,  // No resize for accurate calibration
-                    runOCR: true
-                )
-
+                var arguments = body
+                arguments["cursor"] = true
+                arguments["max_dimension"] = 0
+                arguments["ocr"] = true
+                let captureInfo = try await performCapture(.capture, args: arguments, ticket: ticket)
                 var response: [String: Any] = [
                     "ok": true,
                     "calibration": [
@@ -684,25 +395,23 @@ final class LocalHTTPServer {
                         "image_h": captureInfo["h"] ?? 0,
                         "ocr_scale": captureInfo["ocr_scale"] ?? 1.0,
                         "instructions": [
-                            "1. OCR 'click_x' and 'click_y' are in window points, ready for /click_window offset_x/offset_y",
-                            "2. To verify: pick an OCR element, call /click_window with its click_x, click_y",
-                            "3. If click lands offset from target, measure the delta",
-                            "4. Apply delta correction to future click_x, click_y values",
-                            "5. For consistent results, keep window at same position/size"
+                            "Use click_x and click_y as offset_x and offset_y with the returned window_id.",
+                            "Capture the window again after its layout changes.",
+                            "For an agent click, use expected_title to verify an accessible target before pressing."
                         ]
                     ]
                 ]
 
                 // Copy relevant fields from capture
-                for key in ["window_id", "app", "title", "pid", "bounds", "path", "ocr", "ocr_count"] {
+                for key in ["window_id", "app", "title", "pid", "bounds", "path", "capture_id", "ocr", "ocr_count", "ocr_ms", "ocr_error"] {
                     if let val = captureInfo[key] {
                         response[key] = val
                     }
                 }
 
                 return .json(200, response)
-            } catch ScreenAndInput.Err.windowNotFound {
-                return .json(404, ["error": "window_not_found"])
+            } catch let failure as AutomationInput.Failure {
+                return .json(failure.status, failure.payload)
             } catch {
                 return .json(500, ["error": "calibrate_failed", "detail": "\(error)"])
             }
@@ -720,7 +429,7 @@ final class LocalHTTPServer {
         "2025-03-26"
     ]
 
-    private func routeMCP(_ req: HTTPRequest) -> HTTPResponse {
+    private func routeMCP(_ req: HTTPRequest, ticket: ActionSession.Ticket) async -> HTTPResponse {
         // Basic Origin validation (MCP recommends rejecting browser origins to prevent DNS rebinding).
         if let origin = req.headers["origin"], !isAllowedMCPOrigin(origin) {
             return .json(403, ["error": "forbidden", "detail": "origin_not_allowed"])
@@ -738,7 +447,7 @@ final class LocalHTTPServer {
         }
 
         if let msg = payloadAny as? [String: Any] {
-            if let response = handleMCPMessage(msg) {
+            if let response = await handleMCPMessage(msg, ticket: ticket) {
                 return HTTPResponse.jsonAny(200, response)
             }
             // Notification: no JSON-RPC response.
@@ -748,11 +457,12 @@ final class LocalHTTPServer {
         if let batch = payloadAny as? [Any] {
             var responses: [Any] = []
             for item in batch {
+                guard inputSession.isCurrent(ticket) else { return .json(401, ["error": "unauthorized"]) }
                 guard let msg = item as? [String: Any] else {
                     responses.append(jsonrpcError(id: nil, code: -32600, message: "Invalid Request"))
                     continue
                 }
-                if let resp = handleMCPMessage(msg) {
+                if let resp = await handleMCPMessage(msg, ticket: ticket) {
                     responses.append(resp)
                 }
             }
@@ -767,21 +477,15 @@ final class LocalHTTPServer {
     }
 
     private func isAllowedMCPOrigin(_ origin: String) -> Bool {
-        let o = origin.lowercased()
-        if o == "null" { return true }
-        if o.hasPrefix("file://") { return true }
-        // Only strictly validate browser-like origins (http/https). Non-http schemes are allowed.
-        if o.hasPrefix("http://") || o.hasPrefix("https://") {
-            if o.hasPrefix("http://127.0.0.1") { return true }
-            if o.hasPrefix("http://localhost") { return true }
-            if o.hasPrefix("https://127.0.0.1") { return true }
-            if o.hasPrefix("https://localhost") { return true }
-            return false
-        }
-        return true
+        // Keep non-HTTP native clients compatible, but compare browser hosts exactly.
+        guard let components = URLComponents(string: origin) else { return false }
+        guard let scheme = components.scheme?.lowercased(), scheme == "http" || scheme == "https"
+        else { return true }
+        guard components.user == nil, components.password == nil, let host = components.host else { return false }
+        return ["localhost", "127.0.0.1", "[::1]", "::1"].contains(host.lowercased())
     }
 
-    private func handleMCPMessage(_ msg: [String: Any]) -> [String: Any]? {
+    private func handleMCPMessage(_ msg: [String: Any], ticket: ActionSession.Ticket) async -> [String: Any]? {
         // JSON-RPC 2.0 envelope
         guard (msg["jsonrpc"] as? String) == "2.0" else {
             return jsonrpcError(id: nil, code: -32600, message: "Invalid Request", data: "missing_jsonrpc_2.0")
@@ -803,18 +507,18 @@ final class LocalHTTPServer {
                 if isNotification {
                     return jsonrpcError(id: nil, code: -32600, message: "Invalid Request", data: "initialize_requires_id")
                 }
-                let result = try mcpInitialize(params: params)
+                let result = try mcpInitialize(params: params, ticket: ticket)
                 return jsonrpcResult(id: id, result: result)
 
             case "ping":
                 return isNotification ? nil : jsonrpcResult(id: id, result: [:])
 
             case "tools/list":
-                let result: [String: Any] = ["tools": mcpToolsList()]
+                let result: [String: Any] = ["tools": mcpToolsList(ticket: ticket)]
                 return isNotification ? nil : jsonrpcResult(id: id, result: result)
 
             case "tools/call":
-                let result = try mcpToolsCall(params: params)
+                let result = try await mcpToolsCall(params: params, ticket: ticket)
                 return isNotification ? nil : jsonrpcResult(id: id, result: result)
 
             case "resources/list":
@@ -832,6 +536,9 @@ final class LocalHTTPServer {
                 if isNotification { return nil }
                 return jsonrpcError(id: id, code: -32601, message: "Method not found", data: method)
             }
+        } catch let failure as AutomationInput.Failure {
+            if isNotification { return nil }
+            return jsonrpcError(id: id, code: -32602, message: "Invalid params", data: failure.detail)
         } catch let err as MCPToolError {
             if isNotification { return nil }
             return jsonrpcError(id: id, code: -32602, message: "Invalid params", data: err.message)
@@ -841,15 +548,15 @@ final class LocalHTTPServer {
         }
     }
 
-    private func mcpInitialize(params: [String: Any]) throws -> [String: Any] {
-        let requested = params["protocolVersion"] as? String
+    private func mcpInitialize(params: [String: Any], ticket: ActionSession.Ticket) throws -> [String: Any] {
         let negotiated: String
-        if let requested, Self.supportedMCPProtocolVersions.contains(requested) {
+        if let requested = params["protocolVersion"] as? String {
+            guard Self.supportedMCPProtocolVersions.contains(requested) else {
+                throw MCPToolError("unsupported_protocol_version: \(requested)")
+            }
             negotiated = requested
-        } else if requested == nil {
-            negotiated = Self.supportedMCPProtocolVersions.first ?? "2025-06-18"
         } else {
-            throw MCPToolError("unsupported_protocol_version: \(requested)")
+            negotiated = Self.supportedMCPProtocolVersions[0]
         }
 
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"
@@ -862,20 +569,44 @@ final class LocalHTTPServer {
             "protocolVersion": negotiated,
             "capabilities": capabilities,
             "serverInfo": serverInfo,
-            "instructions": "Local macOS UI automation tools (screenshot, window capture, click, type) over localhost."
+            "instructions": ticket.isOwner
+                ? "Use the virtual agent cursor and Accessibility by default. For background actions, prefer window_id. Never retry an unavailable action with system input automatically."
+                : "Only the tools listed for this client are available. Use window_id and pid together from anemll_windows. System input is unavailable."
         ]
     }
 
-    private func mcpToolsList() -> [[String: Any]] {
-        // Minimal, stable tool surface. Names are prefixed to avoid collisions in multi-server clients.
-        return [
+    private func mcpToolsList(ticket: ActionSession.Ticket) -> [[String: Any]] {
+        let pointerSchema: [String: Any] = [
+            "type": "string", "enum": ["agent", "system"], "default": "agent",
+            "description": "Virtual agent cursor by default. System input affects the user and requires local opt-in."
+        ]
+        let systemOnly: [String: Any] = ["type": "string", "enum": ["system"]]
+        var tools: [[String: Any]] = [
             [
-                "name": "anemll_screenshot",
-                "description": "Take a full-screen screenshot. Writes /tmp/anemll_last.png and can optionally return base64 PNG.",
+                "name": "anemll_inspect_window",
+                "description": "Read visible Accessibility controls, headings and page location without moving either pointer. Use expected_url to verify an HTTPS page before reading it.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
+                        "window_id": ["type": "integer", "minimum": 1],
+                        "pid": ["type": "integer", "minimum": 1],
+                        "title": ["type": "string"],
+                        "expected_url": ["type": "string"],
+                        "page_only": ["type": "boolean", "default": false]
+                    ],
+                    "required": ["window_id", "pid"], "additionalProperties": false
+                ]
+            ],
+            [
+                "name": "anemll_screenshot",
+                "description": "Capture the main display or the active display selected by display_id. Use cursor_source=agent to mark the agent position.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "display_id": ["type": "integer", "minimum": 1],
                         "cursor": ["type": "boolean", "default": true],
+                        "cursor_source": ["type": "string", "enum": ["agent", "system"], "default": "agent"],
+                        "save_to_file": ["type": "boolean", "default": true],
                         "return_base64": ["type": "boolean", "default": false],
                         "max_dimension": [
                             "anyOf": [
@@ -891,12 +622,17 @@ final class LocalHTTPServer {
             ],
             [
                 "name": "anemll_mouse",
-                "description": "Get current mouse position (screen points plus image pixel coords when available).",
+                "description": "Read the physical mouse at x/y and the separate virtual cursor at agent.x/agent.y when set.",
                 "inputSchema": [
                     "type": "object",
-                    "properties": [String: Any](),
+                    "properties": ["screenshot_id": ["type": "string"]],
                     "additionalProperties": false
                 ]
+            ],
+            [
+                "name": "anemll_displays",
+                "description": "List active displays and their Quartz screen bounds.",
+                "inputSchema": ["type": "object", "properties": [String: Any](), "additionalProperties": false]
             ],
             [
                 "name": "anemll_windows",
@@ -911,7 +647,7 @@ final class LocalHTTPServer {
             ],
             [
                 "name": "anemll_capture",
-                "description": "Capture a specific window by id/pid/app/title. Writes /tmp/anemll_window.png and can optionally return base64 PNG and/or OCR results.",
+                "description": "Capture a specific window by id/pid/app/title, optionally with inline PNG or OCR. Use cursor_source=agent to mark the agent position in that window.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
@@ -920,6 +656,8 @@ final class LocalHTTPServer {
                         "app": ["type": "string"],
                         "title": ["type": "string"],
                         "cursor": ["type": "boolean", "default": true],
+                        "cursor_source": ["type": "string", "enum": ["agent", "system"], "default": "agent"],
+                        "save_to_file": ["type": "boolean", "default": true],
                         "return_base64": ["type": "boolean", "default": false],
                         "ocr": ["type": "boolean", "default": false],
                         "max_dimension": [
@@ -936,13 +674,17 @@ final class LocalHTTPServer {
             ],
             [
                 "name": "anemll_click",
-                "description": "Click at screen coordinates.",
+                "description": "Press the accessible control at a screen point. Prefer click_window for covered targets.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
+                        "pointer": pointerSchema,
+                        "expected_role": ["type": "string"],
+                        "expected_title": ["type": "string"],
                         "x": ["type": "number"],
                         "y": ["type": "number"],
-                        "space": ["type": "string", "enum": ["screen_points", "image_pixels"], "default": "screen_points"]
+                        "space": ["type": "string", "enum": ["screen_points", "image_pixels"], "default": "screen_points"],
+                        "screenshot_id": ["type": "string", "description": "The screenshot_id returned by screenshot when using image_pixels."]
                     ],
                     "required": ["x", "y"],
                     "additionalProperties": false
@@ -950,41 +692,47 @@ final class LocalHTTPServer {
             ],
             [
                 "name": "anemll_double_click",
-                "description": "Double-click at screen coordinates.",
+                "description": "Double-click. System input only. Requires local opt-in and affects the user.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
+                        "pointer": systemOnly,
                         "x": ["type": "number"],
                         "y": ["type": "number"],
-                        "space": ["type": "string", "enum": ["screen_points", "image_pixels"], "default": "screen_points"]
+                        "space": ["type": "string", "enum": ["screen_points", "image_pixels"], "default": "screen_points"],
+                        "screenshot_id": ["type": "string", "description": "The screenshot_id returned by screenshot when using image_pixels."]
                     ],
-                    "required": ["x", "y"],
+                    "required": ["pointer", "x", "y"],
                     "additionalProperties": false
                 ]
             ],
             [
                 "name": "anemll_right_click",
-                "description": "Right-click at screen coordinates.",
+                "description": "Right-click. System input only. Requires local opt-in and affects the user.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
+                        "pointer": systemOnly,
                         "x": ["type": "number"],
                         "y": ["type": "number"],
-                        "space": ["type": "string", "enum": ["screen_points", "image_pixels"], "default": "screen_points"]
+                        "space": ["type": "string", "enum": ["screen_points", "image_pixels"], "default": "screen_points"],
+                        "screenshot_id": ["type": "string", "description": "The screenshot_id returned by screenshot when using image_pixels."]
                     ],
-                    "required": ["x", "y"],
+                    "required": ["pointer", "x", "y"],
                     "additionalProperties": false
                 ]
             ],
             [
                 "name": "anemll_move",
-                "description": "Move mouse to screen coordinates.",
+                "description": "Move the visible agent cursor to a screen point without generating mouse or hover events.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
+                        "pointer": pointerSchema,
                         "x": ["type": "number"],
                         "y": ["type": "number"],
-                        "space": ["type": "string", "enum": ["screen_points", "image_pixels"], "default": "screen_points"]
+                        "space": ["type": "string", "enum": ["screen_points", "image_pixels"], "default": "screen_points"],
+                        "screenshot_id": ["type": "string", "description": "The screenshot_id returned by screenshot when using image_pixels."]
                     ],
                     "required": ["x", "y"],
                     "additionalProperties": false
@@ -992,67 +740,38 @@ final class LocalHTTPServer {
             ],
             [
                 "name": "anemll_scroll",
-                "description": "Scroll by dx/dy (pixels). Optional x/y moves cursor first.",
+                "description": "Scroll an accessible control at x/y or at the last agent position. Use unit=fraction with one axis from -1 to 1. Negative dy scrolls down.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
+                        "pointer": pointerSchema,
+                        "unit": ["type": "string", "enum": ["fraction", "pixels"]],
                         "dx": ["type": "number", "default": 0],
                         "dy": ["type": "number"],
                         "x": ["type": "number"],
                         "y": ["type": "number"],
-                        "space": ["type": "string", "enum": ["screen_points", "image_pixels"], "default": "screen_points"]
+                        "space": ["type": "string", "enum": ["screen_points", "image_pixels"], "default": "screen_points"],
+                        "screenshot_id": ["type": "string", "description": "The screenshot_id returned by screenshot when using image_pixels."]
                     ],
-                    "required": ["dy"],
                     "additionalProperties": false
                 ]
             ],
             [
                 "name": "anemll_type",
-                "description": "Type text into the currently focused control.",
+                "description": "Type into the focused app. Prefer set_text_window for isolated text edits. System input only. Requires local opt-in and affects the user.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
+                        "pointer": systemOnly,
                         "text": ["type": "string"]
                     ],
-                    "required": ["text"],
+                    "required": ["pointer", "text"],
                     "additionalProperties": false
                 ]
             ],
             [
                 "name": "anemll_focus_window",
-                "description": "Move cursor to a window (optionally to an offset in window points).",
-                "inputSchema": [
-                    "type": "object",
-                    "properties": [
-                        "window_id": ["type": "integer"],
-                        "pid": ["type": "integer"],
-                        "app": ["type": "string"],
-                        "title": ["type": "string"],
-                        "offset_x": ["type": "number"],
-                        "offset_y": ["type": "number"]
-                    ],
-                    "additionalProperties": false
-                ]
-            ],
-            [
-                "name": "anemll_click_window",
-                "description": "Click inside a window (optionally at an offset in window points).",
-                "inputSchema": [
-                    "type": "object",
-                    "properties": [
-                        "window_id": ["type": "integer"],
-                        "pid": ["type": "integer"],
-                        "app": ["type": "string"],
-                        "title": ["type": "string"],
-                        "offset_x": ["type": "number"],
-                        "offset_y": ["type": "number"]
-                    ],
-                    "additionalProperties": false
-                ]
-            ],
-            [
-                "name": "anemll_scroll_window",
-                "description": "Scroll inside a window by dx/dy (pixels), optionally at an offset in window points.",
+                "description": "Place the agent cursor relative to a window without raising it. Prefer window_id. Other selectors must match a single window.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
@@ -1062,9 +781,73 @@ final class LocalHTTPServer {
                         "title": ["type": "string"],
                         "offset_x": ["type": "number"],
                         "offset_y": ["type": "number"],
-                        "dx": ["type": "number", "default": 0],
-                        "dy": ["type": "number", "default": 0]
+                        "space": ["type": "string", "enum": ["window_points", "image_pixels"], "default": "window_points"],
+                        "capture_id": ["type": "string", "description": "The window capture_id when using image_pixels."],
+                        "pointer": pointerSchema
                     ],
+                    "additionalProperties": false
+                ]
+            ],
+            [
+                "name": "anemll_click_window",
+                "description": "Press an accessible control in a window without moving the physical mouse. With no offsets use that window’s stored position or center.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "window_id": ["type": "integer"],
+                        "pid": ["type": "integer"],
+                        "app": ["type": "string"],
+                        "title": ["type": "string"],
+                        "link_url": ["type": "string", "description": "Resolve one visible same-site HTTPS link by exact URL. Requires window_id and pid. Omit offsets."],
+                        "offset_x": ["type": "number"],
+                        "offset_y": ["type": "number"],
+                        "space": ["type": "string", "enum": ["window_points", "image_pixels"], "default": "window_points"],
+                        "capture_id": ["type": "string", "description": "The window capture_id when using image_pixels."],
+                        "expected_role": ["type": "string", "description": "Optional exact Accessibility role in agent mode."],
+                        "expected_title": ["type": "string", "description": "Optional exact Accessibility title or description in agent mode."],
+                        "pointer": pointerSchema
+                    ],
+                    "additionalProperties": false
+                ]
+            ],
+            [
+                "name": "anemll_scroll_window",
+                "description": "Scroll one accessible axis by a fraction of its range. Use window_id, unit=fraction and e.g. dy=-0.25. Pixels require system input.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "window_id": ["type": "integer"],
+                        "pid": ["type": "integer"],
+                        "app": ["type": "string"],
+                        "title": ["type": "string"],
+                        "offset_x": ["type": "number"],
+                        "offset_y": ["type": "number"],
+                        "space": ["type": "string", "enum": ["window_points", "image_pixels"], "default": "window_points"],
+                        "capture_id": ["type": "string", "description": "The window capture_id when using image_pixels."],
+                        "dx": ["type": "number", "default": 0],
+                        "dy": ["type": "number", "default": 0],
+                        "pointer": pointerSchema,
+                        "unit": ["type": "string", "enum": ["pixels", "fraction"]]
+                    ],
+                    "additionalProperties": false
+                ]
+            ],
+            [
+                "name": "anemll_set_text_window",
+                "description": "Replace the text in an accessible, non-secure text field without using the keyboard focus or clipboard. Supply window_id and optional offsets or use that window's stored agent position.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "window_id": ["type": "integer", "minimum": 1],
+                        "pid": ["type": "integer", "minimum": 1],
+                        "offset_x": ["type": "number"],
+                        "offset_y": ["type": "number"],
+                        "space": ["type": "string", "enum": ["window_points", "image_pixels"], "default": "window_points"],
+                        "capture_id": ["type": "string", "description": "The window capture_id when using image_pixels."],
+                        "expected_value": ["type": "string", "description": "Require the current field value to match before writing."],
+                        "text": ["type": "string", "maxLength": 100_000]
+                    ],
+                    "required": ["window_id", "text"],
                     "additionalProperties": false
                 ]
             ],
@@ -1092,203 +875,286 @@ final class LocalHTTPServer {
                 ]
             ]
         ]
+        for index in tools.indices {
+            guard let name = tools[index]["name"] as? String,
+                  let input = AutomationInput(toolName: name), input != .inspectWindow,
+                  var schema = tools[index]["inputSchema"] as? [String: Any],
+                  var properties = schema["properties"] as? [String: Any] else { continue }
+            properties["request_id"] = [
+                "type": "string", "format": "uuid",
+                "description": "Optional unique ID per input. Reuse only for an identical retry in the same host session."
+            ]
+            schema["properties"] = properties
+            tools[index]["inputSchema"] = schema
+        }
+        guard !ticket.isOwner else { return tools }
+        return tools.compactMap { ticket.scopedTool($0) }
     }
 
-    private func mcpToolsCall(params: [String: Any]) throws -> [String: Any] {
+    private func mcpToolsCall(params: [String: Any], ticket: ActionSession.Ticket) async throws -> [String: Any] {
         guard let toolName = params["name"] as? String else {
             throw MCPToolError("missing_tool_name")
         }
         let arguments = (params["arguments"] as? [String: Any]) ?? (params["args"] as? [String: Any]) ?? [:]
 
-        switch toolName {
-        case "anemll_screenshot":
-            let includeCursor = (arguments["cursor"] as? Bool) ?? true
-            let returnBase64 = (arguments["return_base64"] as? Bool) ?? false
-            let maxDimension = parseMaxDimension(arguments["max_dimension"], defaultValue: ScreenAndInput.defaultMaxDimension)
-            let resizeMode = parseResizeMode(arguments["resize_mode"], defaultValue: .scale)
+        if let input = AutomationInput(toolName: toolName) {
+            do {
+                return mcpToolResult(from: try await performInput(input, args: arguments, ticket: ticket))
+            } catch let failure as AutomationInput.Failure {
+                return mcpToolResult(from: failure.payload, isError: true)
+            }
+        }
 
-            let info = try ScreenAndInput.takeScreenshot(
-                includeCursor: includeCursor,
-                maxDimension: maxDimension,
-                resizeMode: resizeMode,
-                returnBase64: returnBase64
-            )
-            return mcpToolResult(from: info)
+        if let capture = CaptureOperation(toolName: toolName) {
+            do {
+                return mcpToolResult(from: try await performCapture(capture, args: arguments, ticket: ticket))
+            } catch let failure as AutomationInput.Failure {
+                return mcpToolResult(from: failure.payload, isError: true)
+            }
+        }
+
+        switch toolName {
+        case "anemll_displays":
+            return mcpToolResult(from: displayInfo())
 
         case "anemll_mouse":
-            guard let pt = ScreenAndInput.mouseLocation() else {
+            if !ticket.isOwner, arguments["screenshot_id"] != nil {
+                return mcpToolResult(from: Self.scopeDenied.payload, isError: true)
+            }
+            guard let info = mouseInfo(screenshotID: arguments["screenshot_id"] as? String) else {
                 return mcpToolErrorResult("mouse_unavailable")
             }
-            var payload: [String: Any] = ["x": Double(pt.x), "y": Double(pt.y), "space": "screen_points"]
-            if let imagePt = ScreenAndInput.imageLocation(fromScreen: pt) {
-                payload["image_x"] = Double(imagePt.x)
-                payload["image_y"] = Double(imagePt.y)
-                payload["image_space"] = "image_pixels"
-            }
-            return mcpToolResult(from: payload)
+            return mcpToolResult(from: ticket.visibleFields(info))
 
         case "anemll_windows":
             let onScreenOnly = (arguments["on_screen"] as? Bool) ?? true
-            let windows = ScreenAndInput.listWindows(onScreenOnly: onScreenOnly)
-            return mcpToolResult(from: ["ok": true, "count": windows.count, "windows": windows])
-
-        case "anemll_capture":
-            let windowID = intValue(arguments["window_id"]).map { CGWindowID($0) }
-            let pid = intValue(arguments["pid"]).map { pid_t($0) }
-            let app = arguments["app"] as? String
-            let title = arguments["title"] as? String
-
-            if windowID == nil && pid == nil && app == nil && title == nil {
-                throw MCPToolError("expected at least one of: window_id, pid, app, title")
-            }
-
-            let includeCursor = (arguments["cursor"] as? Bool) ?? true
-            let returnBase64 = (arguments["return_base64"] as? Bool) ?? false
-            let runOCR = (arguments["ocr"] as? Bool) ?? false
-            let maxDimension = parseMaxDimension(arguments["max_dimension"], defaultValue: 0)
-            let resizeMode = parseResizeMode(arguments["resize_mode"], defaultValue: .crop)
-
-            let info = try ScreenAndInput.captureWindow(
-                windowID: windowID,
-                pid: pid,
-                app: app,
-                title: title,
-                includeCursor: includeCursor,
-                maxDimension: maxDimension,
-                resizeMode: resizeMode,
-                returnBase64: returnBase64,
-                runOCR: runOCR
-            )
-            return mcpToolResult(from: info)
-
-        case "anemll_click":
-            let (x, y, space) = try parseXY(arguments)
-            let ok = ScreenAndInput.click(x: x, y: y, space: space)
-            return mcpToolResult(from: ["ok": ok])
-
-        case "anemll_double_click":
-            let (x, y, space) = try parseXY(arguments)
-            let ok = ScreenAndInput.doubleClick(x: x, y: y, space: space)
-            return mcpToolResult(from: ["ok": ok])
-
-        case "anemll_right_click":
-            let (x, y, space) = try parseXY(arguments)
-            let ok = ScreenAndInput.rightClick(x: x, y: y, space: space)
-            return mcpToolResult(from: ["ok": ok])
-
-        case "anemll_move":
-            let (x, y, space) = try parseXY(arguments)
-            let ok = ScreenAndInput.move(x: x, y: y, space: space)
-            return mcpToolResult(from: ["ok": ok])
-
-        case "anemll_scroll":
-            let dx = doubleValue(arguments["dx"]) ?? 0
-            let dy = doubleValue(arguments["dy"]) ?? 0
-            if dx == 0 && dy == 0 {
-                throw MCPToolError("expected non-zero dx or dy")
-            }
-            if let x = doubleValue(arguments["x"]), let y = doubleValue(arguments["y"]) {
-                let space = ScreenAndInput.CoordinateSpace.parse(arguments["space"])
-                _ = ScreenAndInput.move(x: x, y: y, space: space)
-            }
-            let ok = ScreenAndInput.scroll(dx: dx, dy: dy, isContinuous: true)
-            return mcpToolResult(from: ["ok": ok, "dx": dx, "dy": dy])
-
-        case "anemll_type":
-            guard let text = arguments["text"] as? String else { throw MCPToolError("expected {text}") }
-            let ok = ScreenAndInput.type(text: text)
-            return mcpToolResult(from: ["ok": ok])
-
-        case "anemll_focus_window":
-            let (windowID, pid, app, title) = parseWindowTarget(arguments)
-            if windowID == nil && pid == nil && app == nil && title == nil {
-                throw MCPToolError("expected at least one of: window_id, pid, app, title")
-            }
-            let offsetX = doubleValue(arguments["offset_x"])
-            let offsetY = doubleValue(arguments["offset_y"])
-            let info = try ScreenAndInput.moveCursorToWindow(
-                windowID: windowID,
-                pid: pid,
-                app: app,
-                title: title,
-                offsetX: offsetX,
-                offsetY: offsetY
-            )
-            return mcpToolResult(from: info)
-
-        case "anemll_click_window":
-            let (windowID, pid, app, title) = parseWindowTarget(arguments)
-            if windowID == nil && pid == nil && app == nil && title == nil {
-                throw MCPToolError("expected at least one of: window_id, pid, app, title")
-            }
-            let offsetX = doubleValue(arguments["offset_x"])
-            let offsetY = doubleValue(arguments["offset_y"])
-            let info = try ScreenAndInput.clickInWindow(
-                windowID: windowID,
-                pid: pid,
-                app: app,
-                title: title,
-                offsetX: offsetX,
-                offsetY: offsetY
-            )
-            return mcpToolResult(from: info)
-
-        case "anemll_scroll_window":
-            let (windowID, pid, app, title) = parseWindowTarget(arguments)
-            if windowID == nil && pid == nil && app == nil && title == nil {
-                throw MCPToolError("expected at least one of: window_id, pid, app, title")
-            }
-            let dx = doubleValue(arguments["dx"]) ?? 0
-            let dy = doubleValue(arguments["dy"]) ?? 0
-            if dx == 0 && dy == 0 {
-                throw MCPToolError("expected non-zero dx or dy")
-            }
-            let offsetX = doubleValue(arguments["offset_x"])
-            let offsetY = doubleValue(arguments["offset_y"])
-            var info = try ScreenAndInput.moveCursorToWindow(
-                windowID: windowID,
-                pid: pid,
-                app: app,
-                title: title,
-                offsetX: offsetX,
-                offsetY: offsetY
-            )
-            let ok = ScreenAndInput.scroll(dx: dx, dy: dy, isContinuous: true)
-            info["ok"] = ok
-            info["dx"] = dx
-            info["dy"] = dy
-            return mcpToolResult(from: info)
-
-        case "anemll_burst":
-            let windowID = intValue(arguments["window_id"]).map { CGWindowID($0) }
-            let pid = intValue(arguments["pid"]).map { pid_t($0) }
-            let app = arguments["app"] as? String
-            let title = arguments["title"] as? String
-
-            let count = intValue(arguments["count"]) ?? 10
-            let intervalMs = intValue(arguments["interval_ms"]) ?? 100
-
-            let maxDimension = parseMaxDimension(arguments["max_dimension"], defaultValue: 0)
-            let resizeMode = parseResizeMode(arguments["resize_mode"], defaultValue: .crop)
-
-            let info = try ScreenAndInput.burstCapture(
-                windowID: windowID,
-                pid: pid,
-                app: app,
-                title: title,
-                count: count,
-                intervalMs: intervalMs,
-                maxDimension: maxDimension,
-                resizeMode: resizeMode
-            )
-            return mcpToolResult(from: info)
+            return mcpToolResult(from: windowInfo(onScreenOnly: onScreenOnly, ticket: ticket))
 
         default:
             throw MCPToolError("unknown_tool: \(toolName)")
         }
     }
 
-    private func mcpToolResult(from info: [String: Any]) -> [String: Any] {
+    private func performCapture(
+        _ operation: CaptureOperation, args arguments: [String: Any], ticket: ActionSession.Ticket
+    ) async throws -> [String: Any] {
+        guard inputSession.isCurrent(ticket) else {
+            throw AutomationInput.Failure(503, "server_stopped", "The server stopped before the capture could run.")
+        }
+        let args = try ticket.captureOptions(operation, arguments: arguments)
+        do {
+            switch operation {
+            case .screenshot:
+                let info = try await ScreenAndInput.takeScreenshot(
+                    path: capturePath(args, defaultPath: "/tmp/anemll_last.png"),
+                    displayID: displayID(args),
+                    cursor: captureCursor(args),
+                    maxDimension: parseMaxDimension(args["max_dimension"], defaultValue: ScreenAndInput.defaultMaxDimension),
+                    resizeMode: parseResizeMode(args["resize_mode"], defaultValue: .scale),
+                    returnBase64: args["return_base64"] as? Bool ?? false,
+                    shouldContinue: { self.inputSession.isCurrent(ticket) }
+                )
+                return ticket.visibleFields(info)
+            case .capture:
+                let target = try AutomationInput.WindowTarget(args)
+                let info = try await ScreenAndInput.captureWindow(
+                    windowID: target.id, pid: target.pid, app: target.app, title: target.title,
+                    path: capturePath(args, defaultPath: "/tmp/anemll_window.png"),
+                    cursor: captureCursor(args),
+                    maxDimension: parseMaxDimension(args["max_dimension"], defaultValue: 0),
+                    resizeMode: parseResizeMode(args["resize_mode"], defaultValue: .crop),
+                    returnBase64: args["return_base64"] as? Bool ?? false,
+                    runOCR: args["ocr"] as? Bool ?? false,
+                    onRead: pointer.didRead,
+                    shouldContinue: { self.inputSession.isCurrent(ticket) }
+                )
+                if info["path"] != nil { Self.bumpDebugCapture() }
+                return ticket.visibleFields(info)
+            case .burst:
+                let target = try AutomationInput.WindowTarget(args, required: false)
+                return try await ScreenAndInput.burstCapture(
+                    windowID: target.id, pid: target.pid, app: target.app, title: target.title,
+                    count: intValue(args["count"]) ?? 10,
+                    intervalMs: intValue(args["interval_ms"]) ?? 100,
+                    maxDimension: parseMaxDimension(args["max_dimension"], defaultValue: 0),
+                    resizeMode: parseResizeMode(args["resize_mode"], defaultValue: .crop),
+                    onRead: pointer.didRead,
+                    shouldContinue: { self.inputSession.isCurrent(ticket) }
+                )
+            }
+        } catch ScreenAndInput.Err.displayNotFound {
+            throw AutomationInput.Failure(404, "display_not_found", "No active display matches display_id.")
+        } catch ScreenAndInput.Err.windowChanged {
+            throw AutomationInput.Failure(409, "window_changed", "The window changed while it was being read. Refresh its contents.")
+        } catch ScreenAndInput.Err.windowNotFound {
+            throw AutomationInput.Failure(404, "window_not_found", "No matching window was found.")
+        } catch ScreenAndInput.Err.screenCaptureNotAllowed {
+            throw AutomationInput.Failure(403, "screen_capture_not_allowed", "Screen Recording permission required.")
+        } catch ScreenAndInput.Err.stopped {
+            throw AutomationInput.Failure(503, "server_stopped", "The server stopped during the capture.")
+        } catch let failure as AutomationInput.Failure {
+            throw failure
+        } catch where !ticket.isOwner {
+            // Native error descriptions may contain paths or private window details.
+            throw AutomationInput.Failure(500, "capture_failed", "Could not read the requested window.")
+        }
+    }
+
+    // The pointer protects its position with a lock and publishes feedback on the main
+    // queue. Carry the Swift task's cancellation state into blocking AX and CG calls.
+    private final class InputWork: @unchecked Sendable {
+        let pointer: AgentPointer
+        private let lock = NSLock()
+        private var cancelled = false
+
+        init(pointer: AgentPointer) { self.pointer = pointer }
+        func cancel() { lock.withLock { cancelled = true } }
+        var active: Bool { lock.withLock { !cancelled } }
+    }
+
+    private func performInput(
+        _ input: AutomationInput, args: [String: Any], ticket: ActionSession.Ticket
+    ) async throws -> [String: Any] {
+        let session = inputSession
+        try ticket.validate(input, arguments: args)
+        if args["pointer"] as? String == "system" && !session.canPost(ticket) {
+            throw AutomationInput.Failure.systemLocked
+        }
+        if input == .inspectWindow, args["request_id"] != nil {
+            throw AutomationInput.Failure.badRequest("request_id applies to input actions only.")
+        }
+        // Blocking AX/CG calls stay off both the main actor and Swift's cooperative pool.
+        // The writer reservation covers the complete operation, including its read back.
+        func execute() async throws -> [String: Any] {
+            let work = InputWork(pointer: pointer)
+            return try await withTaskCancellationHandler {
+                try Task.checkCancellation()
+                return try await withCheckedThrowingContinuation { continuation in
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        continuation.resume(with: Result {
+                            guard work.active else { throw CancellationError() }
+                            func run() throws -> [String: Any] {
+                                let result = try input.perform(args, agentPointer: work.pointer,
+                                                               systemInputAllowed: { session.canPost(ticket) },
+                                                               isEnabled: { work.active && session.isCurrent(ticket) })
+                                return ticket.visibleFields(result)
+                            }
+                            if input == .inspectWindow { return try run() }
+                            return try session.dispatch(ticket, operation: input.rawValue, arguments: args, run: run)
+                        })
+                    }
+                }
+            } onCancel: {
+                work.cancel()
+            }
+        }
+        if input == .inspectWindow { return try await execute() }
+        return try await performMutation(ticket, execute: execute)
+    }
+
+    /// This can load a new remote page. Scoped window actions do not confer
+    /// permission to launch a browser. Pi separately checks the final page URL.
+    private func navigate(_ args: [String: Any], ticket: ActionSession.Ticket) async throws -> [String: Any] {
+        guard ticket.isOwner, let openBackgroundURL else { throw Self.scopeDenied }
+        guard Set(args.keys) == ["url", "request_id"], let raw = args["url"] as? String,
+              raw.utf8.count <= 2048, !raw.contains("\\"),
+              raw.rangeOfCharacter(from: .whitespacesAndNewlines.union(.controlCharacters)) == nil,
+              let parts = URLComponents(string: raw), parts.scheme?.lowercased() == "https",
+              let host = parts.host, !host.isEmpty, parts.user == nil, parts.password == nil,
+              let url = parts.url else {
+            throw AutomationInput.Failure.badRequest("Provide request_id and an HTTPS URL without credentials.")
+        }
+        let session = inputSession
+        return try await performMutation(ticket) {
+            try await session.dispatchAsync(ticket, operation: "open_url", arguments: args) { @MainActor in
+                try Task.checkCancellation()
+                guard session.isCurrent(ticket) else { throw ActionSession.Failure.expired }
+                try await openBackgroundURL(url)
+                return ["ok": true, "action": "requested"]
+            }
+        }
+    }
+
+    private func performMutation(_ ticket: ActionSession.Ticket,
+                                 execute: () async throws -> [String: Any]) async throws -> [String: Any] {
+        let session = inputSession
+        do {
+            return try await ActionCoordinator.shared.perform {
+                guard session.isCurrent(ticket) else { throw ActionSession.Failure.expired }
+                await self.onWillAct?()
+                return try await execute()
+            }
+        } catch ActionSession.Failure.expired {
+            throw AutomationInput.Failure(401, "unauthorized", "The host session changed.")
+        } catch ActionSession.Failure.denied {
+            throw Self.scopeDenied
+        } catch ActionSession.Failure.systemLocked {
+            throw AutomationInput.Failure.systemLocked
+        } catch ActionSession.Failure.invalidID {
+            throw AutomationInput.Failure.badRequest("request_id must be a UUID.")
+        } catch ActionSession.Failure.conflict {
+            throw AutomationInput.Failure(409, "request_id_conflict", "This request_id already identifies another input.")
+        } catch ActionSession.Failure.full {
+            throw AutomationInput.Failure(503, "receipt_limit", "The host session has reached its input receipt limit.")
+        }
+    }
+
+    private func captureCursor(_ args: [String: Any]) throws -> ScreenAndInput.CaptureCursor {
+        if args["cursor"] as? Bool == false { return .hidden }
+        if args["cursor_source"] == nil || args["cursor_source"] as? String == "agent" {
+            return .agent(pointer.snapshot())
+        }
+        if args["cursor_source"] as? String == "system" { return .physical }
+        throw AutomationInput.Failure.badRequest("cursor_source must be system or agent.")
+    }
+
+    private func capturePath(_ args: [String: Any], defaultPath: String) -> String? {
+        args["save_to_file"] as? Bool == false ? nil : defaultPath
+    }
+
+    private func displayID(_ args: [String: Any]) throws -> CGDirectDisplayID? {
+        guard let raw = args["display_id"] else { return nil }
+        guard let number = AutomationInput.number(raw), let id = CGDirectDisplayID(exactly: number), id != 0 else {
+            throw AutomationInput.Failure.badRequest("display_id must be a positive display ID.")
+        }
+        return id
+    }
+
+    private func displayInfo() -> [String: Any] {
+        let displays = ScreenAndInput.listDisplays()
+        return ["ok": true, "count": displays.count, "displays": displays]
+    }
+
+    private func windowInfo(onScreenOnly: Bool, ticket: ActionSession.Ticket) -> [String: Any] {
+        let windows = ScreenAndInput.listWindows(onScreenOnly: onScreenOnly)
+            .filter { ticket.isOwner || $0["pid"] as? Int != Int(getpid()) }
+            .map(ticket.visibleFields)
+        return ["ok": true, "count": windows.count, "windows": windows]
+    }
+
+    private func mouseInfo(screenshotID: String?) -> [String: Any]? {
+        guard let point = ScreenAndInput.mouseLocation() else { return nil }
+        var info: [String: Any] = ["x": point.x, "y": point.y, "space": "screen_points"]
+        info["overlay"] = pointer.overlayInfo()
+        let id = screenshotID.flatMap { UUID(uuidString: $0)?.uuidString } ?? screenshotID
+        if let imagePoint = ScreenAndInput.imageLocation(fromScreen: point, screenshotID: id) {
+            info["image_x"] = imagePoint.x
+            info["image_y"] = imagePoint.y
+            info["image_space"] = "image_pixels"
+        }
+        if var agent = pointer.location() {
+            if let x = agent["x"] as? CGFloat, let y = agent["y"] as? CGFloat,
+               let imagePoint = ScreenAndInput.imageLocation(fromScreen: CGPoint(x: x, y: y), screenshotID: id) {
+                agent["image_x"] = imagePoint.x
+                agent["image_y"] = imagePoint.y
+                agent["image_space"] = "image_pixels"
+            }
+            info["agent"] = agent
+        }
+        return info
+    }
+
+    private func mcpToolResult(from info: [String: Any], isError: Bool = false) -> [String: Any] {
         var content: [[String: Any]] = []
 
         var textInfo = info
@@ -1304,6 +1170,7 @@ final class LocalHTTPServer {
             content.append(["type": "image", "data": base64, "mimeType": "image/png"])
         }
 
+        if isError { return ["content": content, "isError": true] }
         return ["content": content]
     }
 
@@ -1341,7 +1208,6 @@ final class LocalHTTPServer {
     private func parseMaxDimension(_ raw: Any?, defaultValue: Int) -> Int {
         guard let raw else { return defaultValue }
         if let intVal = raw as? Int { return intVal }
-        if let dblVal = raw as? Double { return Int(dblVal) }
         if let strVal = raw as? String {
             switch strVal.lowercased() {
             case "playwright", "default", "claude", "claudecode", "optimal", "recommended":
@@ -1371,34 +1237,8 @@ final class LocalHTTPServer {
         }
     }
 
-    private func parseXY(_ args: [String: Any]) throws -> (Double, Double, ScreenAndInput.CoordinateSpace) {
-        guard let x = doubleValue(args["x"]), let y = doubleValue(args["y"]) else {
-            throw MCPToolError("expected {x,y}")
-        }
-        let space = ScreenAndInput.CoordinateSpace.parse(args["space"])
-        return (x, y, space)
-    }
-
-    private func parseWindowTarget(_ args: [String: Any]) -> (CGWindowID?, pid_t?, String?, String?) {
-        let windowID = intValue(args["window_id"]).map { CGWindowID($0) }
-        let pid = intValue(args["pid"]).map { pid_t($0) }
-        let app = args["app"] as? String
-        let title = args["title"] as? String
-        return (windowID, pid, app, title)
-    }
-
     private func intValue(_ raw: Any?) -> Int? {
-        if let i = raw as? Int { return i }
-        if let d = raw as? Double { return Int(d) }
-        if let s = raw as? String { return Int(s) }
-        return nil
-    }
-
-    private func doubleValue(_ raw: Any?) -> Double? {
-        if let d = raw as? Double { return d }
-        if let i = raw as? Int { return Double(i) }
-        if let s = raw as? String { return Double(s) }
-        return nil
+        AutomationInput.number(raw).flatMap(Int.init(exactly:))
     }
 
     private struct MCPToolError: Error {
@@ -1407,9 +1247,177 @@ final class LocalHTTPServer {
     }
 }
 
+// MARK: - Local client grants
+
+// REST and MCP dispatch through the same checks. The tool list is a description of
+// the grant, never a substitute for authorization at execution time.
+extension ActionSession.Ticket {
+    private static let textSelectors: Set<String> = [
+        "title", "expected_title", "expected_value", "link_url", "expected_url"
+    ]
+    private static let windowCaptureFields: Set<String> = [
+        "window_id", "pid", "cursor", "cursor_source", "save_to_file", "ocr",
+        "return_base64", "max_dimension", "resize_mode"
+    ]
+
+    private func allows(_ input: AutomationInput) -> Bool {
+        switch input {
+        case .inspectWindow:
+            return scopes.contains(.text)
+        case .setTextWindow:
+            return scopes.isSuperset(of: [.text, .actions])
+        case .focus, .clickWindow, .scrollWindow:
+            return scopes.contains(.actions)
+        case .type, .rightClick, .doubleClick, .move, .click, .scroll:
+            // No system events, screen points, or implicit targets for scoped clients.
+            return false
+        }
+    }
+
+    private func validateTarget(_ args: [String: Any]) throws {
+        // Require both identifiers. AgentPointer and ScreenAndInput verify the actual
+        // owner against pid again when resolving the window, including for OCR.
+        guard args["screenshot_id"] == nil, args["display_id"] == nil,
+              scopes.contains(.text) || Self.textSelectors.isDisjoint(with: args.keys)
+        else { throw LocalHTTPServer.scopeDenied }
+        let target = try AutomationInput.WindowTarget(args, required: false)
+        guard let pid = target.pid, target.id != nil else {
+            throw AutomationInput.Failure.badRequest("This client requires both window_id and pid.")
+        }
+        guard pid != getpid() else { throw LocalHTTPServer.scopeDenied }
+    }
+
+    func validate(_ input: AutomationInput, arguments: [String: Any]) throws {
+        guard !isOwner else { return }
+        guard allows(input), arguments["pointer"] == nil || arguments["pointer"] as? String == "agent"
+        else { throw LocalHTTPServer.scopeDenied }
+        try validateTarget(arguments)
+    }
+
+    func captureOptions(
+        _ operation: LocalHTTPServer.CaptureOperation, arguments: [String: Any]
+    ) throws -> [String: Any] {
+        guard !isOwner else { return arguments }
+        // No whole displays (which can contain the grant UI), debug files or bursts.
+        guard operation == .capture, !scopes.isDisjoint(with: [.text, .pixels]),
+              Self.windowCaptureFields.isSuperset(of: arguments.keys)
+        else { throw LocalHTTPServer.scopeDenied }
+        for name in ["save_to_file", "ocr", "return_base64"] {
+            guard let value = arguments[name] else { continue }
+            guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else {
+                throw AutomationInput.Failure.badRequest("\(name) must be a boolean.")
+            }
+        }
+        let ocr = arguments["ocr"] as? Bool ?? false
+        let png = arguments["return_base64"] as? Bool ?? !ocr
+        guard arguments["save_to_file"] as? Bool != true,
+              !ocr || scopes.contains(.text), !png || scopes.contains(.pixels)
+        else { throw LocalHTTPServer.scopeDenied }
+        guard ocr || png else {
+            throw AutomationInput.Failure.badRequest("Request OCR or an inline image.")
+        }
+        try validateTarget(arguments)
+        var options = arguments
+        options["save_to_file"] = false
+        options["return_base64"] = png
+        return options
+    }
+
+    // Project replies before caching them or separating MCP images. New backend
+    // fields must be explicitly reviewed before being exposed to scoped clients.
+    private static let metadataKeys: Set<String> = [
+        "ok", "id", "window_id", "pid", "app", "on_screen", "layer", "alpha",
+        "pointer", "x", "y", "space", "cursor_x", "cursor_y", "offset_x", "offset_y",
+        "click_x", "click_y", "action", "role", "axis", "fraction", "previous_value",
+        "requested_value", "capture_id", "w", "h", "ts", "resized", "original_w",
+        "original_h", "resize_mode", "trim_x", "trim_y", "scale", "request_id", "request_replay",
+        "capture_ms", "resize_ms", "encode_ms", "total_ms", "ocr_input_w", "ocr_input_h"
+    ]
+    private static let textKeys: Set<String> = [
+        "title", "page", "matches_page", "controls", "partial", "ocr", "ocr_error",
+        "ocr_ms", "ocr_count", "ocr_scale"
+    ]
+
+    func visibleFields(_ raw: [String: Any]) -> [String: Any] {
+        guard !isOwner else { return raw }
+        guard raw["pid"] as? Int != Int(getpid()) else { return [:] }
+        var info = raw.filter { key, _ in
+            Self.metadataKeys.contains(key) ||
+            (scopes.contains(.text) && Self.textKeys.contains(key)) ||
+            (scopes.contains(.pixels) && key == "image_base64")
+        }
+        if let bounds = raw["bounds"] as? [String: Any] {
+            info["bounds"] = bounds.filter { ["x", "y", "w", "h"].contains($0.key) }
+        }
+        if let overlay = raw["overlay"] as? [String: Any] {
+            info["overlay"] = overlay.filter { ["state", "action"].contains($0.key) }
+        }
+        if let agent = raw["agent"] as? [String: Any] {
+            info["agent"] = visibleFields(agent)
+        }
+        return info
+    }
+
+    func scopedTool(_ original: [String: Any]) -> [String: Any]? {
+        guard let name = original["name"] as? String,
+              var schema = original["inputSchema"] as? [String: Any],
+              var fields = schema["properties"] as? [String: Any] else { return nil }
+        var tool = original
+        var required = schema["required"] as? [String] ?? []
+        switch name {
+        case "anemll_displays", "anemll_windows":
+            return tool
+        case "anemll_mouse":
+            fields.removeValue(forKey: "screenshot_id")
+        case "anemll_capture":
+            guard !scopes.isDisjoint(with: [.text, .pixels]) else { return nil }
+            fields.removeValue(forKey: "app")
+            fields.removeValue(forKey: "title")
+            fields["save_to_file"] = ["type": "boolean", "enum": [false], "default": false]
+            if !scopes.contains(.text) {
+                fields.removeValue(forKey: "ocr")
+            }
+            if scopes.contains(.pixels) {
+                fields["return_base64"] = ["type": "boolean", "description": "Return inline PNG. Defaults to true unless OCR is requested."]
+                tool["description"] = "Capture one window in memory. No image is saved to disk."
+            } else {
+                fields["return_base64"] = ["type": "boolean", "enum": [false], "default": false]
+                fields["ocr"] = ["type": "boolean", "enum": [true]]
+                required.append("ocr")
+                tool["description"] = "Read one window using OCR. Set ocr to true."
+            }
+        default:
+            guard let input = AutomationInput(toolName: name), allows(input) else { return nil }
+            if !scopes.contains(.text) {
+                for key in Self.textSelectors { fields.removeValue(forKey: key) }
+            }
+            if fields["pointer"] != nil {
+                fields["pointer"] = ["type": "string", "enum": ["agent"], "default": "agent"]
+            }
+            if input == .scrollWindow {
+                fields["unit"] = ["type": "string", "enum": ["fraction"]]
+                required.append("unit")
+                tool["description"] = "Scroll one accessible axis by a fraction of its range. Negative dy scrolls down."
+            } else if input == .focus {
+                tool["description"] = "Place the agent cursor in a window without raising it."
+            }
+        }
+        if fields["window_id"] != nil {
+            for key in ["window_id", "pid"] where !required.contains(key) { required.append(key) }
+        }
+        schema["properties"] = fields
+        if !required.isEmpty { schema["required"] = required }
+        tool["inputSchema"] = schema
+        return tool
+    }
+}
+
 // MARK: - HTTP parsing (minimal)
 
-struct HTTPRequest {
+struct HTTPRequest: Sendable {
+    private static let maximumHeaderBytes = 32 * 1024
+    private static let maximumRequestBodyBytes = 2 * 1024 * 1024
+
     let method: String
     let path: String
     let headers: [String: String]
@@ -1420,82 +1428,106 @@ struct HTTPRequest {
         return (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
     }
 
-    var isLocalhost: Bool { true } // we already enforce endpoint check
-
-    /// Returns just the path component without query string
     var pathOnly: String {
-        if let idx = path.firstIndex(of: "?") {
-            return String(path[..<idx])
+        guard let components = URLComponents(string: path) else {
+            return path.split(separator: "?", maxSplits: 1).first.map(String.init) ?? path
         }
-        return path
+        return components.path
     }
 
-    /// Returns value for a query parameter, or nil if not present
     func queryParam(_ key: String) -> String? {
-        guard let idx = path.firstIndex(of: "?") else { return nil }
-        let queryString = String(path[path.index(after: idx)...])
-        let pairs = queryString.split(separator: "&")
-        for pair in pairs {
-            let kv = pair.split(separator: "=", maxSplits: 1)
-            if kv.count >= 1, String(kv[0]) == key {
-                return kv.count >= 2 ? String(kv[1]).removingPercentEncoding ?? String(kv[1]) : ""
-            }
-        }
-        return nil
+        URLComponents(string: path)?.queryItems?.first(where: { $0.name == key })?.value
     }
 
-    static func parse(data: Data) -> HTTPRequest {
-        let s = String(data: data, encoding: .utf8) ?? ""
-        let parts = s.components(separatedBy: "\r\n\r\n")
-        let head = parts.first ?? ""
-        let bodyStr = parts.dropFirst().joined(separator: "\r\n\r\n")
-        let body = Data(bodyStr.utf8)
-
-        let lines = head.components(separatedBy: "\r\n")
-        let requestLine = lines.first ?? "GET / HTTP/1.1"
-        let rl = requestLine.split(separator: " ")
-        let method = rl.count > 0 ? String(rl[0]) : "GET"
-        let path = rl.count > 1 ? String(rl[1]) : "/"
-
-        var headers: [String: String] = [:]
-        for line in lines.dropFirst() {
-            if let idx = line.firstIndex(of: ":") {
-                let k = line[..<idx].trimmingCharacters(in: .whitespaces).lowercased()
-                let v = line[line.index(after: idx)...].trimmingCharacters(in: .whitespaces)
-                headers[k] = v
-            }
-        }
-        return HTTPRequest(method: method, path: path, headers: headers, body: body)
-    }
-
-    static func tryParse(data: Data) -> HTTPRequest? {
+    static func tryParse(data: Data) throws -> HTTPRequest? {
         let separator = Data("\r\n\r\n".utf8)
-        guard let sepRange = data.range(of: separator) else { return nil }
-
-        let headerData = data.subdata(in: data.startIndex..<sepRange.lowerBound)
-        let headerStr = String(data: headerData, encoding: .utf8) ?? ""
-        let lines = headerStr.components(separatedBy: "\r\n")
-        let requestLine = lines.first ?? "GET / HTTP/1.1"
-        let rl = requestLine.split(separator: " ")
-        let method = rl.count > 0 ? String(rl[0]) : "GET"
-        let path = rl.count > 1 ? String(rl[1]) : "/"
-
-        var headers: [String: String] = [:]
-        for line in lines.dropFirst() {
-            if let idx = line.firstIndex(of: ":") {
-                let k = line[..<idx].trimmingCharacters(in: .whitespaces).lowercased()
-                let v = line[line.index(after: idx)...].trimmingCharacters(in: .whitespaces)
-                headers[k] = v
+        guard let separatorRange = data.range(of: separator) else {
+            if data.count > maximumHeaderBytes {
+                throw HTTPParseError.headersTooLarge
             }
+            return nil
         }
 
-        let contentLength = Int(headers["content-length"] ?? "") ?? 0
-        let bodyStart = sepRange.upperBound
-        let totalNeeded = bodyStart + contentLength
-        if data.count < totalNeeded { return nil }
+        guard separatorRange.lowerBound <= maximumHeaderBytes else {
+            throw HTTPParseError.headersTooLarge
+        }
 
-        let body = data.subdata(in: bodyStart..<totalNeeded)
+        let headerData = data.subdata(in: data.startIndex..<separatorRange.lowerBound)
+        guard let headerString = String(data: headerData, encoding: .utf8) else {
+            throw HTTPParseError.invalidEncoding
+        }
+        let lines = headerString.components(separatedBy: "\r\n")
+        guard let requestLine = lines.first else { throw HTTPParseError.invalidRequestLine }
+        let requestParts = requestLine.split(separator: " ", omittingEmptySubsequences: true)
+        guard requestParts.count == 3,
+              requestParts[2].hasPrefix("HTTP/1.")
+        else {
+            throw HTTPParseError.invalidRequestLine
+        }
+
+        let method = String(requestParts[0]).uppercased()
+        let path = String(requestParts[1])
+        guard !method.isEmpty, path.hasPrefix("/") else {
+            throw HTTPParseError.invalidRequestLine
+        }
+
+        var headers: [String: String] = [:]
+        for line in lines.dropFirst() where !line.isEmpty {
+            guard let separator = line.firstIndex(of: ":") else {
+                throw HTTPParseError.invalidHeader
+            }
+            let key = line[..<separator].trimmingCharacters(in: .whitespaces).lowercased()
+            let value = line[line.index(after: separator)...].trimmingCharacters(in: .whitespaces)
+            guard !key.isEmpty else { throw HTTPParseError.invalidHeader }
+            guard headers[key] == nil else { throw HTTPParseError.invalidHeader }
+            headers[key] = value
+        }
+
+        if headers["transfer-encoding"] != nil {
+            throw HTTPParseError.unsupportedTransferEncoding
+        }
+        guard let contentLength = Int(headers["content-length"] ?? "0"), contentLength >= 0 else {
+            throw HTTPParseError.invalidContentLength
+        }
+        guard contentLength <= maximumRequestBodyBytes else {
+            throw HTTPParseError.bodyTooLarge
+        }
+
+        let bodyStart = separatorRange.upperBound
+        let totalLength = bodyStart + contentLength
+        guard data.count >= totalLength else { return nil }
+        let body = data.subdata(in: bodyStart..<totalLength)
         return HTTPRequest(method: method, path: path, headers: headers, body: body)
+    }
+}
+
+enum HTTPParseError: Error, LocalizedError, Sendable {
+    case headersTooLarge
+    case bodyTooLarge
+    case invalidEncoding
+    case invalidRequestLine
+    case invalidHeader
+    case invalidContentLength
+    case unsupportedTransferEncoding
+
+    var errorDescription: String? {
+        switch self {
+        case .headersTooLarge: "request headers too large"
+        case .bodyTooLarge: "request body too large"
+        case .invalidEncoding: "request is not valid UTF-8"
+        case .invalidRequestLine: "invalid HTTP request line"
+        case .invalidHeader: "invalid HTTP header"
+        case .invalidContentLength: "invalid Content-Length"
+        case .unsupportedTransferEncoding: "Transfer-Encoding is not supported"
+        }
+    }
+
+    var status: Int {
+        switch self {
+        case .headersTooLarge, .bodyTooLarge: 413
+        case .unsupportedTransferEncoding: 501
+        default: 400
+        }
     }
 }
 
@@ -1554,7 +1586,11 @@ private func statusText(_ code: Int) -> String {
     case 401: return "Unauthorized"
     case 403: return "Forbidden"
     case 404: return "Not Found"
+    case 409: return "Conflict"
     case 405: return "Method Not Allowed"
+    case 413: return "Payload Too Large"
+    case 501: return "Not Implemented"
+    case 503: return "Service Unavailable"
     default: return "Error"
     }
 }

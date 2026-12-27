@@ -2,49 +2,285 @@ import Cocoa
 import SwiftUI
 import Combine
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+@MainActor final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var popover: NSPopover!
     private var viewModel: HostViewModel!
+    private var commandPanel: CommandPanel!
+    private var customAPIWindow: CustomAPISettingsWindow?
+    private var modelManagerWindow: ModelManagerWindow?
     private var cancellables = Set<AnyCancellable>()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // A second launch from the same installation must not register a
+        // competing hotkey or prewarm ScreenCaptureKit a second time.
+        let me = NSRunningApplication.current
+        if let bundle = me.bundleIdentifier, let path = me.bundleURL, let date = me.launchDate,
+           NSRunningApplication.runningApplications(withBundleIdentifier:bundle).contains(where: { other in
+               guard !other.isTerminated, other.bundleURL == path, let earlier = other.launchDate else { return false }
+               return earlier < date || (earlier == date && other.processIdentifier < me.processIdentifier)
+           }) {
+            NSApp.terminate(nil)
+            return
+        }
         viewModel = HostViewModel()
-
-        let contentView = ContentView()
-            .environmentObject(viewModel)
+        LocalAppIndex.shared.start()
+        Task.detached(priority:.utility) { _ = DesktopDirectory.installedApps() }
 
         popover = NSPopover()
-        // Larger size to accommodate onboarding
-        popover.contentSize = NSSize(width: 400, height: 380)
+        popover.contentSize = NSSize(width: 420, height: 470)
         popover.behavior = .transient
+        let contentView = ContentView(onHide: { [weak self] in
+            self?.popover.performClose(nil)
+        })
+            .environmentObject(viewModel)
         popover.contentViewController = NSHostingController(rootView: contentView)
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let button = statusItem.button {
             button.image = makeStatusBarIcon(isRunning: false)
+            button.setAccessibilityLabel("Anemll Agent Host")
+            button.setAccessibilityIdentifier("AnemllAgentHost.statusItem")
             button.action = #selector(togglePopover(_:))
             button.target = self
         }
 
-        // Observe server running state to update icon color
         viewModel.$serverRunning
+            .combineLatest(viewModel.$agentActivity.removeDuplicates(),
+                           viewModel.$accessibilityAllowed.removeDuplicates(),
+                           viewModel.$screenCaptureAllowed.removeDuplicates())
             .receive(on: RunLoop.main)
-            .sink { [weak self] isRunning in
-                self?.updateStatusIcon(isRunning: isRunning)
+            .sink { [weak self] isRunning, activity, axOK, scOK in
+                let agentReady = (axOK && scOK) || isRunning
+                self?.updateStatusIcon(isRunning: agentReady, activity: activity)
             }
             .store(in: &cancellables)
+
+        viewModel.voice.$phase
+            .combineLatest(viewModel.voice.$status, viewModel.voice.$qwenActiveKind)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _, _, _ in
+                guard let self else { return }
+                let agentReady = (self.viewModel.accessibilityAllowed && self.viewModel.screenCaptureAllowed) || self.viewModel.serverRunning
+                self.updateStatusIcon(isRunning: agentReady, activity: self.viewModel.agentActivity)
+            }
+            .store(in: &cancellables)
+        commandPanel = CommandPanel(voice:viewModel.voice)
+        viewModel.voice.showPanel = { [weak self] in
+            self?.popover.performClose(nil)
+            self?.commandPanel.present(makeKey: true)
+        }
+        viewModel.voice.showPanelPassive = { [weak self] in
+            self?.popover.performClose(nil)
+            self?.commandPanel.present(makeKey: false)
+        }
+        viewModel.voice.openSettingsPopover = { [weak self] in
+            self?.showPopover()
+        }
+        viewModel.voice.openCustomAPISettings = { [weak self] in
+            guard let self else { return }
+            self.popover.performClose(nil)
+            if self.customAPIWindow == nil {
+                self.customAPIWindow = CustomAPISettingsWindow(voice: self.viewModel.voice)
+            }
+            self.customAPIWindow?.present()
+        }
+        viewModel.voice.openModelManager = { [weak self] in
+            guard let self else { return }
+            self.popover.performClose(nil)
+            if self.modelManagerWindow == nil {
+                self.modelManagerWindow = ModelManagerWindow(host: self.viewModel, voice: self.viewModel.voice)
+            }
+            self.modelManagerWindow?.present()
+        }
+        ModelManager.shared.onModelsUpdated = { [weak self] in
+            guard let self else { return }
+            self.viewModel.voice.reloadLocalModels()
+            #if canImport(CoreAI) && !COMMAND_PANEL_TESTS
+            if #available(macOS 27, *) {
+                InProcessGemmaVision.shared?.warm()
+                InProcessWhisper.available()?.warm()
+                InProcessLabels.shared?.warm()
+                Task { await InProcessJeff.shared.reload() }
+            }
+            #endif
+        }
+        func argValue(_ flag: String) -> String? {
+            let args = CommandLine.arguments
+            guard let idx = args.firstIndex(of: flag), idx + 1 < args.count else { return nil }
+            return args[idx + 1]
+        }
+        if let apiURL = argValue("--api-url"), let apiModel = argValue("--api-model") {
+            _ = viewModel.voice.configureCustomAPI(baseURL: apiURL, model: apiModel, activate: true)
+        } else if CommandLine.arguments.contains("--qwen-m6b") {
+            viewModel.voice.selectQwenServer(.m6b)
+            viewModel.voice.setQwenTest(true)
+        } else if CommandLine.arguments.contains("--qwen-local") {
+            viewModel.voice.selectQwenServer(.m5)
+            viewModel.voice.setQwenTest(true)
+        } else if CommandLine.arguments.contains("--qwen-test") {
+            viewModel.voice.selectQwenServer(.m6)
+            viewModel.voice.setQwenTest(true)
+        }
+        viewModel.voice.start()
+        let workspace = NSWorkspace.shared.notificationCenter
+        for event in [NSWorkspace.sessionDidResignActiveNotification,
+                      NSWorkspace.screensDidSleepNotification, NSWorkspace.willSleepNotification] {
+            workspace.publisher(for: event)
+                .receive(on: RunLoop.main)
+                .sink { [weak self] _ in self?.viewModel.suspendPanel() }
+                .store(in: &cancellables)
+        }
+        let manifestToLoad = argValue("--models-manifest") ?? ModelManager.shared.manifestURLString
+        if !manifestToLoad.isEmpty {
+            Task { @MainActor in
+                await ModelManager.shared.loadManifest(from: manifestToLoad)
+            }
+        }
+        let hasExplicitPlannerArg = argValue("--api-url") != nil ||
+            CommandLine.arguments.contains("--qwen-test") ||
+            CommandLine.arguments.contains("--qwen-m6b") ||
+            CommandLine.arguments.contains("--qwen-local")
+        let resumeForgeAfterUpdate = UserDefaults.standard.bool(forKey: ManagedForgeSupervisor.resumeAfterUpdateKey)
+        let autoStartLocalForge = UserDefaults.standard.bool(forKey: ManagedForgeSupervisor.autoStartKey)
+        if resumeForgeAfterUpdate {
+            UserDefaults.standard.removeObject(forKey: ManagedForgeSupervisor.resumeAfterUpdateKey)
+        }
+        if !hasExplicitPlannerArg {
+            let mode = ModelManager.shared.plannerMode
+            if mode == .customAPI && CustomAPIStore.current.isConfigured {
+                viewModel.voice.selectQwenServer(.custom)
+                viewModel.voice.setQwenTest(true, userInitiated: false)
+            } else if mode == .managedForge,
+                      let subpath = ModelManager.shared.selectedForgePackage?.installSubpath,
+                      VoiceModelPaths.resolveManagedForge(preferredSubpath: subpath) != nil {
+                ModelManager.shared.forgeSupervisor.startIfInstalled(preferredSubpath: subpath)
+                viewModel.voice.selectQwenServer(.m5)
+                viewModel.voice.setQwenTest(true, userInitiated: false)
+            } else if mode != .coreAIOnly || resumeForgeAfterUpdate {
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let alreadyUp = await ModelManager.shared.forgeSupervisor.probeLocalPort()
+                    if alreadyUp {
+                        // Local Forge is already running on :8081 — connect Planner automatically!
+                        self.viewModel.voice.selectQwenServer(.m5)
+                        self.viewModel.voice.setQwenTest(true, userInitiated: false)
+                    } else if (resumeForgeAfterUpdate || autoStartLocalForge) && ModelManager.shared.forgeSupervisor.hasBundledForgeApp {
+                        ModelManager.shared.forgeSupervisor.startBundledForgeAppServer()
+                        self.viewModel.voice.selectQwenServer(.m5)
+                        self.viewModel.voice.setQwenTest(true, userInitiated: false)
+                    }
+                }
+            }
+        }
+        let isAutomatedRun = CommandLine.arguments.contains("--self-test") || argValue("--run-prompt") != nil
+        let forceOnboarding = CommandLine.arguments.contains("--onboarding")
+        let needsFirstRunSetup = !isAutomatedRun && (!ModelManager.shared.requiredCoreAIReady || !viewModel.screenCaptureAllowed || !viewModel.accessibilityAllowed)
+        if forceOnboarding || needsFirstRunSetup {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+                self?.viewModel.voice.openModelManager?()
+            }
+        }
+        if !isAutomatedRun {
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(5))
+                await AppUpdater.shared.checkForUpdates(quiet: true)
+            }
+        }
+        if CommandLine.arguments.contains("--guided") {
+            viewModel.voice.setGuidedMode(true)
+        }
+        if CommandLine.arguments.contains("--command-panel") {
+            viewModel.voice.typeCommand()
+        }
+        if CommandLine.arguments.contains("--self-test") {
+            runSafeSelfTest()
+        } else if let prompt = argValue("--run-prompt"), !prompt.isEmpty {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(3))
+                guard let voice = self?.viewModel.voice else { return }
+                voice.typeCommand()
+                voice.edit(prompt)
+                voice.submit()
+            }
+        }
 
         checkForMultipleInstances()
 
         // Auto-start server if permissions are granted
         if viewModel.screenCaptureAllowed && viewModel.accessibilityAllowed {
             viewModel.startServer()
+            ScreenCaptureBackend.prewarmPermission()
         } else {
             // Auto-show popover if permissions are missing (helps user find the app)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
                 self?.showPopover()
             }
+        }
+        #if canImport(CoreAI) && !COMMAND_PANEL_TESTS
+        if #available(macOS 27, *) {
+            InProcessGemmaVision.shared?.warm()
+        }
+        #endif
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        ModelManager.shared.shutdown()
+        viewModel?.voice.shutdown()
+        viewModel?.stopServer()
+    }
+
+    /// Safe, non-destructive live-screen self-test triggered only by `--self-test`.
+    /// Exercises world model, live Vision/OCR, negation guard, destructive Yes/No gate,
+    /// instant layer (scroll down + up), and concurrent in-process ANE Jeff + anti-hallucination.
+    private func runSafeSelfTest() {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            // Exercise direct in-process CoreAI Whisper + EmbeddingGemma 2 alongside Jeff.
+            #if canImport(CoreAI) && !COMMAND_PANEL_TESTS
+            if #available(macOS 27, *) {
+                InProcessWhisper.available()?.warm()
+                if let labels = InProcessLabels.available() {
+                    Task.detached(priority: .utility) {
+                        if let reading = try? await labels.match("Nvidia", labels: ["Finder", "Nvidia", "Safari"], clip: nil) {
+                            let bestIdx = reading.scores.enumerated().max(by: { $0.element < $1.element })?.offset ?? -1
+                            let bestPct = Int(((reading.scores.max() ?? 0) * 100).rounded())
+                            CCTrace.event("selftest.labels", ["best": bestIdx, "score_pct": bestPct, "count": reading.scores.count])
+                        }
+                    }
+                }
+            }
+            #endif
+            // Wait for planner availability + in-process ANE warm-up.
+            try? await Task.sleep(for: .seconds(4))
+            let voice = self.viewModel.voice
+            let prompts: [(text: String, cancelPending: Bool)] = [
+                ("What windows are currently open?", false),
+                ("Analyze what is visible in the active window", false),
+                ("don't close this window", false),
+                ("quit Safari", true),
+                ("scroll down", false),
+                ("scroll up", false),
+                ("click Xylophone999", false),
+            ]
+            CCTrace.event("selftest.start", ["prompts": prompts.count])
+            for (idx, item) in prompts.enumerated() {
+                CCTrace.event("selftest.prompt", ["index": idx + 1])
+                voice.typeCommand()
+                voice.edit(item.text)
+                voice.submit()
+                // Wait for turn to finish (max 25 s per prompt).
+                for _ in 0..<250 {
+                    try? await Task.sleep(for: .milliseconds(100))
+                    if voice.phase == .idle { break }
+                }
+                if item.cancelPending && voice.awaitingAnswer {
+                    voice.cancel()
+                }
+                try? await Task.sleep(for: .milliseconds(500))
+            }
+            voice.dismiss()
+            CCTrace.event("selftest.done", ["prompts": prompts.count])
         }
     }
 
@@ -161,9 +397,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return image
     }
 
-    private func updateStatusIcon(isRunning: Bool) {
+    private func updateStatusIcon(isRunning: Bool, activity: AgentPointer.Activity?) {
         guard let button = statusItem.button else { return }
-        button.image = makeStatusBarIcon(isRunning: isRunning)
+        let voice = viewModel.voice
+        if voice.phase != .idle {
+            statusItem.length = NSStatusItem.variableLength
+            button.imagePosition = .imageLeading
+            if let qwenKind = voice.qwenActiveKind {
+                button.image = NSImage(systemSymbolName: "sparkles",
+                                       accessibilityDescription: qwenKind)
+                button.contentTintColor = .systemGreen
+                button.title = " " + qwenKind
+            } else {
+                button.image = NSImage(systemSymbolName:voice.phase == .listening ? "mic.fill" : "waveform",
+                                       accessibilityDescription:voice.status)
+                button.contentTintColor = voice.phase == .listening ? .systemRed : .systemBlue
+                button.title = voice.phase == .listening ? " Listening" : voice.phase == .interpreting ? " Gemma" : " Voice"
+            }
+            button.toolTip = voice.status
+            return
+        }
+        statusItem.length = NSStatusItem.squareLength
+        button.title = ""
+        button.imagePosition = .imageOnly
+        guard isRunning, let activity else {
+            button.contentTintColor = nil
+            button.toolTip = voice.status
+            button.image = makeStatusBarIcon(isRunning: isRunning)
+            return
+        }
+        // Keep the status item in place even when the target is completely covered.
+        let symbol: String
+        switch activity {
+        case .read: symbol = "eye.fill"
+        case .move: symbol = "cursorarrow"
+        case .press: symbol = "hand.tap.fill"
+        case .edit: symbol = "pencil"
+        case .limit: symbol = "arrow.up.and.down"
+        case .up: symbol = "arrow.up.circle.fill"
+        case .down: symbol = "arrow.down.circle.fill"
+        case .left: symbol = "arrow.left.circle.fill"
+        case .right: symbol = "arrow.right.circle.fill"
+        }
+        let label = "Agent · " + activity.rawValue.replacingOccurrences(of: "_", with: " ")
+        button.toolTip = label
+        button.contentTintColor = .systemBlue
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label) ?? makeStatusBarIcon(isRunning: true)
     }
 }
 

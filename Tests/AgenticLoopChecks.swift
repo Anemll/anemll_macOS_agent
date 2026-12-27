@@ -1,0 +1,1616 @@
+// Build with -D COMMAND_PANEL_TESTS and AnemllAgentHost/Voice*.swift.
+// Verifies VoiceAgentLoop: JSON tool parsing (14 primitives), URL safety,
+// destructive confirmation gating, silent ignore for non-commands, multi-step
+// Observe -> Plan -> Act -> Re-observe loop, and end-to-end VoiceControl routing
+// bypassing the legacy regex waterfall.
+import AVFoundation
+import CoreGraphics
+import Foundation
+
+@main @MainActor
+struct AgenticLoopChecks {
+    static func wait(_ until: () -> Bool, timeoutMs: Int = 4000, line: UInt = #line) async throws {
+        let steps = max(1, timeoutMs / 10)
+        for _ in 0..<steps {
+            if until() { return }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        preconditionFailure("Timed out waiting for agentic loop", line: line)
+    }
+
+    nonisolated static func envelope(_ content: String) -> Data {
+        let obj: [String: Any] = ["choices": [["message": ["content": content]]]]
+        return try! JSONSerialization.data(withJSONObject: obj)
+    }
+
+    static func main() async throws {
+        // 1. Tool JSON parsing & URL safety checks.
+        precondition(AgentToolCall.parse(raw: #"{"tool":"open_url","url":"youtube.com"}"#) == .openURL(url: "https://youtube.com"))
+        precondition(AgentToolCall.parse(raw: "```json\n{\"tool\":\"open_url\",\"url\":\"https://www.youtube.com\"}\n```") == .openURL(url: "https://www.youtube.com"))
+        precondition(AgentToolCall.parse(raw: #"{"tool":"open_url","url":"file:///etc/passwd"}"#) == nil)
+        precondition(AgentToolCall.parse(raw: #"{"tool":"open_url","url":"javascript:alert(1)"}"#) == nil)
+        precondition(AgentToolCall.parse(raw: #"{"tool":"switch_tab","index":2}"#) == .switchTab(index: 2))
+        precondition(AgentToolCall.parse(raw: #"{"tool":"close_tab"}"#) == .closeTab)
+        precondition(AgentToolCall.parse(raw: #"{"tool":"close_window","app":"Screen Sharing"}"#) == .closeWindow(app: "Screen Sharing"))
+        precondition(AgentToolCall.parse(raw: #"{"tool":"quit_app","name":"Screen Sharing"}"#) == .quitApp(name: "Screen Sharing"))
+        precondition(AgentToolCall.parse(raw: #"{"tool":"switch_space","direction":"main"}"#) == .switchSpace(direction: "main"))
+        precondition(AgentToolCall.parse(raw: #"{"tool":"switch_space","direction":"left"}"#) == .switchSpace(direction: "left"))
+        precondition(AgentToolCall.parse(raw: #"{"tool":"switch_space","direction":"right"}"#) == .switchSpace(direction: "right"))
+        precondition(AgentToolCall.parse(raw: #"{"tool":"switch_space","direction":"mission_control"}"#) == .switchSpace(direction: "mission_control"))
+        precondition(AgentToolCall.parse(raw: #"{"tool":"click","target":"Home"}"#) == .click(target: "Home", doubleClick: false, anchorID: nil, controlID: nil))
+        precondition(AgentToolCall.parse(raw: #"{"tool":"click","target":"claude","anchor_id":14}"#) == .click(target: "claude", doubleClick: false, anchorID: 14, controlID: nil))
+        precondition(AgentToolCall.parse(raw: #"{"tool":"click","target":"Remove","control_id":"c7"}"#) == .click(target: "Remove", doubleClick: false, anchorID: nil, controlID: "c7"))
+        precondition(AgentToolCall.parse(raw: #"{"tool":"click","anchor_id":7}"#) == .click(target: "#7", doubleClick: false, anchorID: 7, controlID: nil))
+        precondition(AgentToolCall.parse(raw: #"{"tool":"click","target":"m6b","double_click":true}"#) == .click(target: "m6b", doubleClick: true, anchorID: nil, controlID: nil))
+        precondition(AgentToolCall.parse(raw: #"{"tool":"double_click","target":"m6b"}"#) == .click(target: "m6b", doubleClick: true, anchorID: nil, controlID: nil))
+        let dupCtrl = AgentWorldSnapshot.ControlItem(id: "c2", label: "Remove", role: "AXButton", container: "table", pos: "bottom left", order: "2 of 3", x: 100, y: 200)
+        precondition(dupCtrl.jeffDescription == "Remove (button) · table · bottom left · 2 of 3")
+        let parsedExpect = AgentToolCall.parseStep(raw: #"{"tool":"double_click","target":"m6b","done":true,"expect":"dialog_or_change"}"#)
+        precondition(parsedExpect?.done == true && parsedExpect?.expect == .dialogOrChange)
+        let parsedGoalExpect = AgentToolCall.parseStep(raw: #"{"tool":"double_click","target":"m6b","done":true,"expect":{"kind":"title_contains","target":"m6b"}}"#)
+        precondition(parsedGoalExpect?.expect == AgentExpectedOutcome(kind: .titleContains, target: "m6b"))
+        let parsedDialogResolved = AgentToolCall.parseStep(raw: #"{"tool":"click","target":"Sign In","done":true,"expect":"dialog_resolved"}"#)
+        precondition(parsedDialogResolved?.expect == .dialogResolved)
+        precondition(AgentToolCall.parse(raw: #"{"tool":"type_text","text":"Nvidia","submit":true,"replace":true}"#) == .typeText(text: "Nvidia", submit: true, replace: true))
+        precondition(AgentToolCall.parse(raw: #"{"tool":"clipboard_set","text":"hello"}"#) == .clipboardSet(text: "hello"))
+        precondition(AgentToolCall.parse(raw: #"{"tool":"press_key","keys":["cmd","l"]}"#) == .pressKey(keys: ["cmd", "l"]))
+        precondition(AgentToolCall.parse(raw: #"{"tool":"press_menu","path":["View","Exit Full Screen"]}"#) == .pressMenu(path: ["View", "Exit Full Screen"]))
+        precondition(AgentToolCall.parse(raw: #"{"tool":"read_screen"}"#) == .readScreen)
+        precondition(AgentToolCall.parse(raw: #"{"tool":"look_at_screen","query":"find macOS_agent claude"}"#) == .lookAtScreen(query: "find macOS_agent claude", region: "full"))
+        precondition(AgentToolCall.parse(raw: #"{"tool":"look_at_screen","query":"find claude","region":"left"}"#) == .lookAtScreen(query: "find claude", region: "left"))
+        precondition(AgentToolCall.parse(raw: #"{"tool":"ignore"}"#) == .ignore)
+
+        // 1b. Visual grounding parser & privacy gate checks.
+        let vf1 = AgentVisualFinding.parse(raw: #"{"found":true,"label":"macOS_agent (claude)","x_pct":10,"y_pct":55,"reason":"Left sidebar under agents."}"#)
+        precondition(vf1?.found == true && vf1?.xPct == 10 && vf1?.yPct == 55 && vf1?.label == "macOS_agent (claude)")
+        let vf2 = AgentVisualFinding.parse(raw: "```json\n{\"found\":true,\"x_pct\":120,\"y_pct\":-5,\"reason\":\"out of bounds\"}\n```")
+        precondition(vf2?.found == true && vf2?.xPct == nil && vf2?.yPct == nil)
+        precondition(!QwenPrivacy.allowsVisualCapture(app: "Safari", window: "YouTube", secureInput: true))
+        precondition(!QwenPrivacy.allowsVisualCapture(app: "1Password", window: "Vault", secureInput: false))
+        precondition(!QwenPrivacy.allowsVisualCapture(app: "Passwords", window: "All", secureInput: false))
+        precondition(!QwenPrivacy.allowsVisualCapture(app: "Safari", window: "Private Browsing — Bank", secureInput: false))
+        precondition(!QwenPrivacy.allowsVisualCapture(app: "Safari", window: "Checkout — Payment", secureInput: false))
+        precondition(QwenPrivacy.allowsVisualCapture(app: "Rex", window: "M5.net: macOS_agent", secureInput: false))
+        precondition(QwenPrivacy.allowsVisualCapture(app: "Screen Sharing", window: "m6b — Screen Sharing", secureInput: false))
+
+        // 2. Destructive & consequential confirmation policy (code owns risk, not the model).
+        precondition(AgentToolCall.pressMenu(path: ["File", "Close Other Tabs"]).requiresConfirmation(frontApp: "Safari"))
+        precondition(AgentToolCall.pressMenu(path: ["Screen Sharing", "Quit Screen Sharing"]).requiresConfirmation(frontApp: "Screen Sharing"))
+        precondition(!AgentToolCall.pressMenu(path: ["View", "Exit Full Screen"]).requiresConfirmation(frontApp: "Safari"))
+        precondition(!AgentToolCall.closeWindow(app: "Screen Sharing").requiresConfirmation(frontApp: "Screen Sharing"))
+        precondition(AgentToolCall.quitApp(name: "Screen Sharing").requiresConfirmation(frontApp: "Screen Sharing"))
+        precondition(AgentToolCall.click(target: "Delete Account").requiresConfirmation(frontApp: "Safari"))
+        precondition(!AgentToolCall.click(target: "Close Window").requiresConfirmation(frontApp: "Screen Sharing"))
+        precondition(!AgentToolCall.click(target: "Search").requiresConfirmation(frontApp: "Safari"))
+        precondition(AgentToolCall.pressKey(keys: ["cmd", "q"]).requiresConfirmation(frontApp: "Safari"))
+        precondition(AgentToolCall.pressKey(keys: ["ctrl", "c"]).requiresConfirmation(frontApp: "Terminal"))
+        precondition(AgentToolCall.pressKey(keys: ["return"]).requiresConfirmation(frontApp: "Terminal"))
+        precondition(!AgentToolCall.pressKey(keys: ["return"]).requiresConfirmation(frontApp: "Safari"))
+        precondition(!AgentToolCall.pressKey(keys: ["cmd", "l"]).requiresConfirmation(frontApp: "Safari"))
+        precondition(!AgentToolCall.pressKey(keys: ["cmd", "["]).requiresConfirmation(frontApp: "Safari"))
+        precondition(!AgentToolCall.pressKey(keys: ["ctrl", "tab"]).requiresConfirmation(frontApp: "Safari"))
+        precondition(!AgentToolCall.pressKey(keys: ["ctrl", "left"]).requiresConfirmation(frontApp: "Safari"))
+        precondition(!AgentToolCall.pressKey(keys: ["ctrl", "right"]).requiresConfirmation(frontApp: "Safari"))
+        precondition(!AgentToolCall.switchSpace(direction: "main").requiresConfirmation(frontApp: "Screen Sharing"))
+        precondition(AgentToolCall.typeText(text: "hi", submit: true).requiresConfirmation(frontApp: "Messages"))
+        precondition(AgentToolCall.typeText(text: "rm -rf /", submit: true).requiresConfirmation(frontApp: "Terminal"))
+        precondition(AgentToolCall.typeText(text: "echo hi\necho bye", submit: false).requiresConfirmation(frontApp: "Terminal"))
+        precondition(AgentToolCall.typeText(text: "ls", submit: true).requiresConfirmation(frontApp: "Rex"))
+        precondition(!AgentToolCall.typeText(text: "draft prompt", submit: false).requiresConfirmation(frontApp: "Rex"))
+        precondition(!AgentToolCall.typeText(text: "Nvidia", submit: true).requiresConfirmation(frontApp: "Safari"))
+
+        // 2b. Exact-match instant layer (<50ms, zero LLM call) & negation/multi-clause rejection.
+        let browserSnap = AgentWorldSnapshot(
+            frontApp: "Safari", appProfile: "browser", frontWindow: "YouTube",
+            tabs: [.init(index: 1, title: "YouTube", active: true)],
+            tabCoverage: "complete", axPartial: false, controls: [], menus: [],
+            windows: [.init(app: "Mail", title: "Inbox", visibility: "another Space", freshness: "remembered", ageSeconds: 30, display: nil, rememberedTabs: nil)],
+            runningApps: ["Safari", "Mail"], installedApps: [],
+            frontPID: 123, frontWindowID: 456, sceneRevision: 7
+        )
+        precondition(VoiceAgentLoop.instantCommand("scroll down", snapshot: browserSnap) == .scroll(direction: "down", amount: "half"))
+        precondition(VoiceAgentLoop.instantCommandBeforeObserve("scroll up") == .scroll(direction: "up", amount: "half"))
+        precondition(VoiceAgentLoop.instantCommandBeforeObserve("scroll down half page") == .scroll(direction: "down", amount: "half"))
+        precondition(VoiceAgentLoop.instantCommandBeforeObserve("page down") == .scroll(direction: "down", amount: "page"))
+        precondition(VoiceAgentLoop.instantCommandBeforeObserve("scroll to bottom") == .scroll(direction: "down", amount: "bottom"))
+        precondition(VoiceAgentLoop.instantCommandBeforeObserve("swipe right") == .switchSpace(direction: "right"))
+        precondition(VoiceAgentLoop.instantCommandBeforeObserve("swipe right for next space") == .switchSpace(direction: "right"))
+        precondition(VoiceAgentLoop.instantCommandBeforeObserve("swipe left") == .switchSpace(direction: "left"))
+        precondition(VoiceAgentLoop.instantCommandBeforeObserve("swipe left for previous space") == .switchSpace(direction: "left"))
+        precondition(VoiceAgentLoop.instantCommandBeforeObserve("go back to main desktop") == .switchSpace(direction: "main"))
+        precondition(VoiceAgentLoop.instantCommandBeforeObserve("mission control") == .switchSpace(direction: "mission_control"))
+        precondition(VoiceAgentLoop.instantCommandBeforeObserve("open Safari", resolveApp: { $0 == "safari" ? "Safari" : nil }) == .openApp(name: "Safari"))
+        precondition(VoiceAgentLoop.instantCommandBeforeObserve("open X", resolveApp: { _ in nil }) == nil)
+        precondition(VoiceAgentLoop.instantCommand("next tab", snapshot: browserSnap) == .pressKey(keys: ["ctrl", "tab"]))
+        precondition(VoiceAgentLoop.instantCommand("go back", snapshot: browserSnap) == .pressKey(keys: ["cmd", "["]))
+        precondition(VoiceAgentLoop.instantCommand("reload", snapshot: browserSnap) == .pressKey(keys: ["cmd", "r"]))
+        precondition(VoiceAgentLoop.instantCommand("scroll down and click Home", snapshot: browserSnap) == nil)
+        precondition(VoiceAgentLoop.instantCommand("don't scroll down", snapshot: browserSnap) == nil)
+        precondition(VoiceAgentLoop.instantCommandBeforeObserve("you didn't scroll down") == nil)
+        // 2c. Outcome verification checks (dialog override + unchanged window override).
+        let beforeSnap = AgentWorldSnapshot(
+            frontApp: "Screen Sharing", frontWindow: "Screen Sharing",
+            environment: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: false),
+            tabs: [], controls: [.init(label: "m6b", role: "AXRow")],
+            runningApps: ["Screen Sharing"], installedApps: [],
+            frontPID: 42, frontWindowID: 100, sceneRevision: 10
+        )
+        var dialogSnap = beforeSnap
+        dialogSnap.environment = .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: true)
+        dialogSnap.sceneRevision = 11
+        let dialogCheck = VoiceAgentLoop.verifyOutcome(call: .click(target: "m6b", doubleClick: true), expect: .dialogOrChange, before: beforeSnap, after: dialogSnap)
+        precondition(!dialogCheck.verified && (dialogCheck.note?.contains("dialog") == true))
+        let noChangeCheck = VoiceAgentLoop.verifyOutcome(call: .click(target: "m6b", doubleClick: true), expect: .dialogOrChange, before: beforeSnap, after: beforeSnap)
+        precondition(!noChangeCheck.verified)
+        var connectedSnap = beforeSnap
+        connectedSnap.frontWindow = "m6b — Screen Sharing"
+        connectedSnap.sceneRevision = 12
+        let okCheck = VoiceAgentLoop.verifyOutcome(call: .click(target: "m6b", doubleClick: true), expect: .dialogOrChange, before: beforeSnap, after: connectedSnap)
+        precondition(okCheck.verified)
+        let titleFail = VoiceAgentLoop.verifyOutcome(call: .click(target: "m6b", doubleClick: true), expect: .init(kind: .titleContains, target: "m6b"), before: beforeSnap, after: beforeSnap)
+        precondition(!titleFail.verified)
+        let titlePass = VoiceAgentLoop.verifyOutcome(call: .click(target: "m6b", doubleClick: true), expect: .init(kind: .titleContains, target: "m6b"), before: beforeSnap, after: connectedSnap)
+        precondition(titlePass.verified)
+        let dialogStillOpen = VoiceAgentLoop.verifyOutcome(call: .click(target: "Sign In"), expect: .dialogResolved, before: dialogSnap, after: dialogSnap)
+        precondition(!dialogStillOpen.verified)
+        let dialogClosed = VoiceAgentLoop.verifyOutcome(call: .click(target: "Sign In"), expect: .dialogResolved, before: dialogSnap, after: connectedSnap)
+        precondition(dialogClosed.verified)
+        let encodedSnap = String(data: try JSONEncoder().encode(browserSnap), encoding: .utf8)!
+        precondition(encodedSnap.contains("\"app_profile\":\"browser\"") && encodedSnap.contains("\"tab_coverage\":\"complete\""))
+        precondition(encodedSnap.contains("\"freshness\":\"remembered\"") && !encodedSnap.contains("frontPID") && !encodedSnap.contains("sceneRevision") && !encodedSnap.contains("\"menus\":[]"))
+
+        // 3. End-to-end VoiceControl -> VoiceAgentLoop tests covering every
+        //    previously failing command from the 1-hour CC.log transcript!
+        let suite = "agentic-loop-check-" + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        final class ScriptedTransport: @unchecked Sendable {
+            private let lock = NSLock()
+            private var queue = [String]()
+            private var callCount = 0
+            var calls: Int { lock.withLock { callCount } }
+            func enqueue(_ replies: [String]) { lock.withLock { queue = replies; callCount = 0 } }
+            func next() -> Data {
+                let s: String = lock.withLock {
+                    callCount += 1
+                    guard !queue.isEmpty else { return #"{"tool":"reply","text":"Done."}"# }
+                    return queue.removeFirst()
+                }
+                return AgenticLoopChecks.envelope(s)
+            }
+        }
+        let scripted = ScriptedTransport()
+
+        var executed = [String]()
+        var replies = [String]()
+        var activeApp = "Safari"
+
+        let voice = VoiceControl(whisper: nil, labelWorker: nil, preferences: defaults, currentEditor: { nil }) { _, _ in
+            preconditionFailure("Legacy regex executor must not run when agentic loop handles the turn")
+        }
+        voice.setQwenTest(true)
+        voice.selectQwenServer(.m6)
+        voice.testProbe = { _ in .online }
+        voice.agentLoop.transport = { _, _ in scripted.next() }
+        voice.showReply = { replies.append($0) }
+        voice.agentToolRuntime = {
+            AgentToolRuntime(
+                observe: { _ in
+                    AgentWorldSnapshot(
+                        frontApp: activeApp,
+                        frontWindow: activeApp == "Safari" ? "YouTube" : activeApp,
+                        tabs: activeApp == "Safari" ? [.init(index: 1, title: "YouTube", active: true)] : [],
+                        controls: [.init(label: "Home", role: "AXButton")],
+                        runningApps: ["Safari", "Rex", "ChatGPT"],
+                        installedApps: ["Safari", "Rex", "Screen Sharing", "ChatGPT"],
+                        screenText: nil
+                    )
+                },
+                readScreen: { _ in
+                    executed.append("read_screen")
+                    return [.init(text: "Search", x: 500, y: 120)]
+                },
+                execute: { call, _, confirmed in
+                    switch call {
+                    case .openApp(let name):
+                        activeApp = name
+                        executed.append("open_app:\(name)")
+                        return "Opened \(name)"
+                    case .openURL(let url, let browser):
+                        executed.append(browser.map { "open_url:\(url)@\($0)" } ?? "open_url:\(url)")
+                        return "Opened \(url)"
+                    case .closeTab:
+                        executed.append("close_tab")
+                        return "Closed current tab"
+                    case .closeWindow(let app):
+                        executed.append("close_window:\(app ?? "front")")
+                        return "Closed window"
+                    case .quitApp(let name):
+                        executed.append("quit_app:\(name ?? "front"):confirmed=\(confirmed)")
+                        return "Quit \(name ?? "app")"
+                    case .click(let target, let dbl, let anchorID, let controlID):
+                        let idTag = controlID.map { "[\($0)]:" } ?? anchorID.map { "#\($0):" } ?? ""
+                        executed.append("\(dbl ? "dblclick" : "click"):\(idTag)\(target)")
+                        return "\(dbl ? "Double-clicked" : "Clicked") \(target)"
+                    case .typeText(let text, let submit, let replace):
+                        executed.append("type:\(text):submit=\(submit):replace=\(replace)")
+                        return "Typed"
+                    case .clipboardSet(let text):
+                        executed.append("clipboard:\(text)")
+                        return "Copied to clipboard."
+                    case .pressMenu(let path):
+                        executed.append("menu:\(path.joined(separator: "/")):confirmed=\(confirmed)")
+                        return "Executed menu"
+                    case .scroll(let dir, _):
+                        executed.append("scroll:\(dir)")
+                        return "Scrolled \(dir)"
+                    case .pressKey(let keys, let count):
+                        let suffix = count > 1 ? "x\(count)" : ""
+                        executed.append("key:\(keys.joined(separator: "+"))\(suffix)")
+                        return "Pressed \(keys.joined(separator: "+"))\(suffix)"
+                    case .switchSpace(let dir):
+                        executed.append("space:\(dir)")
+                        return "Switched space \(dir)"
+                    default:
+                        executed.append("other")
+                        return "OK"
+                    }
+                },
+                confirm: { prompt, action in
+                    voice.ask([.init(name: prompt, resolve: action)], selection: true)
+                },
+                onProgress: { voice.setAgentProgress($0) },
+                settleDelay: .zero,
+                verifyRetryDelay: .zero
+            )
+        }
+
+        func runTyped(_ phrase: String, expect substring: String, line: UInt = #line) async throws {
+            let before = replies.count
+            voice.typeCommand()
+            voice.edit(phrase)
+            voice.submit()
+            try await wait({ replies.count > before && voice.phase == .idle }, line: line)
+            let last = replies.last ?? ""
+            precondition(last.contains(substring), "Expected '\(substring)' in '\(last)'", line: line)
+            voice.dismiss()
+        }
+
+        // Case A: "Open YouTube" -> single-step open_url with "done":true (only 1 LLM round-trip!).
+        executed.removeAll()
+        scripted.enqueue([
+            #"{"tool":"open_url","url":"https://www.youtube.com","done":true}"#,
+        ])
+        try await runTyped("Open YouTube", expect: "Opened https://www.youtube.com")
+        precondition(executed == ["open_url:https://www.youtube.com"], "\(executed)")
+
+        // Case B: Multi-step "in YouTube search bar type Nvidia" -> read_screen -> click Search -> type Nvidia!
+        executed.removeAll()
+        scripted.enqueue([
+            #"{"tool":"read_screen"}"#,
+            #"{"tool":"click","target":"Search"}"#,
+            #"{"tool":"type_text","text":"Nvidia","submit":true,"replace":true}"#,
+            #"{"tool":"reply","text":"Searched Nvidia on YouTube."}"#,
+        ])
+        try await runTyped("in YouTube search bar type Nvidia", expect: "Searched Nvidia on YouTube.")
+        precondition(executed == ["read_screen", "click:Search", "type:Nvidia:submit=true:replace=true"], "\(executed)")
+
+        // Case C: "Type into Rex: you missed some other competitors" -> open_app Rex -> type_text (works without AXValue!)
+        executed.removeAll()
+        scripted.enqueue([
+            #"{"tool":"open_app","name":"Rex"}"#,
+            #"{"tool":"type_text","text":"you missed some other competitors","submit":false}"#,
+            #"{"tool":"reply","text":"Typed into Rex."}"#,
+        ])
+        try await runTyped("Type into Rex, you missed some other competitors", expect: "Typed into Rex.")
+        precondition(executed == ["open_app:Rex", "type:you missed some other competitors:submit=false:replace=false"], "\(executed)")
+
+        // Case D: "type into clipboard, you did not list some other competitors" -> clipboard_set!
+        executed.removeAll()
+        scripted.enqueue([
+            #"{"tool":"clipboard_set","text":"you did not list some other competitors"}"#,
+            #"{"tool":"reply","text":"Copied to clipboard."}"#,
+        ])
+        try await runTyped("type into clipboard, you did not list some other competitors", expect: "Copied to clipboard.")
+        precondition(executed == ["clipboard:you did not list some other competitors"], "\(executed)")
+
+        // Case E: Non-command muttering -> ignore() silently (no reply bubble spam!).
+        executed.removeAll()
+        let beforeIgnore = replies.count
+        scripted.enqueue([#"{"tool":"ignore"}"#])
+        voice.typeCommand()
+        voice.edit("It's still kind of the single thing")
+        voice.submit()
+        try await wait { voice.phase == .idle }
+        precondition(replies.count == beforeIgnore && executed.isEmpty, "ignore() must not show a reply or execute anything")
+        voice.dismiss()
+
+        // Case F: Destructive tool pauses for confirmation, executes with confirmed=true ONLY after "Yes"!
+        executed.removeAll()
+        scripted.enqueue([#"{"tool":"press_menu","path":["File","Close Other Tabs"]}"#])
+        try await runTyped("close all other tabs", expect: "Say yes or no.")
+        precondition(executed.isEmpty, "Destructive tool must not run before confirmation")
+        // Confirm with "Yes" (without calling Dismiss which clears pending).
+        executed.removeAll()
+        scripted.enqueue([#"{"tool":"press_menu","path":["File","Close Other Tabs"]}"#])
+        let beforeConfirm = replies.count
+        voice.typeCommand()
+        voice.edit("close all other tabs")
+        voice.submit()
+        try await wait { replies.count > beforeConfirm && voice.phase == .idle }
+        precondition(executed.isEmpty)
+        let beforeYes = replies.count
+        voice.typeCommand()
+        voice.edit("Yes")
+        voice.submit()
+        try await wait { replies.count > beforeYes && voice.phase == .idle }
+        precondition(executed == ["menu:File/Close Other Tabs:confirmed=true"], "\(executed)")
+        voice.dismiss()
+
+        // Case G: close_window runs immediately without destructive refusal.
+        executed.removeAll()
+        scripted.enqueue([#"{"tool":"close_window","app":"Screen Sharing","done":true}"#])
+        try await runTyped("close Screen Sharing", expect: "Closed window")
+        precondition(executed == ["close_window:Screen Sharing"], "\(executed)")
+
+        // Case H: Zero-observe instant commands run in 0 LLM calls!
+        executed.removeAll()
+        scripted.enqueue([])
+        try await runTyped("scroll down", expect: "Scrolled down")
+        precondition(executed == ["scroll:down"] && scripted.calls == 0, "Instant command must not call LLM: \(executed) calls=\(scripted.calls)")
+        executed.removeAll()
+        try await runTyped("swipe right", expect: "Switched space right")
+        precondition(executed == ["space:right"] && scripted.calls == 0)
+        executed.removeAll()
+        try await runTyped("swipe left", expect: "Switched space left")
+        precondition(executed == ["space:left"] && scripted.calls == 0)
+        executed.removeAll()
+        try await runTyped("go back to main desktop", expect: "Switched space main")
+        precondition(executed == ["space:main"] && scripted.calls == 0)
+
+        // Case I: Pre-loop imperative-only negation guard refuses prohibitions without calling the LLM,
+        // while allowing past-tense failure complaints ("you didn't ...") so Qwen can recover!
+        executed.removeAll()
+        scripted.enqueue([#"{"tool":"close_tab","done":true}"#])
+        try await runTyped("don't close this tab", expect: "Nothing changed.")
+        precondition(executed.isEmpty && scripted.calls == 0, "Negation guard must block 'don't' before LLM")
+        try await runTyped("you do not open it", expect: "Nothing changed.")
+        precondition(executed.isEmpty && scripted.calls == 0, "Negation guard must block 'do not' before LLM")
+        // Past-tense failure complaint / correction passes through so Qwen finishes the missed step!
+        executed.removeAll()
+        scripted.enqueue([#"{"tool":"read_screen"}"#, #"{"tool":"reply","text":"Reviewed screen."}"#])
+        try await runTyped("you didn't select it, review screen again", expect: "Reviewed screen.")
+        precondition(executed == ["read_screen"], "Correction + follow-up instruction must pass negation guard: \(executed)")
+
+        // Case I2: Single-retry JSON recovery on malformed reply (recovers on SAME server without failover!).
+        executed.removeAll()
+        scripted.enqueue([
+            "Sure, I will open YouTube now.",
+            #"{"tool":"open_url","url":"https://www.youtube.com","done":true}"#,
+        ])
+        try await runTyped("Open YouTube", expect: "Opened https://www.youtube.com")
+        precondition(executed == ["open_url:https://www.youtube.com"] && scripted.calls == 2, "Expected 1-retry malformed recovery on same server, got \(executed) calls=\(scripted.calls)")
+
+        // Case J: Preview mode plans without executing or prompting!
+        executed.removeAll()
+        scripted.enqueue([#"{"tool":"quit_app","name":"Screen Sharing"}"#])
+        voice.setPreviewOnly(true)
+        try await runTyped("quit Screen Sharing", expect: "Preview: quit_app(Screen Sharing) [would confirm]")
+        precondition(executed.isEmpty, "Preview mode must never dispatch")
+        voice.setPreviewOnly(false)
+
+        // Case K: Outcome verification overrides done=true when an unexpected sheet/dialog appears!
+        var modalOpen = false
+        let verifyLoop = VoiceAgentLoop()
+        verifyLoop.transport = { _, _ in scripted.next() }
+        var verifyLog = [String]()
+        scripted.enqueue([
+            #"{"tool":"double_click","target":"m6b","done":true,"expect":"dialog_or_change"}"#,
+            #"{"tool":"click","target":"Sign In","done":true}"#,
+        ])
+        let verifyRuntime = AgentToolRuntime(
+            observe: { _ in
+                AgentWorldSnapshot(
+                    frontApp: "Screen Sharing",
+                    frontWindow: "Screen Sharing",
+                    environment: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: modalOpen),
+                    tabs: [],
+                    controls: modalOpen ? [.init(label: "Sign In", role: "AXButton")] : [.init(label: "m6b", role: "AXRow")],
+                    runningApps: ["Screen Sharing"],
+                    installedApps: [],
+                    frontPID: 77,
+                    frontWindowID: 88,
+                    sceneRevision: modalOpen ? 2 : 1
+                )
+            },
+            readScreen: { _ in [] },
+            execute: { call, _, _ in
+                if case .click(let t, let dbl, _, _) = call {
+                    verifyLog.append("\(dbl ? "dblclick" : "click"):\(t)")
+                    if t == "m6b" { modalOpen = true }
+                    return "OK"
+                }
+                return "OK"
+            },
+            confirm: { _, _ in preconditionFailure("Unexpected confirm") },
+            onProgress: { _ in },
+            settleDelay: .zero,
+            verifyRetryDelay: .zero
+        )
+        let verifyOutcome = try await verifyLoop.run("connect to M6B", server: .m5, runtime: verifyRuntime)
+        precondition(verifyLog == ["dblclick:m6b", "click:Sign In"], "Expected dialog continuation, got \(verifyLog), outcome=\(verifyOutcome)")
+
+        // Case L: Automatic failover (M5 -> M6B) when the primary server times out/errors!
+        precondition(QwenAdvisor.Server.m6b.model == "qwen4-35b-a3b-m6b")
+        executed.removeAll()
+        final class ServerRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items = [QwenAdvisor.Server]()
+            func record(_ s: QwenAdvisor.Server) { lock.withLock { items.append(s) } }
+            var all: [QwenAdvisor.Server] { lock.withLock { items } }
+        }
+        let serverRecorder = ServerRecorder()
+        voice.selectQwenServer(.m5)
+        voice.agentLoop.transport = { _, srv in
+            serverRecorder.record(srv)
+            if srv == .m5 { throw QwenAdvisor.Failure.timeout }
+            return AgenticLoopChecks.envelope(#"{"tool":"open_url","url":"https://www.youtube.com","done":true}"#)
+        }
+        try await runTyped("Open YouTube", expect: "Opened https://www.youtube.com")
+        precondition(serverRecorder.all == [.m5, .m6b] && executed == ["open_url:https://www.youtube.com"], "Expected M5->M6B failover, got \(serverRecorder.all) \(executed)")
+
+        // Case M: On-demand look_at_screen registers host-owned visual anchor_id=901 with exact Quartz (x, y) and clicks it!
+        let visionLoop = VoiceAgentLoop()
+        visionLoop.transport = { _, _ in scripted.next() }
+        var clickedAnchor: AgentWorldSnapshot.OCRItem? = nil
+        scripted.enqueue([
+            #"{"tool":"look_at_screen","query":"macOS_agent claude row in left sidebar"}"#,
+            #"{"found":true,"label":"macOS_agent (claude)","x_pct":10,"y_pct":55,"reason":"Listed under agents below 001."}"#,
+            #"{"tool":"click","target":"macOS_agent (claude)","anchor_id":901,"done":true}"#,
+        ])
+        let fakeFrame = AgentVisualFrame(
+            jpegData: Data([0xFF, 0xD8, 0xFF, 0xD9]),
+            width: 1024, height: 665,
+            bounds: CGRect(x: 100, y: 50, width: 1000, height: 800),
+            windowID: 55, pid: 77, appName: "Rex"
+        )
+        let visionRuntime = AgentToolRuntime(
+            observe: { _ in
+                AgentWorldSnapshot(
+                    frontApp: "Rex", appProfile: "terminal", frontWindow: "M5.net: macOS_agent",
+                    environment: .init(readability: "not_readable", embeddedSurface: true, hasSheetOrDialog: false),
+                    tabs: [], controls: [], runningApps: ["Rex"], installedApps: []
+                )
+            },
+            readScreen: { _ in [] },
+            captureScreen: { _ in fakeFrame },
+            execute: { call, snap, _ in
+                if case .click(_, _, let id, _) = call, let id {
+                    clickedAnchor = snap.screenText?.first(where: { $0.id == id })
+                }
+                return "Clicked visual target"
+            },
+            confirm: { _, _ in preconditionFailure("Unexpected confirm") },
+            onProgress: { _ in },
+            settleDelay: .zero,
+            verifyRetryDelay: .zero
+        )
+        let visionOutcome = try await visionLoop.run("Select macOS agent Claude in Rex", server: .m6, runtime: visionRuntime)
+        precondition(clickedAnchor?.id == 901 && clickedAnchor?.x == 200 && clickedAnchor?.y == 490,
+                     "Expected visual anchor #901 at (200, 490), got \(String(describing: clickedAnchor)), outcome=\(visionOutcome)")
+
+        // Case N: Auto-escalation on opaque surface (empty OCR -> planner gives up -> auto look_at_screen -> clicks #901)!
+        let autoVisionLoop = VoiceAgentLoop()
+        autoVisionLoop.transport = { _, _ in scripted.next() }
+        clickedAnchor = nil
+        scripted.enqueue([
+            #"{"tool":"ask_user","question":"I don't see it."}"#,
+            #"{"found":true,"label":"macOS_agent (claude)","x_pct":10,"y_pct":55,"reason":"Found under agents."}"#,
+            #"{"tool":"click","target":"macOS_agent (claude)","anchor_id":901,"done":true}"#,
+        ])
+        let autoOutcome = try await autoVisionLoop.run("Select macOS agent Claude", server: .m6, runtime: visionRuntime)
+        precondition(clickedAnchor?.id == 901 && clickedAnchor?.x == 200 && clickedAnchor?.y == 490,
+                     "Expected auto-escalated Vision click #901, got \(String(describing: clickedAnchor)), outcome=\(autoOutcome)")
+
+        // Case O: Anti-hallucination pixel verification blocks click when local OCR reads unrelated text!
+        let hallucinationLoop = VoiceAgentLoop()
+        hallucinationLoop.transport = { _, _ in scripted.next() }
+        var hallucinationClicked = false
+        scripted.enqueue([
+            #"{"tool":"look_at_screen","query":"Claude","region":"left"}"#,
+            #"{"reason":"hallucinated","found":true,"label":"Claude","x_pct":40,"y_pct":45}"#,
+            #"{"tool":"reply","text":"Claude is not visible in this window."}"#,
+        ])
+        let mismatchFrame = AgentVisualFrame(
+            jpegData: Data([0xFF, 0xD8, 0xFF, 0xD9]),
+            width: 1024, height: 665,
+            bounds: CGRect(x: 0, y: 0, width: 1000, height: 800),
+            windowID: 55, pid: 77, appName: "Rex",
+            verifyPoint: { _, _, _ in .mismatch(observedText: ["dusty-vale", "zsh ~", "user@host.local"]) }
+        )
+        let mismatchRuntime = AgentToolRuntime(
+            observe: { _ in
+                AgentWorldSnapshot(
+                    frontApp: "Rex", appProfile: "terminal", frontWindow: "zsh ~",
+                    environment: .init(readability: "not_readable", embeddedSurface: true, hasSheetOrDialog: false),
+                    tabs: [], controls: [], runningApps: ["Rex"], installedApps: []
+                )
+            },
+            readScreen: { _ in [] },
+            captureScreen: { _ in mismatchFrame },
+            execute: { _, _, _ in hallucinationClicked = true; return "Clicked" },
+            confirm: { _, _ in preconditionFailure("Unexpected confirm") },
+            onProgress: { _ in },
+            settleDelay: .zero,
+            verifyRetryDelay: .zero
+        )
+        let mismatchOutcome = try await hallucinationLoop.run("Select macOS agent Claude in Rex", server: .m6b, runtime: mismatchRuntime)
+        precondition(!hallucinationClicked, "Hallucinated visual target must NEVER be clicked: \(mismatchOutcome)")
+
+        // Case P: Post-confirmation multi-step continuation!
+        // Step 1 pauses for Yes/No on quit_app(done=false); saying "Yes" executes quit_app AND resumes Step 2 (open_app Safari)!
+        executed.removeAll()
+        voice.selectQwenServer(.m6b)
+        voice.agentLoop.transport = { _, _ in scripted.next() }
+        scripted.enqueue([
+            #"{"tool":"quit_app","name":"Screen Sharing"}"#,
+            #"{"tool":"open_app","name":"Safari","done":true}"#,
+        ])
+        let beforeCont = replies.count
+        voice.typeCommand()
+        voice.edit("quit Screen Sharing and open Safari")
+        voice.submit()
+        try await wait { replies.count > beforeCont && voice.phase == .idle }
+        precondition(executed.isEmpty, "Must pause before executing quit_app")
+        let beforeContYes = replies.count
+        voice.typeCommand()
+        voice.edit("Yes")
+        voice.submit()
+        try await wait { replies.count > beforeContYes && voice.phase == .idle }
+        precondition(executed == ["quit_app:Screen Sharing:confirmed=true", "open_app:Safari"],
+                     "Expected full post-confirmation continuation, got \(executed)")
+        voice.dismiss()
+
+        // Case Q: Parallel in-process Jeff runs concurrently alongside Qwen on Step 1!
+        final class JeffCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var seenOptions = [String]()
+            func record(_ opts: [String]) { lock.withLock { seenOptions = opts } }
+            var options: [String] { lock.withLock { seenOptions } }
+        }
+        let jeffCounter = JeffCounter()
+        voice.agentLoop.parallelJeffChooser = { _, _, _, opts in
+            jeffCounter.record(opts)
+            return JeffChooser.Choice(index: 0, confidence: 0.94, modelMilliseconds: 68)
+        }
+        executed.removeAll()
+        scripted.enqueue([#"{"tool":"click","target":"Home","done":true}"#])
+        try await runTyped("click Home", expect: "Clicked Home")
+        precondition(jeffCounter.options == ["Home (button)"], "Expected concurrent Jeff to receive control shortlist, got \(jeffCounter.options)")
+        voice.agentLoop.parallelJeffChooser = nil
+
+        // Case R: After executing a tool action on an embedded surface, calling `reply` MUST finish immediately
+        // without triggering spurious auto_ocr or auto_vision!
+        let noAutoAfterActionLoop = VoiceAgentLoop()
+        noAutoAfterActionLoop.transport = { _, _ in scripted.next() }
+        var extraOCRCalls = 0
+        var extraVisionCalls = 0
+        scripted.enqueue([
+            #"{"tool":"type_text","text":"Nvidia","submit":true,"replace":true}"#,
+            #"{"tool":"reply","text":"Searched for Nvidia on YouTube."}"#,
+        ])
+        let embeddedSafariRuntime = AgentToolRuntime(
+            observe: { _ in
+                AgentWorldSnapshot(
+                    frontApp: "Safari", appProfile: "browser", frontWindow: "YouTube",
+                    environment: .init(readability: "partial", embeddedSurface: true, hasSheetOrDialog: false),
+                    tabs: [.init(index: 1, title: "YouTube", active: true)],
+                    controls: [.init(id: "c1", label: "Search or ask a question", role: "field", container: "web page", pos: "top")],
+                    runningApps: ["Safari"], installedApps: []
+                )
+            },
+            readScreen: { _ in extraOCRCalls += 1; return [] },
+            captureScreen: { _ in extraVisionCalls += 1; return fakeFrame },
+            execute: { _, _, _ in "Typed Nvidia and pressed Return" },
+            confirm: { _, _ in preconditionFailure("Unexpected confirm") },
+            onProgress: { _ in },
+            settleDelay: .zero,
+            verifyRetryDelay: .zero
+        )
+        let noAutoOutcome = try await noAutoAfterActionLoop.run("search Nvidia", server: .m6b, runtime: embeddedSafariRuntime)
+        precondition(extraOCRCalls == 0 && extraVisionCalls == 0,
+                     "Must NOT trigger auto_ocr/auto_vision after an action already succeeded: ocr=\(extraOCRCalls), vision=\(extraVisionCalls), outcome=\(noAutoOutcome)")
+
+        // Case S: Cropped look_at_screen(region: "left") miss automatically attaches full-window OCR fallback
+        // so targets outside the 30% left crop (e.g. Claude in another pane) are found and clicked!
+        let cropFallbackLoop = VoiceAgentLoop()
+        cropFallbackLoop.transport = { _, _ in scripted.next() }
+        var cropClickedAnchor: AgentWorldSnapshot.OCRItem?
+        scripted.enqueue([
+            #"{"tool":"look_at_screen","query":"macOS Agent with Claude","region":"left"}"#,
+            #"{"reason":"Only saw This Mac and bold-shoal in left 30%","found":false,"label":""}"#,
+            #"{"tool":"click","target":"macOS_agent claude","anchor_id":1,"done":true}"#,
+        ])
+        let cropFallbackRuntime = AgentToolRuntime(
+            observe: { _ in
+                AgentWorldSnapshot(
+                    frontApp: "Rex", appProfile: "terminal", frontWindow: "m5-magent - bold-shoal",
+                    environment: .init(readability: "not_readable", embeddedSurface: true, hasSheetOrDialog: false),
+                    tabs: [], controls: [], runningApps: ["Rex"], installedApps: []
+                )
+            },
+            readScreen: { _ in [.init(id: 1, text: "macOS_agent claude", pos: "center", x: 420, y: 460)] },
+            captureScreen: { _ in fakeFrame },
+            execute: { call, snap, _ in
+                if case .click(_, _, let id, _) = call, let id {
+                    cropClickedAnchor = snap.screenText?.first(where: { $0.id == id })
+                }
+                return "Clicked macOS_agent claude"
+            },
+            confirm: { _, _ in preconditionFailure("Unexpected confirm") },
+            onProgress: { _ in },
+            settleDelay: .zero,
+            verifyRetryDelay: .zero
+        )
+        let cropOutcome = try await cropFallbackLoop.run("In Rex select macOS Agent with Claude", server: .m6b, runtime: cropFallbackRuntime)
+        precondition(cropClickedAnchor?.id == 1 && cropClickedAnchor?.x == 420,
+                     "Expected cropped Vision miss to surface full-window OCR anchor #1, got \(String(describing: cropClickedAnchor)), outcome=\(cropOutcome)")
+
+        // Case T: Whisper hints MUST NEVER hardcode off-Space brands (like "Claude" or "MacTop");
+        // hints come strictly from explicit user custom vocabulary and currently visible apps/tabs.
+        let hints = SpeechScene.whisperHints(custom: [], applications: ["Safari", "Finder", "Calculator"])
+        precondition(hints == ["Safari", "Finder", "Calculator"], "Expected strictly visible apps without hardcoded brands, got \(hints)")
+        precondition(!hints.contains("Claude") && !hints.contains("MacTop"), "Must NEVER inject hardcoded Claude/MacTop into Whisper hints: \(hints)")
+        let customHints = SpeechScene.whisperHints(custom: ["ANEMLL"], applications: ["Safari"])
+        precondition(customHints == ["ANEMLL", "Safari"], "Custom user vocabulary should precede visible apps: \(customHints)")
+
+        // Case U: Build 27 checks — Safari active-tab titleContains, Order History non-sensitive vs Place order sensitive, Cmd+Down safe.
+        let safariBefore = AgentWorldSnapshot(
+            frontApp: "Safari", appProfile: "browser", frontWindow: "",
+            tabs: [.init(index: 1, title: "Google", active: true)],
+            controls: [], runningApps: ["Safari"], installedApps: []
+        )
+        let safariAfter = AgentWorldSnapshot(
+            frontApp: "Safari", appProfile: "browser", frontWindow: "",
+            tabs: [.init(index: 1, title: "Amazon.com: Your Orders", active: true)],
+            controls: [], runningApps: ["Safari"], installedApps: []
+        )
+        let tabTitleCheck = VoiceAgentLoop.verifyOutcome(
+            call: .openURL(url: "https://www.amazon.com/gp/css/order-history"),
+            expect: .init(kind: .titleContains, target: "Amazon"),
+            before: safariBefore, after: safariAfter
+        )
+        precondition(tabTitleCheck.verified, "Safari active tab title must satisfy titleContains even when CGWindow frontWindow is empty")
+        precondition(!VoiceControl.isSensitiveAction("Order History"), "Order History navigation must not be gated as destructive")
+        precondition(!VoiceControl.isSensitiveAction("Your Orders"), "Your Orders navigation must not be gated as destructive")
+        precondition(!VoiceControl.isSensitiveAction("Returns & Orders"), "Returns & Orders must not be gated as destructive")
+        precondition(VoiceControl.isSensitiveAction("Place your order"), "Place your order MUST remain confirmation-gated")
+        precondition(!AgentToolCall.pressKey(keys: ["cmd", "down"]).requiresConfirmation(snapshot: safariAfter),
+                     "Cmd+Down page-bottom jump must not require confirmation")
+
+        // Case V: Build 29 Stage-6 Phase 1 checks — honest outcome verification, delta snapshots,
+        // window transition OCR reset, Delete order history safety, active task persistence,
+        // "No, ..." correction pass-through, and Qwen green activity callbacks.
+        precondition(VoiceControl.isSensitiveAction("Delete order history"),
+                     "Delete order history MUST remain confirmation-gated")
+        precondition(VoiceControl.isSensitiveAction("Remove from order history"),
+                     "Remove from order history MUST remain confirmation-gated")
+
+        // V1: Honest outcome checks (6 reproduced false-success regressions).
+        let beforeNotes = AgentWorldSnapshot(
+            frontApp: "Safari", frontWindow: "YouTube", frontFullscreen: false, spaceEpoch: 1,
+            environment: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: false, regions: [.init(name: "toolbar", count: 3)]),
+            tabs: [], controls: [], runningApps: ["Safari", "Notes", "Screen Sharing"], installedApps: [],
+            frontPID: 100, frontWindowID: 1001, sceneRevision: 5
+        )
+        let wrongNotes = AgentWorldSnapshot(
+            frontApp: "Notes", frontWindow: "Quick Note", frontFullscreen: false, spaceEpoch: 1,
+            environment: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: false, regions: [.init(name: "toolbar", count: 2)]),
+            tabs: [], controls: [], runningApps: ["Safari", "Notes", "Screen Sharing"], installedApps: [],
+            frontPID: 200, frontWindowID: 2001, sceneRevision: 6
+        )
+        precondition(!VoiceAgentLoop.verifyOutcome(call: .openApp(name: "Screen Sharing"), expect: .appChange, before: beforeNotes, after: wrongNotes).verified,
+                     "Opening Notes when Screen Sharing was requested MUST fail verification")
+        precondition(!VoiceAgentLoop.verifyOutcome(call: .switchSpace(direction: "right"), expect: .spaceChange, before: beforeNotes, after: wrongNotes).verified,
+                     "PID change without spaceEpoch/fullscreen change MUST fail spaceChange verification")
+        var spaceChanged = wrongNotes
+        spaceChanged.spaceEpoch = 2
+        precondition(VoiceAgentLoop.verifyOutcome(call: .switchSpace(direction: "right"), expect: .spaceChange, before: beforeNotes, after: spaceChanged).verified,
+                     "spaceEpoch change MUST pass spaceChange verification")
+        precondition(!VoiceAgentLoop.verifyOutcome(call: .click(target: "Sidebar"), expect: .init(kind: .focusInRegion, target: "sidebar"), before: beforeNotes, after: wrongNotes).verified,
+                     "Unrelated sceneRevision bump MUST fail focusInRegion verification")
+        var sidebarSnap = wrongNotes
+        sidebarSnap.environment = .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: false, regions: [.init(name: "sidebar", count: 5)])
+        precondition(!VoiceAgentLoop.verifyOutcome(call: .click(target: "Sidebar"), expect: .init(kind: .focusInRegion, target: "sidebar"), before: beforeNotes, after: sidebarSnap).verified,
+                     "Seeing sidebar in regions WITHOUT focusedContainer MUST fail focusInRegion verification")
+        sidebarSnap.focusedContainer = "sidebar list"
+        precondition(VoiceAgentLoop.verifyOutcome(call: .click(target: "Sidebar"), expect: .init(kind: .focusInRegion, target: "sidebar"), before: beforeNotes, after: sidebarSnap).verified,
+                     "Matching focusedContainer MUST pass focusInRegion verification")
+
+        // V2: Incremental DeltaSnapshot omits unchanged static arrays on Step 2+.
+        let fullA = AgentWorldSnapshot(
+            frontApp: "Safari", appProfile: "browser", frontWindow: "Amazon",
+            tabs: [.init(index: 1, title: "Amazon", active: true)],
+            controls: [
+                .init(id: "c1", label: "Search", role: "field", container: "toolbar", pos: "top", x: 300, y: 40),
+                .init(id: "c2", label: "Search Amazon", role: "field", container: "web page", pos: "top", x: 400, y: 120),
+            ],
+            menus: ["File → New Window", "View → Reload Page"],
+            windows: [.init(app: "Mail", title: "Inbox", visibility: "covered", freshness: "remembered", ageSeconds: 12, display: nil, rememberedTabs: nil)],
+            runningApps: ["Safari", "Mail", "Rex", "Finder", "Notes"],
+            installedApps: ["Safari", "Mail", "Rex", "Finder", "Notes", "Screen Sharing"],
+            frontPID: 100, frontWindowID: 1001, sceneRevision: 1
+        )
+        let fullJSON = String(data: try JSONEncoder().encode(fullA), encoding: .utf8)!
+        let deltaJSON = VoiceAgentLoop.encodeDeltaJSON(current: fullA, previous: fullA)
+        precondition(deltaJSON.contains("\"controls_unchanged\":true"), "Unchanged step delta must mark controls_unchanged: \(deltaJSON)")
+        precondition(!deltaJSON.contains("\"running_apps\""), "Same-app delta must omit static running_apps: \(deltaJSON)")
+        precondition(deltaJSON.count < fullJSON.count / 2, "Delta (\(deltaJSON.count)B) must be far smaller than full (\(fullJSON.count)B)")
+
+        // V3: Window/app transition resets didReadScreen so second read_screen runs in new app,
+        // and onQwenActivity fires "Qwen" then nil cleanly.
+        let transitionLoop = VoiceAgentLoop()
+        transitionLoop.transport = { _, _ in scripted.next() }
+        var readApps = [String]()
+        var activePID: pid_t = 10
+        var activeWinID: CGWindowID = 101
+        var activeName = "Safari"
+        var qwenActivityLog = [String]()
+        scripted.enqueue([
+            #"{"tool":"read_screen"}"#,
+            #"{"tool":"open_app","name":"Rex"}"#,
+            #"{"tool":"read_screen"}"#,
+            #"{"tool":"reply","text":"Read both apps."}"#,
+        ])
+        let transitionRuntime = AgentToolRuntime(
+            observe: { _ in
+                AgentWorldSnapshot(
+                    frontApp: activeName, frontWindow: activeName,
+                    tabs: [], controls: [], runningApps: ["Safari", "Rex"], installedApps: [],
+                    frontPID: activePID, frontWindowID: activeWinID, sceneRevision: Int(activePID)
+                )
+            },
+            readScreen: { _ in
+                readApps.append(activeName)
+                return [.init(id: 1, text: "\(activeName) text", x: 100, y: 100)]
+            },
+            execute: { call, _, _ in
+                if case .openApp(let app) = call {
+                    activeName = app
+                    activePID = 20
+                    activeWinID = 202
+                    return "Opened \(app)"
+                }
+                return "OK"
+            },
+            confirm: { _, _ in preconditionFailure("Unexpected confirm") },
+            onProgress: { _ in },
+            onQwenActivity: { kind in qwenActivityLog.append(kind ?? "idle") },
+            settleDelay: .zero,
+            verifyRetryDelay: .zero
+        )
+        let transOutcome = try await transitionLoop.run("read Safari then open Rex and read it", server: .m6b, runtime: transitionRuntime)
+        precondition(transOutcome == .replied("Read both apps."), "Expected transition reply, got \(transOutcome)")
+        precondition(readApps == ["Safari", "Rex"], "Second read_screen MUST execute after app transition, got \(readApps)")
+        precondition(qwenActivityLog.first == "Qwen" && qwenActivityLog.last == "idle",
+                     "onQwenActivity must fire Qwen and reset to idle, got \(qwenActivityLog)")
+
+        // V4: ActiveTaskState persists across ask_user and "No, ..." correction passes negation guard.
+        let taskLoop = VoiceAgentLoop()
+        taskLoop.transport = { _, _ in scripted.next() }
+        scripted.enqueue([#"{"tool":"ask_user","question":"Did you mean M6 or M6B?"}"#])
+        _ = try await taskLoop.run("connect to M6", server: .m6b, runtime: transitionRuntime)
+        precondition(taskLoop.taskState?.status == "awaiting_clarification" && taskLoop.taskState?.goal == "connect to M6",
+                     "Expected persistent taskState awaiting_clarification, got \(String(describing: taskLoop.taskState))")
+        executed.removeAll()
+        scripted.enqueue([#"{"tool":"open_app","name":"Rex","done":true}"#])
+        try await runTyped("No, open Rex instead", expect: "Opened Rex")
+        precondition(executed == ["open_app:Rex"], "Correction starting with 'No, ...' must pass negation guard, got \(executed)")
+
+        // Case W: Build 30 universal imperative-only negation guard checks.
+        // Imperative prohibitions MUST block; past-tense failure feedback & diagnostics MUST pass!
+        precondition(VoiceControl.isImperativeNegation("don't close this window"))
+        precondition(VoiceControl.isImperativeNegation("you do not open it"))
+        precondition(VoiceControl.isImperativeNegation("never delete that"))
+        precondition(VoiceControl.isImperativeNegation("stop"))
+        precondition(VoiceControl.isImperativeNegation("cancel"))
+        precondition(VoiceControl.isImperativeNegation("no"))
+        precondition(VoiceControl.isImperativeNegation("no, don't search"))
+        precondition(!VoiceControl.isImperativeNegation("you did not search in other history"))
+        precondition(!VoiceControl.isImperativeNegation("ok now you know their history but you didn't search for bicycle tires"))
+        precondition(!VoiceControl.isImperativeNegation("Yes, it's open, but you didn't search for order history"))
+        precondition(!VoiceControl.isImperativeNegation("analyze transcript and figure out why it cannot do damn thing"))
+        precondition(!VoiceControl.isImperativeNegation("check all orders, not just what you see on screen"))
+        precondition(!VoiceControl.isImperativeNegation("No, open Rex instead"))
+
+        // Case X: Build 33 handoff items 1–4 & 6 ("done when" checks).
+        // X1 (Item 1): Unrelated question after clarification gets its own task ID and CANNOT complete the first goal!
+        let idLoop = VoiceAgentLoop()
+        idLoop.transport = { _, _ in scripted.next() }
+        var idExecuted = [String]()
+        var idObserves = 0
+        let idRuntime = AgentToolRuntime(
+            observe: { _ in
+                idObserves += 1
+                return AgentWorldSnapshot(
+                    frontApp: "Safari", frontWindow: "Home",
+                    tabs: [.init(index: 1, title: "Home", active: true)],
+                    controls: [.init(id: "c1", label: "Home", role: "AXButton")],
+                    runningApps: ["Safari", "Rex"], installedApps: [],
+                    focusedContainer: "web page", frontPID: 50, frontWindowID: 500, sceneRevision: idObserves
+                )
+            },
+            readScreen: { _ in [] },
+            execute: { call, _, _ in
+                switch call {
+                case .openApp(let app):
+                    idExecuted.append("open_app:\(app)")
+                    return "Opened \(app)"
+                case .openURL(let url, _):
+                    idExecuted.append("open_url:\(url)")
+                    return "Opened \(url)"
+                case .click(let t, _, _, _):
+                    idExecuted.append("click:\(t)")
+                    return "Clicked \(t)"
+                case .typeText(let txt, _, _):
+                    idExecuted.append("type:\(txt)")
+                    return "Typed"
+                default:
+                    return "OK"
+                }
+            },
+            confirm: { _, _ in preconditionFailure("Unexpected confirm") },
+            onProgress: { _ in },
+            settleDelay: .zero,
+            verifyRetryDelay: .zero
+        )
+        scripted.enqueue([#"{"tool":"ask_user","question":"Did you mean M6 or M6B?"}"#])
+        _ = try await idLoop.run("connect to M6", server: .m6b, runtime: idRuntime)
+        let t1 = idLoop.tasks.last!
+        precondition(t1.status == "awaiting_clarification", "Expected t1 awaiting_clarification, got \(t1.status)")
+
+        scripted.enqueue([#"{"tool":"reply","text":"Safari and Rex are open."}"#])
+        _ = try await idLoop.run("What windows are open?", server: .m6b, runtime: idRuntime)
+        let t2 = idLoop.tasks.last!
+        precondition(t2.id != t1.id && t2.status == "completed", "Unrelated question must get its own completed ID: t1=\(t1.id) t2=\(t2.id)")
+        precondition(idLoop.task(id: t1.id)?.status == "awaiting_clarification",
+                     "Unrelated question MUST NOT complete t1! Got \(String(describing: idLoop.task(id: t1.id)?.status))")
+
+        // Continuing t1 via 35B task_relation:"continue" attaches back to t1 without phrase rules!
+        scripted.enqueue([#"{"tool":"reply","text":"Connecting to M6B.","task_relation":"continue","task_id":"\#(t1.id)"}"#])
+        _ = try await idLoop.run("M6B please", server: .m6b, runtime: idRuntime)
+        precondition(idLoop.task(id: t1.id)?.status == "completed", "35B continue must complete t1")
+
+        // X2 (Item 2): A question NEVER dispatches a click!
+        idExecuted.removeAll()
+        scripted.enqueue([
+            #"{"tool":"click","target":"Home","done":true}"#,
+            #"{"tool":"reply","text":"The Home button is visible."}"#,
+        ])
+        let qRes = try await idLoop.run("What button is visible?", server: .m6b, runtime: idRuntime)
+        precondition(idExecuted.isEmpty && qRes == .replied("The Home button is visible."),
+                     "Plain question MUST NEVER dispatch click: exec=\(idExecuted) res=\(qRes)")
+        precondition(idLoop.tasks.last?.steps.first?.status == .contradicted,
+                     "Blocked click on question must be recorded as contradicted")
+
+        // X3 (Item 2): Opening a bare site homepage does NOT complete "open and search"!
+        idExecuted.removeAll()
+        scripted.enqueue([
+            #"{"tool":"open_url","url":"https://www.amazon.com","done":true}"#,
+            #"{"tool":"type_text","text":"bicycle tires","submit":true,"done":true}"#,
+        ])
+        let compoundRes = try await idLoop.run("Open Amazon and search for bicycle tires", server: .m6b, runtime: idRuntime)
+        precondition(idExecuted == ["open_url:https://www.amazon.com", "type:bicycle tires"],
+                     "Bare homepage open_url MUST continue to search step, got \(idExecuted), res=\(compoundRes)")
+
+        // X4 (Item 3): Failed multi-step task resumes from last verified step on retry WITHOUT redoing Step 1!
+        var failStep2Once = true
+        var retryExecuted = [String]()
+        var retryObserves = 0
+        final class PromptBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = ""
+            func set(_ v: String) { lock.withLock { value = v } }
+            var text: String { lock.withLock { value } }
+        }
+        let lastResumePrompt = PromptBox()
+        let retryLoop = VoiceAgentLoop()
+        retryLoop.transport = { data, _ in
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let msgs = obj["messages"] as? [[String: String]],
+               let firstUser = msgs.first(where: { $0["role"] == "user" })?["content"] {
+                lastResumePrompt.set(firstUser)
+            }
+            return scripted.next()
+        }
+        var currentFront = "Finder"
+        let retryRuntime = AgentToolRuntime(
+            observe: { _ in
+                retryObserves += 1
+                return AgentWorldSnapshot(
+                    frontApp: currentFront, appProfile: currentFront == "Safari" ? "browser" : "native",
+                    frontWindow: currentFront,
+                    tabs: [], controls: [.init(id: "c1", label: "Search", role: "AXSearchField")],
+                    runningApps: ["Finder", "Safari"], installedApps: [],
+                    focusedContainer: "window", frontPID: currentFront == "Safari" ? 20 : 10, frontWindowID: 100, sceneRevision: retryObserves
+                )
+            },
+            readScreen: { _ in [] },
+            execute: { call, _, _ in
+                switch call {
+                case .openApp(let app):
+                    currentFront = app
+                    retryExecuted.append("open_app:\(app)")
+                    return "Opened \(app)"
+                case .click(let target, _, _, _):
+                    if failStep2Once {
+                        failStep2Once = false
+                        throw VoiceFailure("Temporary click error")
+                    }
+                    retryExecuted.append("click:\(target)")
+                    return "Clicked \(target)"
+                case .typeText(let txt, _, _):
+                    retryExecuted.append("type:\(txt)")
+                    return "Typed"
+                default: return "OK"
+                }
+            },
+            confirm: { _, _ in preconditionFailure("Unexpected confirm") },
+            onProgress: { _ in },
+            settleDelay: .zero,
+            verifyRetryDelay: .zero
+        )
+        // Initial attempt: Step 1 verifies open_app(Safari), Step 2 fails, Step 3 planner unavailable -> task kept as failed!
+        scripted.enqueue([
+            #"{"tool":"open_app","name":"Safari"}"#,
+            #"{"tool":"click","target":"Search"}"#,
+            "not valid json at all",
+            "still not valid json",
+        ])
+        _ = try await retryLoop.run("Open Safari and search Nvidia", server: .m6b, runtime: retryRuntime)
+        let failedTask = retryLoop.tasks.last!
+        precondition(failedTask.status == "failed" && failedTask.verifiedSteps.count == 1,
+                     "Failed task must keep its verified Step 1: \(failedTask)")
+        let observesBeforeRetry = retryObserves
+
+        // Retry from failed task: fresh observe, prompt carries verified Step 1, executes ONLY remaining steps!
+        retryExecuted.removeAll()
+        scripted.enqueue([
+            #"{"tool":"click","target":"Search"}"#,
+            #"{"tool":"type_text","text":"Nvidia","submit":true,"done":true}"#,
+        ])
+        let retryRes = try await retryLoop.run(failedTask.utterance, server: .m6b, runtime: retryRuntime, retryTaskID: failedTask.id)
+        precondition(retryObserves > observesBeforeRetry, "Retry MUST observe screen fresh")
+        precondition(lastResumePrompt.text.contains("verified_steps=[open_app(Safari)"), "Retry prompt must include verified steps")
+        precondition(retryExecuted == ["click:Search", "type:Nvidia"], "Retry MUST NOT redo verified open_app(Safari): \(retryExecuted), res=\(retryRes)")
+        precondition(retryLoop.task(id: failedTask.id)?.status == "completed" && retryLoop.task(id: failedTask.id)?.retryCount == 1,
+                     "Retried task must complete with retryCount=1")
+        // Privacy check: typed payload text ("Nvidia") must NOT appear in StepRecord.detail!
+        let stepDetails = retryLoop.task(id: failedTask.id)!.steps.map(\.detail).joined(separator: " ")
+        precondition(!stepDetails.contains("Nvidia"), "StepRecord must never store typed field values: \(stepDetails)")
+
+        // X5 (Item 6): DeltaSnapshot reports cleared tabs/controls and coverage/focus changes explicitly.
+        var emptyB = fullA
+        emptyB.tabs = []
+        emptyB.controls = []
+        emptyB.tabCoverage = "none"
+        emptyB.axPartial = true
+        emptyB.focusedContainer = "sidebar list"
+        let clearedDelta = VoiceAgentLoop.encodeDeltaJSON(current: emptyB, previous: fullA)
+        precondition(clearedDelta.contains("\"tabs_cleared\":true") && clearedDelta.contains("\"controls_cleared\":true")
+                     && clearedDelta.contains("\"tab_coverage\":\"none\"") && clearedDelta.contains("\"ax_partial\":true")
+                     && clearedDelta.contains("\"focused_container\":\"sidebar list\""),
+                     "DeltaSnapshot must report cleared lists and coverage/focus changes: \(clearedDelta)")
+
+        // Case Y: Build 34 offline / Qwen-unavailable automatic fallback to in-process Core AI Gemma 4 E2B!
+        // Y1: Qwen OFF -> "Open X" routes through VoiceAgentLoop via localPlanner (never fires Qwen activity!),
+        // and "Open Safari" executes via instant path with 0 LLM calls.
+        final class CounterBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var n = 0
+            func inc() { lock.withLock { n += 1 } }
+            var value: Int { lock.withLock { n } }
+        }
+        let localCalls = CounterBox()
+        voice.setQwenTest(false)
+        voice.agentLoop.transport = { _, _ in preconditionFailure("Qwen transport MUST NOT be called when Qwen is off") }
+        voice.agentLoop.localPlanner = { _ in
+            localCalls.inc()
+            return #"{"tool":"open_url","url":"https://x.com","done":true}"#
+        }
+        executed.removeAll()
+        try await runTyped("Open X", expect: "Opened https://x.com")
+        precondition(executed == ["open_url:https://x.com"] && localCalls.value == 1,
+                     "Offline 'Open X' must run via local Gemma planner: exec=\(executed) calls=\(localCalls.value)")
+
+        // Y2: Qwen ON, but ALL Qwen servers offline/throw -> automatic failover to local Gemma E2B!
+        voice.setQwenTest(true)
+        voice.selectQwenServer(.m6b)
+        voice.testProbe = { _ in .online }
+        voice.agentLoop.transport = { _, _ in throw QwenAdvisor.Failure.incomplete }
+        executed.removeAll()
+        try await runTyped("Open X", expect: "Opened https://x.com")
+        precondition(executed == ["open_url:https://x.com"] && localCalls.value == 2,
+                     "Qwen outage must auto-fallback to local Gemma planner: exec=\(executed) calls=\(localCalls.value)")
+        voice.agentLoop.localPlanner = nil
+
+        // Y3: compactForLocalPlanner keeps active tab (>6) and content-area search fields inside the 16-control cap.
+        let bigTabs = (1...10).map { AgentWorldSnapshot.TabItem(index: $0, title: "Tab \($0)", active: $0 == 9) }
+        var bigControls = (1...22).map { AgentWorldSnapshot.ControlItem(id: "c\($0)", label: "Link \($0)", role: "AXLink", container: "web page") }
+        bigControls.append(.init(id: "c23", label: "Search all orders", role: "AXSearchField", container: "web page"))
+        let bigSnap = AgentWorldSnapshot(
+            frontApp: "Safari", appProfile: "browser", frontWindow: "Tab 9",
+            tabs: bigTabs, controls: bigControls, runningApps: [], installedApps: []
+        )
+        let compactSnap = VoiceAgentLoop.compactForLocalPlanner(bigSnap, query: "find item")
+        precondition(compactSnap.tabs.count == 6 && compactSnap.tabs.contains(where: { $0.index == 9 && $0.active }),
+                     "Compact local snapshot must preserve active tab #9")
+        precondition(compactSnap.controls.count == 16 && compactSnap.controls.contains(where: { $0.id == "c23" }),
+                     "Compact local snapshot must preserve content-area AXSearchField")
+
+        // Case Z: Build 35 universal multi-step visual inspection (20 steps, 10 Vision calls,
+        // browser-aware open_url, multi-clause compound guard, press_key repeat count,
+        // unlabeled scrubber .noText acceptance, and dynamic observation resets on UI actions).
+        precondition(AgentToolCall.parse(raw: #"{"tool":"open_url","url":"youtube.com","browser":"Google Chrome"}"#)
+                     == .openURL(url: "https://youtube.com", browser: "Google Chrome"))
+        precondition(AgentToolCall.parse(raw: #"{"tool":"press_key","keys":["right"],"count":4}"#)
+                     == .pressKey(keys: ["right"], count: 4))
+        precondition(AgentToolCall.parse(raw: #"{"tool":"press_key","keys":["right"],"count":99}"#)
+                     == .pressKey(keys: ["right"], count: 10))
+        // Media seek keys require NO confirmation in browsers, but STILL confirm in terminals!
+        precondition(!AgentToolCall.pressKey(keys: ["5"]).requiresConfirmation(frontApp: "Google Chrome"))
+        precondition(!AgentToolCall.pressKey(keys: ["l"], count: 3).requiresConfirmation(frontApp: "Google Chrome"))
+        precondition(!AgentToolCall.pressKey(keys: ["."]).requiresConfirmation(frontApp: "Safari"))
+        precondition(AgentToolCall.pressKey(keys: ["5"]).requiresConfirmation(frontApp: "Terminal"))
+        precondition(AgentToolCall.pressKey(keys: ["k"]).requiresConfirmation(frontApp: "Rex"))
+
+        // Structural multi-clause guard checks (zero app/site hardcoding):
+        let skydivePrompt = "open chrome, go to the latest openai skydive demo, scrub to the half way point and find the frame with the video editor on screen"
+        precondition(VoiceAgentLoop.substantiveClauseCount(in: skydivePrompt) == 4)
+        precondition(VoiceAgentLoop.substantiveClauseCount(in: "No, open Rex instead") == 1)
+        precondition(VoiceAgentLoop.isEarlyStepForCompoundGoal(call: .openApp(name: "Google Chrome"), utterance: skydivePrompt, actionsCompleted: 1))
+        precondition(VoiceAgentLoop.isEarlyStepForCompoundGoal(call: .openURL(url: "https://www.youtube.com/results?search_query=openai+skydive+demo", browser: "Google Chrome"), utterance: skydivePrompt, actionsCompleted: 2))
+        precondition(!VoiceAgentLoop.isEarlyStepForCompoundGoal(call: .openApp(name: "Rex"), utterance: "No, open Rex instead", actionsCompleted: 1))
+        precondition(!VoiceAgentLoop.isEarlyStepForCompoundGoal(call: .openURL(url: "https://www.youtube.com/results?search_query=Nvidia"), utterance: "Open YouTube and search Nvidia", actionsCompleted: 1))
+
+        // Full 11-step iterative visual video-scrubbing & frame-search workflow:
+        // Tests: >8 steps (11 steps), >2 Vision calls (4 local Vision calls), .noText unlabeled scrubber
+        // accepted on local Gemma Vision without remote fallback, Step 1 & Step 2 premature done=true
+        // overridden by compound guard, and press_key count=3 seeking until video editor frame is found!
+        let scrubLoop = VoiceAgentLoop()
+        let scrubRemoteVisionCalls = CounterBox()
+        let scrubLocalVisionCalls = CounterBox()
+        var scrubActions = [String]()
+        var scrubFrontApp = "Finder"
+        scrubLoop.transport = { data, _ in
+            if let body = String(data: data, encoding: .utf8), body.contains("data:image/jpeg") {
+                scrubRemoteVisionCalls.inc()
+                preconditionFailure("Local Vision with .noText/scene check must NOT fall back to remote Vision")
+            }
+            return scripted.next()
+        }
+        scrubLoop.localVision = { _, _, _ in
+            scrubLocalVisionCalls.inc()
+            switch scrubLocalVisionCalls.value {
+            case 1:
+                // Step 4: Locate unlabeled 50% scrubber bar point (.noText -> must verify locally!).
+                return AgentVisualFinding(found: true, label: "", xPct: 50, yPct: 88, reason: "Video progress bar midpoint at bottom")
+            case 2:
+                // Step 6: Inspect frame at 50% -> not the video editor yet.
+                return AgentVisualFinding(found: false, label: "", xPct: nil, yPct: nil, reason: "Shows a terminal window at 03:15, not a video editor")
+            case 3:
+                // Step 8: Inspect frame after seeking right x3 -> still browser.
+                return AgentVisualFinding(found: false, label: "", xPct: nil, yPct: nil, reason: "Shows browser tab at 03:30, no video editor yet")
+            default:
+                // Step 10: Inspect frame after seeking right x2 -> video editor visible!
+                return AgentVisualFinding(found: true, label: "", xPct: nil, yPct: nil, reason: "Video editor timeline and preview visible at 03:40")
+            }
+        }
+        scripted.enqueue([
+            // Step 1: Planner mistakenly sets done=true after opening Chrome -> compound guard MUST continue!
+            #"{"tool":"open_app","name":"Google Chrome","done":true}"#,
+            // Step 2: Planner mistakenly sets done=true after opening YouTube search -> compound guard MUST continue!
+            #"{"tool":"open_url","url":"https://www.youtube.com/results?search_query=openai+skydive+demo","browser":"Google Chrome","done":true}"#,
+            // Step 3: Click video result
+            #"{"tool":"click","target":"OpenAI Skydive Demo","control_id":"c1"}"#,
+            // Step 4: Vision #1 — locate unlabeled scrubber 50% point
+            #"{"tool":"look_at_screen","query":"find 50% midpoint of video progress bar","region":"full"}"#,
+            // Step 5: Click visual scrubber anchor #901
+            #"{"tool":"click","target":"video progress bar midpoint","anchor_id":901}"#,
+            // Step 6: Vision #2 — inspect frame at 50%
+            #"{"tool":"look_at_screen","query":"is a video editor visible on screen?","region":"full"}"#,
+            // Step 7: Seek forward 3 steps
+            #"{"tool":"press_key","keys":["right"],"count":3}"#,
+            // Step 8: Vision #3 — inspect frame
+            #"{"tool":"look_at_screen","query":"is a video editor visible on screen?","region":"full"}"#,
+            // Step 9: Seek forward 2 more steps
+            #"{"tool":"press_key","keys":["right"],"count":2}"#,
+            // Step 10: Vision #4 — finds video editor!
+            #"{"tool":"look_at_screen","query":"is a video editor visible on screen?","region":"full"}"#,
+            // Step 11: Pause and reply
+            #"{"tool":"reply","text":"Found the frame with the video editor on screen at 03:40."}"#,
+        ])
+        let scrubRuntime = AgentToolRuntime(
+            observe: { _ in
+                AgentWorldSnapshot(
+                    frontApp: scrubFrontApp, appProfile: scrubFrontApp == "Google Chrome" ? "browser" : "native",
+                    frontWindow: scrubFrontApp == "Google Chrome" ? "OpenAI Skydive Demo - YouTube" : "Finder",
+                    tabs: scrubFrontApp == "Google Chrome" ? [.init(index: 1, title: "OpenAI Skydive Demo - YouTube", active: true)] : [],
+                    controls: scrubFrontApp == "Google Chrome" ? [.init(id: "c1", label: "OpenAI Skydive Demo", role: "AXLink", container: "web page", x: 400, y: 300)] : [],
+                    runningApps: ["Finder", "Google Chrome"], installedApps: ["Google Chrome"],
+                    frontPID: scrubFrontApp == "Google Chrome" ? 77 : 11, frontWindowID: 777, sceneRevision: scrubActions.count + 1
+                )
+            },
+            readScreen: { _ in [] },
+            captureScreen: { _ in
+                AgentVisualFrame(
+                    jpegData: Data([0xFF, 0xD8, 0xFF, 0xD9]), width: 1000, height: 600,
+                    bounds: CGRect(x: 0, y: 0, width: 1000, height: 600), windowID: 777, pid: 77, appName: "Google Chrome",
+                    verifyPoint: { _, _, _ in .noText }
+                )
+            },
+            execute: { call, _, _ in
+                switch call {
+                case .openApp(let app):
+                    scrubFrontApp = app
+                    scrubActions.append("open_app:\(app)")
+                    return "Opened \(app)"
+                case .openURL(let url, let browser):
+                    scrubActions.append("open_url:\(url)@\(browser ?? "default")")
+                    return "Opened \(url)"
+                case .click(let t, _, let aID, let cID):
+                    scrubActions.append("click:\(cID ?? (aID.map { "#\($0)" } ?? t))")
+                    return "Clicked \(t)"
+                case .pressKey(let keys, let count):
+                    scrubActions.append("key:\(keys.joined(separator: "+"))x\(count)")
+                    return "Pressed \(keys.joined(separator: "+")) ×\(count)"
+                default:
+                    return "OK"
+                }
+            },
+            confirm: { _, _ in preconditionFailure("Media seek & browser actions must not require confirmation") },
+            onProgress: { _ in },
+            settleDelay: .zero,
+            verifyRetryDelay: .zero
+        )
+        let scrubOutcome = try await scrubLoop.run(skydivePrompt, server: .m6b, runtime: scrubRuntime)
+        precondition(scrubOutcome == .replied("Found the frame with the video editor on screen at 03:40."),
+                     "Expected 11-step visual scrub completion, got \(scrubOutcome)")
+        precondition(scrubLocalVisionCalls.value == 4 && scrubRemoteVisionCalls.value == 0,
+                     "Expected 4 local Vision calls & 0 remote fallbacks, got local=\(scrubLocalVisionCalls.value) remote=\(scrubRemoteVisionCalls.value)")
+        precondition(scrubActions == [
+            "open_app:Google Chrome",
+            "open_url:https://www.youtube.com/results?search_query=openai+skydive+demo@Google Chrome",
+            "click:c1",
+            "click:#901",
+            "key:rightx3",
+            "key:rightx2",
+        ], "Unexpected scrub workflow actions: \(scrubActions)")
+
+        // Case AA: Build 36 Jeff v4 hierarchical prompt & env-line schema checks.
+        precondition(VoiceAgentLoop.jeffV4EnvLine(for: .standard) == "readable")
+        precondition(VoiceAgentLoop.jeffV4EnvLine(for: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: true)) == "readable · sheet open")
+        precondition(VoiceAgentLoop.jeffV4EnvLine(for: .init(readability: "not_readable", embeddedSurface: true, hasSheetOrDialog: false)) == "not readable · remote screen")
+        let jeffV4Snap = AgentWorldSnapshot(
+            frontApp: "Rex", appProfile: "native", frontWindow: "Rex",
+            environment: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: true),
+            tabs: [],
+            controls: [
+                .init(id: "c1", label: "Search", role: "AXTextField", container: "toolbar", pos: "top", order: "1 of 2"),
+                .init(id: "c2", label: "claude", role: "AXRow", container: "sidebar list", pos: "left", near: ["macOS_agent", "agy"]),
+            ],
+            runningApps: ["Rex"], installedApps: []
+        )
+        let v4In = VoiceAgentLoop.jeffInputs(for: "select claude", snapshot: jeffV4Snap, structured: true)
+        let v3In = VoiceAgentLoop.jeffInputs(for: "select claude", snapshot: jeffV4Snap, structured: false)
+        precondition(v4In.envLine == "readable · sheet open" && v3In.envLine == nil,
+                     "v4 envLine must match training schema, v3 must omit env: v4=\(String(describing: v4In.envLine)) v3=\(String(describing: v3In.envLine))")
+        precondition(v4In.options.first == "claude (row) · sidebar list · left · near macOS_agent, agy",
+                     "v4 option must use hierarchical jeffDescription: \(v4In.options)")
+        precondition(v3In.options.first == "claude (row)",
+                     "v3 option must remain flat: \(v3In.options)")
+
+        // Case AB: Build 37 configurable OpenAI-compatible URL API (CustomConfig normalization,
+        // Forge vs OpenAI vs reasoning payload adaptation, direct local Gemma fallback without M6/M6B leak).
+        CustomAPIStore.resetForTests()
+        let openAICfg = QwenAdvisor.CustomConfig(baseURL: "https://api.openai.com/v1/chat/completions/", model: "gpt-4.1-mini")
+        precondition(openAICfg.chatCompletionsURL?.absoluteString == "https://api.openai.com/v1/chat/completions")
+        precondition(openAICfg.modelsURL?.absoluteString == "https://api.openai.com/v1/models")
+        precondition(!openAICfg.usesReasoningTokenParams)
+        let badCfg = QwenAdvisor.CustomConfig(baseURL: "file:///etc/passwd", model: "x")
+        precondition(badCfg.chatCompletionsURL == nil && !badCfg.isConfigured)
+        let gpt5Cfg = QwenAdvisor.CustomConfig(baseURL: "https://api.openai.com/v1", model: "openai/gpt-5.4")
+        precondition(gpt5Cfg.usesReasoningTokenParams && gpt5Cfg.shortModelName == "gpt-5.4")
+
+        // Verify Forge vs standard OpenAI vs reasoning chat payloads.
+        let forgeBody = String(data: try VoiceAgentLoop.buildChatPayload(messages: [["role": "user", "content": "hi"]], server: .m6b), encoding: .utf8)!
+        precondition(forgeBody.contains("chat_template_kwargs") && forgeBody.contains("\"max_tokens\":420"))
+
+        CustomAPIStore.update(openAICfg, persist: false)
+        let stdCustomBody = String(data: try VoiceAgentLoop.buildChatPayload(messages: [["role": "user", "content": "hi"]], server: .custom), encoding: .utf8)!
+        precondition(!stdCustomBody.contains("chat_template_kwargs") && stdCustomBody.contains("\"model\":\"gpt-4.1-mini\"") && stdCustomBody.contains("\"max_tokens\":420"))
+
+        CustomAPIStore.update(gpt5Cfg, persist: false)
+        let reasoningBody = String(data: try VoiceAgentLoop.buildChatPayload(messages: [["role": "user", "content": "hi"]], server: .custom), encoding: .utf8)!
+        precondition(!reasoningBody.contains("chat_template_kwargs") && !reasoningBody.contains("\"temperature\"") && reasoningBody.contains("\"max_completion_tokens\":640"))
+
+        // Configure custom URL API via VoiceControl, verify UI title & outage falls directly to local Gemma (NOT M6B/M6!).
+        precondition(voice.configureCustomAPI(baseURL: "not-a-url", model: "gpt-4.1-mini") != nil)
+        precondition(voice.configureCustomAPI(baseURL: "https://api.openai.com/v1", model: "gpt-4.1-mini", apiKey: "test-key", activate: true) == nil)
+        precondition(voice.qwenServer == .custom && voice.qwenTitle == "API · gpt-4.1-mini" && voice.hasCustomAPIKey)
+        let customSeenServers = ServerRecorder()
+        let customLocalFallbacks = CounterBox()
+        voice.testProbe = { _ in .online }
+        voice.agentLoop.transport = { _, srv in
+            customSeenServers.record(srv)
+            throw QwenAdvisor.Failure.incomplete
+        }
+        voice.agentLoop.localPlanner = { _ in
+            customLocalFallbacks.inc()
+            return #"{"tool":"open_url","url":"https://x.com","done":true}"#
+        }
+        executed.removeAll()
+        try await runTyped("Open X", expect: "Opened https://x.com")
+        precondition(customSeenServers.all == [.custom] && customLocalFallbacks.value == 1,
+                     "Custom API outage must fall back directly to local Gemma without leaking to M6/M6B: servers=\(customSeenServers.all) local=\(customLocalFallbacks.value)")
+        voice.agentLoop.localPlanner = nil
+        CustomAPIStore.resetForTests()
+
+        // Case AC: Build 38 universal drag/click_at/set_slider tools + open_app residual-goal guard
+        // ("Use ScreenShare to connect to M6" connects on first try!) + early click compound guard.
+        precondition(AgentToolCall.parse(raw: #"{"tool":"click_at","x_pct":50,"y_pct":88}"#) == .clickAt(xPct: 50, yPct: 88, doubleClick: false))
+        precondition(AgentToolCall.parse(raw: #"{"tool":"drag","from_x_pct":15,"from_y_pct":88,"to_x_pct":50,"to_y_pct":88}"#)
+                     == .drag(fromXPct: 15, fromYPct: 88, toXPct: 50, toYPct: 88))
+        precondition(AgentToolCall.parse(raw: #"{"tool":"set_slider","percent":50,"target":"seek"}"#)
+                     == .setSlider(percent: 50, target: "seek"))
+        precondition(AgentToolCall.parse(raw: #"{"tool":"scrub_media","pct":50}"#)
+                     == .setSlider(percent: 50, target: nil))
+        precondition(AgentToolCall.parse(raw: #"{"tool":"set_slider","percent":150}"#) == nil)
+        precondition(AgentToolCall.parse(raw: #"{"tool":"click_at","x_pct":-5,"y_pct":50}"#) == nil)
+
+        // Residual-goal guard: "Use ScreenShare to connect to M6" & "open screen share to m4p" MUST continue;
+        // pure app launches ("Open Screen Sharing", "No, open Rex instead") MUST still finish in 1 step!
+        precondition(VoiceAgentLoop.openAppHasResidualGoal(appName: "Screen Sharing", utterance: "Use ScreenShare to connect to M6"))
+        precondition(VoiceAgentLoop.openAppHasResidualGoal(appName: "Screen Sharing", utterance: "open screen share to m4p"))
+        precondition(!VoiceAgentLoop.openAppHasResidualGoal(appName: "Screen Sharing", utterance: "Open Screen Sharing"))
+        precondition(!VoiceAgentLoop.openAppHasResidualGoal(appName: "Rex", utterance: "No, open Rex instead"))
+        precondition(VoiceAgentLoop.isEarlyStepForCompoundGoal(call: .click(target: "Meet Skydive"), utterance: skydivePrompt, actionsCompleted: 2))
+
+        // Live loop check: "Use ScreenShare to connect to M6" where Step 1 emits open_app with done=true
+        // MUST continue automatically to Step 2 (Window -> m6) and connect on the FIRST try!
+        let m6Loop = VoiceAgentLoop()
+        var m6Front = "Rex"
+        var m6Steps = [String]()
+        m6Loop.transport = { _, _ in scripted.next() }
+        scripted.enqueue([
+            #"{"tool":"open_app","name":"Screen Sharing","done":true}"#,
+            #"{"tool":"press_menu","path":["Window","m6 (Locked)"],"done":true}"#,
+        ])
+        let m6Runtime = AgentToolRuntime(
+            observe: { _ in
+                AgentWorldSnapshot(
+                    frontApp: m6Front, appProfile: "native", frontWindow: m6Front,
+                    tabs: [], controls: [],
+                    menus: m6Front == "Screen Sharing" ? ["Window > m6 (Locked)"] : [],
+                    runningApps: ["Rex", "Screen Sharing"], installedApps: ["Screen Sharing"],
+                    frontPID: m6Front == "Screen Sharing" ? 88 : 12, frontWindowID: m6Front == "Screen Sharing" ? 888 : 122, sceneRevision: m6Steps.count + 1
+                )
+            },
+            readScreen: { _ in [] },
+            execute: { call, _, _ in
+                switch call {
+                case .openApp(let app):
+                    m6Front = app
+                    m6Steps.append("open_app:\(app)")
+                    return "Opened \(app)"
+                case .pressMenu(let path):
+                    m6Steps.append("menu:\(path.joined(separator: "/"))")
+                    return "Executed “\(path.joined(separator: " → "))” in Screen Sharing."
+                default:
+                    return "OK"
+                }
+            },
+            confirm: { _, _ in preconditionFailure("Unexpected confirm") },
+            onProgress: { _ in },
+            settleDelay: .zero,
+            verifyRetryDelay: .zero
+        )
+        let m6Outcome = try await m6Loop.run("Use ScreenShare to connect to M6", server: .m6b, runtime: m6Runtime)
+        precondition(m6Steps == ["open_app:Screen Sharing", "menu:Window/m6 (Locked)"],
+                     "Use ScreenShare to connect to M6 must NOT stop after Step 1: steps=\(m6Steps) outcome=\(m6Outcome)")
+
+        // Case AD: Build 39 EmbeddingGemma 2 SemanticVectorCache + hybrid Jeff v4 shortlist +
+        // SecretRedactor local password/secret pixel masking!
+        let vecCache = SemanticVectorCache(capacity: 64)
+        let vA: [Float] = [1, 0, 0, 0]
+        let vB: [Float] = [0, 1, 0, 0]
+        vecCache.set("Returns & Orders", vector: vA)
+        vecCache.set("Help", vector: vB)
+        precondition(vecCache.count == 2 && abs(SemanticVectorCache.dot(vA, vA) - 1.0) < 1e-5 && abs(SemanticVectorCache.dot(vA, vB)) < 1e-5)
+
+        // Hybrid lexical + semantic Jeff v4 shortlist: "check my deliveries" has ZERO word overlap with
+        // "Returns & Orders", yet high EmbeddingGemma 2 cosine score (0.82) puts it #1 in Jeff's top-5!
+        let semControls = (1...8).map {
+            AgentWorldSnapshot.ControlItem(id: "c\($0)", label: "Nav Link \($0)", role: "AXLink", container: "web page")
+        } + [
+            AgentWorldSnapshot.ControlItem(id: "c9", label: "Returns & Orders", role: "AXLink", container: "toolbar", pos: "top right")
+        ]
+        let semSnap = AgentWorldSnapshot(
+            frontApp: "Safari", appProfile: "browser", frontWindow: "Amazon",
+            tabs: [], controls: semControls, runningApps: ["Safari"], installedApps: []
+        )
+        let semScores = Array(repeating: 0.12, count: 8) + [0.82]
+        let semJeff = VoiceAgentLoop.jeffInputs(for: "check my deliveries", snapshot: semSnap, structured: true, semanticScores: semScores)
+        precondition(semJeff.shortlist.count == 5 && semJeff.shortlist.first?.id == "c9",
+                     "Semantic score must elevate 'Returns & Orders' to #1 in Jeff v4 shortlist: \(semJeff.shortlist.map(\.label))")
+
+        // Local password/secret pattern detector & actual CGImage pixel redaction!
+        precondition(SecretRedactor.containsSensitiveSecret("OPENAI_API_KEY=sk-proj-1234567890abcdef1234567890"))
+        precondition(SecretRedactor.containsSensitiveSecret("ghp_a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6"))
+        precondition(SecretRedactor.containsSensitiveSecret("Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjMifQ.sig"))
+        precondition(SecretRedactor.containsSensitiveSecret("4532 0151 1283 0366")) // Luhn-valid test card
+        precondition(SecretRedactor.containsSensitiveSecret("SSN: 123-45-6789"))
+        precondition(SecretRedactor.containsSensitiveSecret("••••••••"))
+        precondition(!SecretRedactor.containsSensitiveSecret("Returns & Orders"))
+        precondition(!SecretRedactor.containsSensitiveSecret("Order #114-2938471-8839201"))
+        precondition(!SecretRedactor.containsSensitiveSecret("4532 0151 1283 0367")) // invalid Luhn
+        // Password manager & authenticator window registry (30+ apps + browser vaults):
+        precondition(SecretRedactor.isPasswordManager(bundleID: "com.apple.Passwords", appName: "Passwords"))
+        precondition(SecretRedactor.isPasswordManager(bundleID: "com.1password.1password", appName: "1Password"))
+        precondition(SecretRedactor.isPasswordManager(bundleID: "com.bitwarden.desktop", appName: "Bitwarden"))
+        precondition(SecretRedactor.isPasswordManager(bundleID: "org.keepassxc.keepassxc", appName: "KeePassXC"))
+        precondition(SecretRedactor.isPasswordManager(bundleID: "me.proton.pass.electron", appName: "Proton Pass"))
+        precondition(SecretRedactor.isPasswordManager(appName: "Strongbox"))
+        precondition(SecretRedactor.isPasswordManager(appName: "Dashlane"))
+        precondition(SecretRedactor.isPasswordManager(appName: "Yubico Authenticator"))
+        precondition(SecretRedactor.isPasswordManager(bundleID: "com.apple.Safari", appName: "Safari", windowTitle: "Bitwarden Web Vault — Safari"))
+        precondition(!SecretRedactor.isPasswordManager(bundleID: "com.apple.Safari", appName: "Safari", windowTitle: "YouTube"))
+        precondition(!SecretRedactor.isPasswordManager(bundleID: "com.google.Chrome", appName: "Google Chrome", windowTitle: "GitHub"))
+
+        // Verify actual pixels inside sensitive rect are blacked out while outside stays white.
+        let testW = 100, testH = 100
+        let testCtx = CGContext(
+            data: nil, width: testW, height: testH, bitsPerComponent: 8, bytesPerRow: testW * 4,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        testCtx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+        testCtx.fill(CGRect(x: 0, y: 0, width: testW, height: testH))
+        let whiteImg = testCtx.makeImage()!
+        let redactedImg = SecretRedactor.maskSensitiveRects(
+            in: whiteImg,
+            imageBounds: CGRect(x: 0, y: 0, width: 100, height: 100),
+            sensitiveScreenRects: [CGRect(x: 40, y: 40, width: 20, height: 20)]
+        )
+        let readCtx = CGContext(
+            data: nil, width: testW, height: testH, bitsPerComponent: 8, bytesPerRow: testW * 4,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        readCtx.draw(redactedImg, in: CGRect(x: 0, y: 0, width: testW, height: testH))
+        let px = readCtx.data!.assumingMemoryBound(to: UInt8.self)
+        let cornerR = px[0] // (0,0) untouched -> 255
+        let centerR = px[(50 * testW + 50) * 4] // (50,50) masked -> ~20
+        precondition(cornerR > 240 && centerR < 40,
+                     "SecretRedactor must blackout center sensitive rect while preserving outside pixels: corner=\(cornerR) center=\(centerR)")
+
+        // Case AE: Build 40 un-gridded Vision `mode:"describe"` scene-check mode
+        // (never snaps to Chrome search bar text; infers describe mode automatically for frame checks).
+        precondition(AgentToolCall.parse(raw: #"{"tool":"look_at_screen","query":"describe the current video frame and check if a video editor is on screen"}"#)
+                     == .lookAtScreen(query: "describe the current video frame and check if a video editor is on screen", region: "full", mode: "describe"))
+        precondition(AgentToolCall.parse(raw: #"{"tool":"look_at_screen","query":"locate the scrubber bar","region":"bottom"}"#)
+                     == .lookAtScreen(query: "locate the scrubber bar", region: "bottom", mode: "locate"))
+        precondition(AgentToolCall.parse(raw: #"{"tool":"look_at_screen","query":"check editor","mode":"describe"}"#)
+                     == .lookAtScreen(query: "check editor", region: "full", mode: "describe"))
+
+        let describeLoop = VoiceAgentLoop()
+        final class BoolBox: @unchecked Sendable { var value = false }
+        let describeVerifyCalled = BoolBox()
+        describeLoop.transport = { _, _ in scripted.next() }
+        describeLoop.localVision = { _, _, _ in
+            // Even if a VLM accidentally returns a label+xy, describe mode MUST ignore OCR snap & NOT register a click anchor.
+            return AgentVisualFinding(found: false, label: "search bar", xPct: 50, yPct: 25, reason: "Shows a terminal window inside the YouTube video player, no video editor yet.")
+        }
+        scripted.enqueue([
+            #"{"tool":"look_at_screen","query":"describe the current video frame and check if a video editor is on screen","mode":"describe"}"#,
+            #"{"tool":"reply","text":"Checked frame."}"#,
+        ])
+        let describeRuntime = AgentToolRuntime(
+            observe: { _ in
+                AgentWorldSnapshot(
+                    frontApp: "Google Chrome", appProfile: "browser", frontWindow: "Introducing Skydive - YouTube",
+                    tabs: [], controls: [], runningApps: ["Google Chrome"], installedApps: []
+                )
+            },
+            readScreen: { _ in [] },
+            captureScreen: { _ in
+                AgentVisualFrame(
+                    jpegData: Data([0xFF, 0xD8, 0xFF, 0xD9]), cleanJpegData: Data([0xFF, 0xD8, 0xFF, 0xD9]),
+                    width: 1000, height: 600, bounds: CGRect(x: 0, y: 0, width: 1000, height: 600),
+                    windowID: 1, pid: 1, appName: "Google Chrome",
+                    verifyPoint: { _, _, _ in
+                        describeVerifyCalled.value = true
+                        return .snapped(CGPoint(x: 475, y: 239), matchedText: "search bar")
+                    }
+                )
+            },
+            execute: { _, _, _ in "OK" },
+            confirm: { _, _ in preconditionFailure("Unexpected confirm") },
+            onProgress: { _ in },
+            settleDelay: .zero,
+            verifyRetryDelay: .zero
+        )
+        let descOut = try await describeLoop.run("check if video editor is visible", server: .m6b, runtime: describeRuntime)
+        precondition(descOut == .replied("Checked frame.") && !describeVerifyCalled.value,
+                     "Describe mode must bypass OCR text-snap verifier so it never latches onto browser search bar: verifyCalled=\(describeVerifyCalled.value)")
+
+        // Case AF: Build 41 rolling audio window (>24s), in-player media-seek verification, and contrastive negation.
+        // 1) Rolling audio window: 30s continuous audio stays alive, rolledCount >= 2, and pcm16 stays bounded <= 24s.
+        let rolling = VoiceLevel(collectAudio: true, maxSeconds: 24)
+        if let fmt = AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1),
+           let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: 16000) {
+            buf.frameLength = 16000
+            for i in 0..<16000 { buf.floatChannelData![0][i] = 0.1 * sin(Float(i) * 0.1) }
+            for _ in 0..<30 { rolling.consume(buf) }
+            let rolledSnap = rolling.capture()
+            precondition(!rolling.captureFailed && rolling.rolledCount >= 2 && rolledSnap != nil,
+                         "30s continuous audio must roll cleanly instead of failing at 24s: failed=\(rolling.captureFailed) rolls=\(rolling.rolledCount)")
+            let pcm = try rolledSnap!.clip.pcm16()
+            precondition(pcm.count <= 768000 && pcm.count >= 600000,
+                         "Rolled clip must stay bounded within 20..24s (got \(pcm.count) bytes)")
+        }
+        // 2) verifyOutcome accepts pixel-only media-seek actions without AX window change, while still catching dialogs.
+        let ytSnap = AgentWorldSnapshot(
+            frontApp: "Google Chrome", appProfile: "browser", frontWindow: "All-In Podcast - YouTube",
+            tabs: [], controls: [], runningApps: ["Google Chrome"], installedApps: [],
+            frontPID: 42, frontWindowID: 99, sceneRevision: 10
+        )
+        let seekKeyCheck = VoiceAgentLoop.verifyOutcome(call: .pressKey(keys: ["0"]), expect: .windowChange, before: ytSnap, after: ytSnap)
+        let sliderCheck = VoiceAgentLoop.verifyOutcome(call: .setSlider(percent: 0, target: "seek"), expect: .windowChange, before: ytSnap, after: ytSnap)
+        let ytDialogSnap = AgentWorldSnapshot(
+            frontApp: "Google Chrome", appProfile: "browser", frontWindow: "All-In Podcast - YouTube",
+            environment: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: true),
+            tabs: [], controls: [], runningApps: ["Google Chrome"], installedApps: [],
+            frontPID: 42, frontWindowID: 99, sceneRevision: 10
+        )
+        let dialogInterrupt = VoiceAgentLoop.verifyOutcome(call: .pressKey(keys: ["0"]), expect: .windowChange, before: ytSnap, after: ytDialogSnap)
+        precondition(seekKeyCheck.verified && sliderCheck.verified && !dialogInterrupt.verified,
+                     "In-player seek/slider must pass without AX change, while unexpected dialogs must still interrupt")
+        // 3) Contrastive corrections ("X, not Y") pass through negation guard; real prohibitions still block.
+        precondition(!VoiceControl.isImperativeNegation("Oh, okay, I see the issue. So it's all in podcast not in all podcast."))
+        precondition(!VoiceControl.isImperativeNegation("open Safari, not Chrome"))
+        precondition(!VoiceControl.isImperativeNegation("click the second one not the first"))
+        precondition(VoiceControl.isImperativeNegation("you do not open it"))
+        precondition(VoiceControl.isImperativeNegation("please not now"))
+        precondition(VoiceControl.isImperativeNegation("not that"))
+        precondition(VoiceControl.isImperativeNegation("no"))
+
+        // Case AG: Build 42 Installer/ModelManager foundation + Continuous Salience-Weighted World Model Memory.
+        // 1) Slim Jeff v4 unified folder (no unused 1.6 GB model.safetensors) resolves cleanly.
+        let tmpModels = FileManager.default.temporaryDirectory.appendingPathComponent("anemll-case-ag-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpModels) }
+        let slimJeff = tmpModels.appendingPathComponent("JeffV4", isDirectory: true)
+        try FileManager.default.createDirectory(at: slimJeff.appendingPathComponent("coreai"), withIntermediateDirectories: true)
+        for f in ["tokenizer.json", "decision_config.json", "embed_tokens_fp16.npy", "coreai/manifest.json"] {
+            try Data("ok".utf8).write(to: slimJeff.appendingPathComponent(f))
+        }
+        let resolvedJeff = VoiceModelPaths.resolveJeffPaths(pinV3: false, env: [:], customUnifiedRoot: slimJeff)
+        precondition(resolvedJeff?.adapterVersion == 4 && resolvedJeff?.modelDir == slimJeff && resolvedJeff?.buildDir == slimJeff.appendingPathComponent("coreai"),
+                     "Slim unified JeffV4 folder must resolve without base model.safetensors")
+
+        // 2) Manifest JSON round-trip, streaming SHA-256 verifier, and chip+RAM-aware planner recommendations.
+        let manifestData = try JSONEncoder().encode(ModelManifest.builtIn)
+        let decodedManifest = try JSONDecoder().decode(ModelManifest.self, from: manifestData)
+        precondition(decodedManifest == ModelManifest.builtIn && decodedManifest.packages.count == 4)
+        let sampleFile = tmpModels.appendingPathComponent("weights.bin")
+        try Data("anemll-coreai-payload".utf8).write(to: sampleFile)
+        let digest = try ModelChecksum.sha256Hex(of: sampleFile)
+        precondition(digest.count == 64 && ModelChecksum.verify(fileURL: sampleFile, expectedSHA256: digest))
+        precondition(!ModelChecksum.verify(fileURL: sampleFile, expectedSHA256: String(repeating: "0", count: 64)))
+        let hw16 = HardwareProfile(chipBrand: "Apple M1", chipFamily: "M1", chipTier: "Base", physicalRAMGB: 16, freeDiskBytes: 50_000_000_000, macOSMajor: 27)
+        let hw24 = HardwareProfile(chipBrand: "Apple M3", chipFamily: "M3", chipTier: "Base", physicalRAMGB: 24, freeDiskBytes: 50_000_000_000, macOSMajor: 27)
+        let hw32 = HardwareProfile(chipBrand: "Apple M5", chipFamily: "M5", chipTier: "Base", physicalRAMGB: 32, freeDiskBytes: 50_000_000_000, macOSMajor: 27)
+        let hw64 = HardwareProfile(chipBrand: "Apple M4 Max", chipFamily: "M4", chipTier: "Max", physicalRAMGB: 64, freeDiskBytes: 200_000_000_000, macOSMajor: 27)
+        precondition(hw16.recommendedPlannerMode == .coreAIOnly && !hw16.supportsManagedQwen35B && hw16.recommendedForgePackage(in: decodedManifest) == nil)
+        precondition(hw24.recommendedPlannerMode == .externalForge && hw24.recommendedPlannerMode(for: decodedManifest) == .externalForge)
+        precondition(hw32.recommendedPlannerMode == .externalForge && hw32.recommendedPlannerMode(for: decodedManifest) == .externalForge)
+        precondition(hw64.recommendedPlannerMode == .externalForge && hw64.recommendedPlannerMode(for: decodedManifest) == .externalForge)
+
+        // 3) Continuous salience-weighted session World Model memory:
+        // Older turns (>10 min old, outside hot 6-turn window) stay quiet on unrelated queries,
+        // and dynamically regain salience & enter the planner prompt when referenced later!
+        let memLoop = VoiceAgentLoop()
+        memLoop.seedMemoryForTest(
+            goal: "open chrome and search for OpenAI Skydive demo video editor",
+            app: "Google Chrome",
+            outcome: "Played Meet Skydive in ChatGPT and scrubbed to 50%",
+            ageSeconds: 900
+        )
+        memLoop.seedMemoryForTest(
+            goal: "check Amazon bicycle road tires order history",
+            app: "Safari",
+            outcome: "Found Vittoria Zaffiro Pro order",
+            ageSeconds: 700
+        )
+        for i in 1...7 {
+            memLoop.seedMemoryForTest(goal: "scroll terminal pane \(i)", app: "Rex", outcome: "Scrolled down", ageSeconds: 120 - i * 10)
+        }
+        let unrelatedRecalled = await memLoop.retrieveRelevantEarlierTurns(for: "what is on my calendar today")
+        precondition(unrelatedRecalled.isEmpty, "Unrelated prompt must not pull old episodic turns: \(unrelatedRecalled)")
+        let skydiveRecalled = await memLoop.retrieveRelevantEarlierTurns(for: "go back to that Skydive video editor")
+        precondition(skydiveRecalled.count == 1 && skydiveRecalled[0].goal.contains("Skydive"),
+                     "Referencing an older topic must dynamically boost and recall it: \(skydiveRecalled)")
+        final class PromptCaptureBox: @unchecked Sendable { var body = "" }
+        let capturedPrompt = PromptCaptureBox()
+        memLoop.transport = { data, _ in
+            capturedPrompt.body = String(data: data, encoding: .utf8) ?? ""
+            return #"{"choices":[{"message":{"content":"{\"tool\":\"reply\",\"text\":\"Recalled Skydive.\"}"}}]}"#.data(using: .utf8)!
+        }
+        let memRuntime = AgentToolRuntime(
+            observe: { _ in AgentWorldSnapshot(frontApp: "Rex", appProfile: "terminal", frontWindow: "Rex", tabs: [], controls: [], runningApps: ["Rex"], installedApps: []) },
+            readScreen: { _ in [] },
+            captureScreen: { _ in nil },
+            execute: { _, _, _ in "OK" },
+            confirm: { _, _ in preconditionFailure("Unexpected confirm") },
+            onProgress: { _ in },
+            settleDelay: .zero,
+            verifyRetryDelay: .zero
+        )
+        let memOut = try await memLoop.run("what did we find in the Amazon road tires order earlier?", server: .m6, runtime: memRuntime)
+        precondition(memOut == .replied("Recalled Skydive.")
+                     && capturedPrompt.body.contains("Relevant earlier context")
+                     && capturedPrompt.body.contains("Vittoria Zaffiro Pro")
+                     && memLoop.memoryCountForTest == 10,
+                     "Session episodic memory must survive past 5 min and inject recalled earlier context into Qwen prompt")
+
+        // Case AH: Build 44 Guided Step-by-Step Mode (Yes/No on every action) + safe cmd+, Settings shortcut.
+        precondition(!AgentToolCall.pressKey(keys: ["cmd", ","]).requiresConfirmation(frontApp: "Xcode"),
+                     "cmd+, (Settings) must be allowed without confirmation in normal mode")
+        let guidedLoop = VoiceAgentLoop()
+        var guidedScripts = [
+            #"{"tool":"click","target":"Choose File","done":false}"#,
+            #"{"tool":"click","target":"Continue","done":true}"#,
+        ]
+        var guidedIdx = 0
+        guidedLoop.transport = { _, _ in
+            let s = guidedScripts[min(guidedIdx, guidedScripts.count - 1)]
+            guidedIdx += 1
+            return #"{"choices":[{"message":{"content":\#(String(data: try! JSONEncoder().encode(s), encoding: .utf8)!)}}]}"#.data(using: .utf8)!
+        }
+        var pendingConfirmAction: (@MainActor () async throws -> String)? = nil
+        var confirmPrompts: [String] = []
+        var guidedExecuted: [String] = []
+        let guidedRuntime = AgentToolRuntime(
+            observe: { _ in AgentWorldSnapshot(frontApp: "Safari", appProfile: "browser", frontWindow: "Create a New Certificate", tabs: [], controls: [], runningApps: ["Safari"], installedApps: []) },
+            readScreen: { _ in [] },
+            captureScreen: { _ in nil },
+            execute: { call, _, _ in
+                guidedExecuted.append(call.previewDescription)
+                return "Done \(call.previewDescription)"
+            },
+            confirm: { prompt, action in
+                confirmPrompts.append(prompt)
+                pendingConfirmAction = action
+            },
+            onProgress: { _ in },
+            settleDelay: .zero,
+            verifyRetryDelay: .zero
+        )
+        let g1 = try await guidedLoop.run("click Choose File then click Continue", server: .m6, runtime: guidedRuntime, guidedMode: true)
+        guard case .pausedForConfirmation(let p1) = g1 else {
+            preconditionFailure("Guided mode must pause before step 1: \(g1)")
+        }
+        precondition(p1.contains("Step 1:") && p1.contains("Choose File") && guidedExecuted.isEmpty && pendingConfirmAction != nil)
+        let step1Action = pendingConfirmAction!
+        pendingConfirmAction = nil
+        let p2 = try await step1Action()
+        precondition(guidedExecuted.count == 1 && p2.contains("Step 2:") && p2.contains("Continue") && pendingConfirmAction != nil,
+                     "Confirming step 1 in Guided Mode must execute step 1 and pause before step 2: \(p2)")
+        let step2Action = pendingConfirmAction!
+        pendingConfirmAction = nil
+        _ = try await step2Action()
+        precondition(guidedExecuted.count == 2 && pendingConfirmAction == nil && confirmPrompts.count == 2,
+                     "Confirming step 2 in Guided Mode must finish cleanly")
+
+        print("AgenticLoopChecks: instant layer, guided step-by-step Yes/No mode, imperative-only negation guard (incl. contrastive X-not-Y), rolling 24s audio window, in-player media verification, Installer/ModelManager + slim JeffV4 + SHA-256 + RAM profile, continuous salience-weighted World Model memory, request identity (35B new/continue/retry), question click-block, bare-homepage & multi-clause & residual-goal continuation, 20-step/16-vision iterative video scrub + un-gridded describe Vision + set_slider/drag/click_at + .noText local Vision, browser-aware open_url + press_key count, Jeff v4 hierarchical schema + EmbeddingGemma 2 hybrid semantic shortlist, SecretRedactor pixel masking, configurable URL API + Keychain/payload/fallback checks, focusedContainer verification, resume from verified step, privacy-safe StepRecord history, DeltaSnapshot cleared/coverage diffs, offline local Gemma 4 E2B planner fallback + Qwen-outage failover, window transition OCR reset, Qwen activity indicator, post-confirmation continuation, parallel Jeff, Whisper hints, Safari active-tab verify, Order History & Delete safety, look_at_screen Vision + anti-hallucination gate, privacy gate, M5->M6B failover, safety gates, and 21-tool JSON loop passed")
+    }
+}

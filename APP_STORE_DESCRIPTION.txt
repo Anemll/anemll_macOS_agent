@@ -4,8 +4,9 @@ WHAT IT DOES
 
 - Runs a local HTTP API on 127.0.0.1:8765 for AI-driven UI automation
 - Takes full-screen or per-window screenshots
-- Clicks, double-clicks, right-clicks at screen or window coordinates
-- Types text into any focused control
+- Shows a blue agent cursor that moves independently of your mouse
+- Uses Accessibility to press supported controls, scroll and replace text
+- Requires local opt-in and an explicit request for system mouse and keyboard events
 - Lists and captures specific application windows
 - Supports MCP (Model Context Protocol) JSON-RPC for tool integrations
 - Includes a browser-based debug viewer for live capture monitoring
@@ -25,18 +26,20 @@ Menu Bar UI:
 - Start/Stop server with one click
 - Copy Bearer token or Debug URL to clipboard
 - Rotate token for security
-- Toggle cursor overlay (red ring visible in screenshots)
+- Show or hide the click-through agent cursor
 - Install skill files for Claude Code and Codex
 - Reset permissions and restart from the gear menu
 
 REST API Endpoints:
 - /health — server status check
 - /screenshot — full-screen capture
-- /mouse — current cursor position
-- /click, /double_click, /right_click — click at coordinates
-- /move — move cursor
-- /scroll — scroll by pixel offset
-- /type — type text into focused control
+- /mouse — physical and agent cursor positions
+- /click — press an accessible control at screen coordinates
+- /double_click, /right_click — system input only
+- /move — position the agent cursor
+- /scroll — adjust an accessible scroll bar by a fraction of its range
+- /set_text_window — replace the value of an accessible field
+- /type — type into the focused control with system input enabled
 - /windows — list visible windows with bounds
 - /capture — capture a specific window by app name, title, PID, or window ID
 - /click_window, /focus, /scroll_window — interact within a window
@@ -61,6 +64,10 @@ PERMISSIONS REQUIRED
 - Accessibility: for simulating mouse clicks and keyboard input
 
 Both permissions are requested through an onboarding wizard on first launch. The app guides you to System Settings to enable each one.
+
+OPTIONAL LOCAL VOICE COMMANDS
+
+On Apple silicon with macOS 27 and configured Gemma E2B and Whisper models, press Option-A to start listening. After each command, the microphone resumes for your next request. Press Option-A again to close, or say “mute” to keep the command field open with the mic off. Choose Type for keyboard input. Microphone access is requested on first use. The app transcribes commands on the device and can open a named app or insert a draft into an opted-in Pi editor.
 
 DESIGNED FOR DEVELOPERS
 

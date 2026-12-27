@@ -37,20 +37,42 @@ curl -s -H "Authorization: Bearer $ANEMLL_TOKEN" \
 
 The app installs skill files for Claude Code and Codex. To test the AI integration:
 
-1. Click "Install Skills" in the popover to copy skills to ~/.claude/skills/ and ~/.codex/skills/.
+1. Click "Install Skills" in the popover to copy skills to `~/.claude/skills/`, `~/.codex/skills/custom/` and `~/.agents/skills/`.
 2. Open a project in Cursor with Claude Code enabled.
 3. Ask Claude Code to use the anemll-macos-agent skill (e.g., "take a screenshot", "list windows").
 4. Claude Code will call the localhost API using the Bearer token.
 
-Note: We recommend running UI automation tests on a remote/secondary Mac (via SSH) to avoid I/O conflicts between the developer's input and the AI agent's simulated clicks and keystrokes.
+## Independent cursor test
+
+Confirm the health response includes `"default_pointer":"agent"` and `"system_input_allowed":false`. Run the following command and move your mouse. The blue Agent arrow should stay at the requested screen point and disappear after six idle seconds.
+
+```bash
+curl -s -H "Authorization: Bearer $ANEMLL_TOKEN" -H "Content-Type: application/json" \
+  -X POST "$ANEMLL_HOST/move" -d '{"x":320,"y":240,"pointer":"agent"}'
+```
+
+For a window test, use `POST /focus` with a window ID and PID from `GET /windows`. Slide a second window over the blue arrow. The badge should stay inside the first window and disappear when the tip is covered. Uncover the point within six seconds to see the arrow return.
+
+On build 14, capture a window with OCR and confirm a Read badge appears without moving either pointer. An accessible scroll should show its direction. Covering the point hides the arrow while the menu bar icon still indicates the action. Check `overlay.state` in `GET /mouse` during the six-second interval.
+
+## Continuous voice session on build 20
+
+On a configured Apple silicon Mac with the local Gemma and Whisper workers and models, choose Type and confirm the microphone stays off. Press Option-A to start a session and grant microphone access when prompted.
+
+1. Say “Open Safari” and pause. After Safari opens, check that the input stays visible, the Listening indicator returns and Safari retains keyboard focus.
+2. Ask “What is the capital of France?” without pressing a key. The reply should disappear after the reading interval. Wait at least 50 seconds and ask again.
+3. Say “mute” to leave the field open and the microphone off. Click the microphone to resume. Press Option-A while a partial phrase is visible. Confirm the panel closes and the partial phrase never executes.
+4. Press Option-A to start again, then hover and click ×. Verify that both the input and listening indicator disappear.
 
 ## UI Controls
 
 - Start/Stop: toggles server (green dot = running, red dot = stopped)
 - Rotate Token: generates new auth token
-- Copy token: copies to clipboard
-- Cursor Overlay toggle: shows red ring at cursor position in screenshots
-- Install Skills: syncs skill files to Claude Code and Codex directories
+- Copy main token copies a hidden credential for 60 seconds and preserves newer clipboard contents
+- Client access creates revocable tokens for individual clients. A Text-only client can inspect and read eligible windows while clicks and image capture are denied
+- Copy Debug URL creates a separate five-minute viewer link
+- Show agent cursor controls desktop visibility. Requests still default to virtual input when the overlay is hidden.
+- Install Skills: syncs the Claude Code, Codex and shared skill files
 - Gear menu: Restart App, Reset Permissions, Open Privacy Settings
 - Quit: terminates the app
 

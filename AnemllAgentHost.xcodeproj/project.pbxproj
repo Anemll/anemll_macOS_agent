@@ -7,45 +7,163 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		0D47F61BB016DE5D4D070BA5 /* ScreenCaptureBackend.swift in Sources */ = {isa = PBXBuildFile; fileRef = 07E7CD1FC5102FB1671FD2CD /* ScreenCaptureBackend.swift */; };
+		0F06CDFC232DE570431FC408 /* VoiceControl.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0A668A933347E5FB77515EFC /* VoiceControl.swift */; };
+		0F37E4D112D361053C3E38C8 /* WindowBinding.swift in Sources */ = {isa = PBXBuildFile; fileRef = 81F2557F958018490664DDD2 /* WindowBinding.swift */; };
+		11B993E534A287D6C6416907 /* VoiceLabelsCoreAI.swift in Sources */ = {isa = PBXBuildFile; fileRef = 90FA378DE85D2D9B1A07E07B /* VoiceLabelsCoreAI.swift */; };
 		247598DA69F0CBEF967008C0 /* ScreenAndInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = 03A6E13B3FCD4ADE418E6088 /* ScreenAndInput.swift */; };
+		2C136E3BA57CCA91F94D9F8D /* VoiceModelPaths.swift in Sources */ = {isa = PBXBuildFile; fileRef = 582BEB27FAFD47D5D9D7927B /* VoiceModelPaths.swift */; };
+		315131EA9AE6A7E0F4D10500 /* CommandPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4573BB17157986EEFCE8ABA0 /* CommandPanel.swift */; };
+		32F8B08E1E458F8A6D6EE624 /* AutomationInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = 66A903CA0B2F5114CB336B10 /* AutomationInput.swift */; };
 		4603C48762705FBCD65566D3 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 55C4F05153B97E1E2788549E /* ContentView.swift */; };
+		4825944E6733C0CA5B8EA26F /* VoiceJeffCoreAI.swift in Sources */ = {isa = PBXBuildFile; fileRef = 62EFA44D4EEB030CAA32C10E /* VoiceJeffCoreAI.swift */; };
+		493C76D27C13D960FBE9E8BE /* VoiceVisibility.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC6330B4A154C6E4D178D71A /* VoiceVisibility.swift */; };
+		56C0588D4DB9ADC021BACB20 /* VoiceGemmaVisionCoreAI.swift in Sources */ = {isa = PBXBuildFile; fileRef = 428E247D802B583259948A64 /* VoiceGemmaVisionCoreAI.swift */; };
+		6168E0B566D11D00083BD51C /* CoreAIBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 875F60CA2F5BF7734D0B469F /* CoreAIBridge.swift */; };
+		678291465A62970F63FB4672 /* VoiceActions.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B97F50B1C8DEA45C1FDF172 /* VoiceActions.swift */; };
+		70480D0FEBFF1802B89C8AEC /* AgentPointer.swift in Sources */ = {isa = PBXBuildFile; fileRef = B39696D699575FB419DBA40B /* AgentPointer.swift */; };
 		710BCE35BB5B0BA1BD2662AD /* AnemllAgentHostApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7F2E2556D4C1CC6FA955D3BD /* AnemllAgentHostApp.swift */; };
+		7217ADDA2A26E9BFD55C082C /* ActionCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = A3B301A119041CA04E24FE96 /* ActionCoordinator.swift */; };
+		7FC9E19BA67D3EEE045FF362 /* SKILL.md in Resources */ = {isa = PBXBuildFile; fileRef = A3290B5DF9711C9BC05DCE8A /* SKILL.md */; };
+		8174DA697ACCFD8145E06644 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 3A940EB6A583095A6CCF202D /* Assets.xcassets */; };
+		868CEB1D177113D2DD517C90 /* DesktopWorldModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8965FCDAC0F576834C9795ED /* DesktopWorldModel.swift */; };
+		88E4D5D27CA0536D678B70F4 /* VoiceQwen.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9D3DAA34E7A39640540E165D /* VoiceQwen.swift */; };
+		8CF8AE74736899958366CAE6 /* VoiceDesktopDirectory.swift in Sources */ = {isa = PBXBuildFile; fileRef = AEC59571461902DAD3F5ADED /* VoiceDesktopDirectory.swift */; };
+		90344C582E606226636EC8FA /* VoicePlan.swift in Sources */ = {isa = PBXBuildFile; fileRef = D26AB1F81B728A2B67AF2E07 /* VoicePlan.swift */; };
+		905DD7BC6AD9E1DE66C780F7 /* VoiceWorldModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 898C27E7767F5505B4F3572C /* VoiceWorldModel.swift */; };
+		90AE940B8B3CA6E654738324 /* VoiceAgentLoop.swift in Sources */ = {isa = PBXBuildFile; fileRef = 05680A526C2ED6F7F5E3A6E1 /* VoiceAgentLoop.swift */; };
 		92809023BC55F38E192519B1 /* LocalHTTPServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = F5C6E5868F35D8DEBAEDC878 /* LocalHTTPServer.swift */; };
+		98286C852F7B02AFD18FD586 /* vision.c in Sources */ = {isa = PBXBuildFile; fileRef = AB93672B2675E1B049925E61 /* vision.c */; settings = {COMPILER_FLAGS = "-std=c17 -O3 -fno-math-errno"; }; };
+		9B385DFCAB6B11CCB41A9E86 /* VoiceModelManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = EEC0CA6A6D2F09F1CE9881BD /* VoiceModelManager.swift */; };
+		A1B2C3D4E5F60718293A4B5C /* AppUpdater.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1E2D3C4B5A69788796A5B4C /* AppUpdater.swift */; };
+		9B5C18174E0E46639B459B8D /* WindowObservationCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = FC9D4AE2C5F24E3FD34FBE85 /* WindowObservationCache.swift */; };
+		A1EAA28560DE2B80AEFB81B1 /* VoiceCommand.swift in Sources */ = {isa = PBXBuildFile; fileRef = 063A67F0F445A7DEE7218B2D /* VoiceCommand.swift */; };
+		A2643DC49EB6D28BCEC33FDD /* VoiceQwenAdvisor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 641A0F83DD4196693175C381 /* VoiceQwenAdvisor.swift */; };
 		A3EAE0F38AEBFFAE698E95CF /* CursorOverlay.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7F3716353126ADE867054BB4 /* CursorOverlay.swift */; };
-		ASSETS0001ANEMLL0001ASSET /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = ASSETS0002ANEMLL0002ASSET /* Assets.xcassets */; };
+		AA485B188039FC52842E7733 /* VoiceJeff.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9787ECA1AFEE3E0F34AA345 /* VoiceJeff.swift */; };
+		ADC30CED4C35D72945C319B2 /* ClientAccessView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 76F21307EE4D93F45D3304BE /* ClientAccessView.swift */; };
+		B0701F63157A648E9C178A94 /* PanelTabController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 07914B5D15F5B82972F562F7 /* PanelTabController.swift */; };
+		B498F0A3B8E5334AE407265E /* VoiceWhisperCoreAI.swift in Sources */ = {isa = PBXBuildFile; fileRef = 13B04B7C411B6DC6A7A9A397 /* VoiceWhisperCoreAI.swift */; };
+		C094469CBD288887F8225E8C /* gemma4_native.c in Sources */ = {isa = PBXBuildFile; fileRef = 4F5D5B3CEC51E56B6498A648 /* gemma4_native.c */; settings = {COMPILER_FLAGS = "-std=c17 -O3"; }; };
+		C21FC1C07E1B65812B9D8B26 /* DesktopContext.swift in Sources */ = {isa = PBXBuildFile; fileRef = 31E2FFF1D54D4957F51B979B /* DesktopContext.swift */; };
+		C3B698C1F9C1899587A718E6 /* CaptureImage.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED7EFA067A9A6FD19558187F /* CaptureImage.swift */; };
 		C4FB9F7DBE7AC3437CDE8D23 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 40BE2C844E335C663384FD7E /* AppDelegate.swift */; };
+		C8FB27ADAC13E7F0F2DB6F4F /* VoiceFusion.swift in Sources */ = {isa = PBXBuildFile; fileRef = EBCC21C569BD94C6E070C72E /* VoiceFusion.swift */; };
 		D3A2B527F8683E8642728ABC /* HostViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1BC717FE689D299D9C26335A /* HostViewModel.swift */; };
-		SKILL0001ANEMLL0001SKILL /* skills in Resources */ = {isa = PBXBuildFile; fileRef = SKILL0002ANEMLL0002SKILL /* skills */; };
+		D8FC6DCF12DA22B4AC61FDA0 /* VoiceEndpoint.swift in Sources */ = {isa = PBXBuildFile; fileRef = D818058CAA64C259350F9EB2 /* VoiceEndpoint.swift */; };
+		DCA72B04D3FEE11E3F1BF756 /* CoreAIRuntime.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7174CAE9FA71641BA156875A /* CoreAIRuntime.swift */; };
+		E2A1FBF5F61BF5886F1E3DAA /* PageContext.swift in Sources */ = {isa = PBXBuildFile; fileRef = 860E2C3C865460ED1E26BBD1 /* PageContext.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
 		03A6E13B3FCD4ADE418E6088 /* ScreenAndInput.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScreenAndInput.swift; sourceTree = "<group>"; };
+		05680A526C2ED6F7F5E3A6E1 /* VoiceAgentLoop.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceAgentLoop.swift; sourceTree = "<group>"; };
+		063A67F0F445A7DEE7218B2D /* VoiceCommand.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceCommand.swift; sourceTree = "<group>"; };
+		07914B5D15F5B82972F562F7 /* PanelTabController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PanelTabController.swift; sourceTree = "<group>"; };
+		07E7CD1FC5102FB1671FD2CD /* ScreenCaptureBackend.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScreenCaptureBackend.swift; sourceTree = "<group>"; };
+		0A668A933347E5FB77515EFC /* VoiceControl.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceControl.swift; sourceTree = "<group>"; };
+		13B04B7C411B6DC6A7A9A397 /* VoiceWhisperCoreAI.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceWhisperCoreAI.swift; sourceTree = "<group>"; };
 		1BC717FE689D299D9C26335A /* HostViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostViewModel.swift; sourceTree = "<group>"; };
+		2B97F50B1C8DEA45C1FDF172 /* VoiceActions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceActions.swift; sourceTree = "<group>"; };
+		31E2FFF1D54D4957F51B979B /* DesktopContext.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopContext.swift; sourceTree = "<group>"; };
+		3A940EB6A583095A6CCF202D /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		40BE2C844E335C663384FD7E /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
+		428E247D802B583259948A64 /* VoiceGemmaVisionCoreAI.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceGemmaVisionCoreAI.swift; sourceTree = "<group>"; };
+		4573BB17157986EEFCE8ABA0 /* CommandPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommandPanel.swift; sourceTree = "<group>"; };
+		4F5D5B3CEC51E56B6498A648 /* gemma4_native.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = gemma4_native.c; sourceTree = "<group>"; };
 		55C4F05153B97E1E2788549E /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
+		582BEB27FAFD47D5D9D7927B /* VoiceModelPaths.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceModelPaths.swift; sourceTree = "<group>"; };
+		62EFA44D4EEB030CAA32C10E /* VoiceJeffCoreAI.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceJeffCoreAI.swift; sourceTree = "<group>"; };
+		641A0F83DD4196693175C381 /* VoiceQwenAdvisor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceQwenAdvisor.swift; sourceTree = "<group>"; };
+		66A903CA0B2F5114CB336B10 /* AutomationInput.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AutomationInput.swift; sourceTree = "<group>"; };
 		6AE27F3CF6A4D351999C3BFF /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		7174CAE9FA71641BA156875A /* CoreAIRuntime.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoreAIRuntime.swift; sourceTree = "<group>"; };
+		76F21307EE4D93F45D3304BE /* ClientAccessView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClientAccessView.swift; sourceTree = "<group>"; };
 		7F2E2556D4C1CC6FA955D3BD /* AnemllAgentHostApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AnemllAgentHostApp.swift; sourceTree = "<group>"; };
 		7F3716353126ADE867054BB4 /* CursorOverlay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CursorOverlay.swift; sourceTree = "<group>"; };
-		ASSETS0002ANEMLL0002ASSET /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		81F2557F958018490664DDD2 /* WindowBinding.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WindowBinding.swift; sourceTree = "<group>"; };
+		83D35422EDB77C133FB82D25 /* Gemma4Native-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "Gemma4Native-Bridging-Header.h"; sourceTree = "<group>"; };
+		860E2C3C865460ED1E26BBD1 /* PageContext.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PageContext.swift; sourceTree = "<group>"; };
+		875F60CA2F5BF7734D0B469F /* CoreAIBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoreAIBridge.swift; sourceTree = "<group>"; };
+		8965FCDAC0F576834C9795ED /* DesktopWorldModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopWorldModel.swift; sourceTree = "<group>"; };
+		898C27E7767F5505B4F3572C /* VoiceWorldModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceWorldModel.swift; sourceTree = "<group>"; };
+		90FA378DE85D2D9B1A07E07B /* VoiceLabelsCoreAI.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceLabelsCoreAI.swift; sourceTree = "<group>"; };
+		9D3DAA34E7A39640540E165D /* VoiceQwen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceQwen.swift; sourceTree = "<group>"; };
+		A3290B5DF9711C9BC05DCE8A /* SKILL.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = SKILL.md; sourceTree = "<group>"; };
+		A3B301A119041CA04E24FE96 /* ActionCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ActionCoordinator.swift; sourceTree = "<group>"; };
+		AB93672B2675E1B049925E61 /* vision.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = vision.c; sourceTree = "<group>"; };
+		AEC59571461902DAD3F5ADED /* VoiceDesktopDirectory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceDesktopDirectory.swift; sourceTree = "<group>"; };
+		B39696D699575FB419DBA40B /* AgentPointer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentPointer.swift; sourceTree = "<group>"; };
+		BC6330B4A154C6E4D178D71A /* VoiceVisibility.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceVisibility.swift; sourceTree = "<group>"; };
+		D26AB1F81B728A2B67AF2E07 /* VoicePlan.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoicePlan.swift; sourceTree = "<group>"; };
+		D818058CAA64C259350F9EB2 /* VoiceEndpoint.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceEndpoint.swift; sourceTree = "<group>"; };
 		E10DB755905C0F7BA9EA1094 /* AnemllAgentHost.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = AnemllAgentHost.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		E9787ECA1AFEE3E0F34AA345 /* VoiceJeff.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceJeff.swift; sourceTree = "<group>"; };
+		EBCC21C569BD94C6E070C72E /* VoiceFusion.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceFusion.swift; sourceTree = "<group>"; };
+		ED7EFA067A9A6FD19558187F /* CaptureImage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CaptureImage.swift; sourceTree = "<group>"; };
+		EEC0CA6A6D2F09F1CE9881BD /* VoiceModelManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceModelManager.swift; sourceTree = "<group>"; };
+		F1E2D3C4B5A69788796A5B4C /* AppUpdater.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppUpdater.swift; sourceTree = "<group>"; };
 		F5C6E5868F35D8DEBAEDC878 /* LocalHTTPServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalHTTPServer.swift; sourceTree = "<group>"; };
-		SKILL0002ANEMLL0002SKILL /* skills */ = {isa = PBXFileReference; lastKnownFileType = folder; path = skills; sourceTree = "<group>"; };
+		FC9D4AE2C5F24E3FD34FBE85 /* WindowObservationCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WindowObservationCache.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
+		04ECC65CD2216CD83B566279 /* skills */ = {
+			isa = PBXGroup;
+			children = (
+				A3290B5DF9711C9BC05DCE8A /* SKILL.md */,
+			);
+			path = skills;
+			sourceTree = "<group>";
+		};
 		1212EBCC7B94927D2655B3FB /* AnemllAgentHost */ = {
 			isa = PBXGroup;
 			children = (
+				A3B301A119041CA04E24FE96 /* ActionCoordinator.swift */,
+				B39696D699575FB419DBA40B /* AgentPointer.swift */,
 				7F2E2556D4C1CC6FA955D3BD /* AnemllAgentHostApp.swift */,
 				40BE2C844E335C663384FD7E /* AppDelegate.swift */,
-				ASSETS0002ANEMLL0002ASSET /* Assets.xcassets */,
+				F1E2D3C4B5A69788796A5B4C /* AppUpdater.swift */,
+				3A940EB6A583095A6CCF202D /* Assets.xcassets */,
+				66A903CA0B2F5114CB336B10 /* AutomationInput.swift */,
+				ED7EFA067A9A6FD19558187F /* CaptureImage.swift */,
+				76F21307EE4D93F45D3304BE /* ClientAccessView.swift */,
+				4573BB17157986EEFCE8ABA0 /* CommandPanel.swift */,
 				55C4F05153B97E1E2788549E /* ContentView.swift */,
+				7174CAE9FA71641BA156875A /* CoreAIRuntime.swift */,
 				7F3716353126ADE867054BB4 /* CursorOverlay.swift */,
+				31E2FFF1D54D4957F51B979B /* DesktopContext.swift */,
+				8965FCDAC0F576834C9795ED /* DesktopWorldModel.swift */,
+				83D35422EDB77C133FB82D25 /* Gemma4Native-Bridging-Header.h */,
 				1BC717FE689D299D9C26335A /* HostViewModel.swift */,
 				6AE27F3CF6A4D351999C3BFF /* Info.plist */,
 				F5C6E5868F35D8DEBAEDC878 /* LocalHTTPServer.swift */,
+				860E2C3C865460ED1E26BBD1 /* PageContext.swift */,
+				07914B5D15F5B82972F562F7 /* PanelTabController.swift */,
 				03A6E13B3FCD4ADE418E6088 /* ScreenAndInput.swift */,
-				SKILL0002ANEMLL0002SKILL /* skills */,
+				07E7CD1FC5102FB1671FD2CD /* ScreenCaptureBackend.swift */,
+				2B97F50B1C8DEA45C1FDF172 /* VoiceActions.swift */,
+				05680A526C2ED6F7F5E3A6E1 /* VoiceAgentLoop.swift */,
+				063A67F0F445A7DEE7218B2D /* VoiceCommand.swift */,
+				0A668A933347E5FB77515EFC /* VoiceControl.swift */,
+				AEC59571461902DAD3F5ADED /* VoiceDesktopDirectory.swift */,
+				D818058CAA64C259350F9EB2 /* VoiceEndpoint.swift */,
+				EBCC21C569BD94C6E070C72E /* VoiceFusion.swift */,
+				428E247D802B583259948A64 /* VoiceGemmaVisionCoreAI.swift */,
+				E9787ECA1AFEE3E0F34AA345 /* VoiceJeff.swift */,
+				62EFA44D4EEB030CAA32C10E /* VoiceJeffCoreAI.swift */,
+				90FA378DE85D2D9B1A07E07B /* VoiceLabelsCoreAI.swift */,
+				EEC0CA6A6D2F09F1CE9881BD /* VoiceModelManager.swift */,
+				582BEB27FAFD47D5D9D7927B /* VoiceModelPaths.swift */,
+				D26AB1F81B728A2B67AF2E07 /* VoicePlan.swift */,
+				9D3DAA34E7A39640540E165D /* VoiceQwen.swift */,
+				641A0F83DD4196693175C381 /* VoiceQwenAdvisor.swift */,
+				BC6330B4A154C6E4D178D71A /* VoiceVisibility.swift */,
+				13B04B7C411B6DC6A7A9A397 /* VoiceWhisperCoreAI.swift */,
+				898C27E7767F5505B4F3572C /* VoiceWorldModel.swift */,
+				81F2557F958018490664DDD2 /* WindowBinding.swift */,
+				FC9D4AE2C5F24E3FD34FBE85 /* WindowObservationCache.swift */,
+				04ECC65CD2216CD83B566279 /* skills */,
 			);
 			path = AnemllAgentHost;
 			sourceTree = "<group>";
@@ -62,8 +180,29 @@
 			isa = PBXGroup;
 			children = (
 				1212EBCC7B94927D2655B3FB /* AnemllAgentHost */,
+				C25D1C030A274075389DE5BF /* GemmaE2B */,
+				C885F2B604EC252C6E7AE901 /* swift_bridge */,
 				148420374646EA42994D0BB5 /* Products */,
 			);
+			sourceTree = "<group>";
+		};
+		C25D1C030A274075389DE5BF /* GemmaE2B */ = {
+			isa = PBXGroup;
+			children = (
+				4F5D5B3CEC51E56B6498A648 /* gemma4_native.c */,
+				AB93672B2675E1B049925E61 /* vision.c */,
+			);
+			name = GemmaE2B;
+			path = "../anemll-forge-gemma-e2b/research/qwen4/ios_qwen4_verify/GemmaE2B";
+			sourceTree = "<group>";
+		};
+		C885F2B604EC252C6E7AE901 /* swift_bridge */ = {
+			isa = PBXGroup;
+			children = (
+				875F60CA2F5BF7734D0B469F /* CoreAIBridge.swift */,
+			);
+			name = swift_bridge;
+			path = "../anemll-forge-gemma-e2b/coreai/swift_bridge";
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -74,7 +213,8 @@
 			buildConfigurationList = 3E0FF5DBAD2B7D58D569B444 /* Build configuration list for PBXNativeTarget "AnemllAgentHost" */;
 			buildPhases = (
 				4AE859478B2D0ADBB8AC946A /* Sources */,
-				SKILL0003ANEMLL0003SKILL /* Resources */,
+				7CD002339DE56426F9F24337 /* Resources */,
+				77B2065B3FEF20B7D43BB4BF /* Embed Gemma inference worker */,
 			);
 			buildRules = (
 			);
@@ -120,29 +260,88 @@
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
-		SKILL0003ANEMLL0003SKILL /* Resources */ = {
+		7CD002339DE56426F9F24337 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				ASSETS0001ANEMLL0001ASSET /* Assets.xcassets in Resources */,
-				SKILL0001ANEMLL0001SKILL /* skills in Resources */,
+				8174DA697ACCFD8145E06644 /* Assets.xcassets in Resources */,
+				7FC9E19BA67D3EEE045FF362 /* SKILL.md in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		77B2065B3FEF20B7D43BB4BF /* Embed Gemma inference worker */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Embed Gemma inference worker";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "\"$SRCROOT/Gemma/build-worker.sh\" \"$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH\"\n";
+		};
+/* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
 		4AE859478B2D0ADBB8AC946A /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				7217ADDA2A26E9BFD55C082C /* ActionCoordinator.swift in Sources */,
+				70480D0FEBFF1802B89C8AEC /* AgentPointer.swift in Sources */,
 				710BCE35BB5B0BA1BD2662AD /* AnemllAgentHostApp.swift in Sources */,
 				C4FB9F7DBE7AC3437CDE8D23 /* AppDelegate.swift in Sources */,
+				A1B2C3D4E5F60718293A4B5C /* AppUpdater.swift in Sources */,
+				32F8B08E1E458F8A6D6EE624 /* AutomationInput.swift in Sources */,
+				C3B698C1F9C1899587A718E6 /* CaptureImage.swift in Sources */,
+				ADC30CED4C35D72945C319B2 /* ClientAccessView.swift in Sources */,
+				315131EA9AE6A7E0F4D10500 /* CommandPanel.swift in Sources */,
 				4603C48762705FBCD65566D3 /* ContentView.swift in Sources */,
+				6168E0B566D11D00083BD51C /* CoreAIBridge.swift in Sources */,
+				DCA72B04D3FEE11E3F1BF756 /* CoreAIRuntime.swift in Sources */,
 				A3EAE0F38AEBFFAE698E95CF /* CursorOverlay.swift in Sources */,
+				C21FC1C07E1B65812B9D8B26 /* DesktopContext.swift in Sources */,
+				868CEB1D177113D2DD517C90 /* DesktopWorldModel.swift in Sources */,
 				D3A2B527F8683E8642728ABC /* HostViewModel.swift in Sources */,
 				92809023BC55F38E192519B1 /* LocalHTTPServer.swift in Sources */,
+				E2A1FBF5F61BF5886F1E3DAA /* PageContext.swift in Sources */,
+				B0701F63157A648E9C178A94 /* PanelTabController.swift in Sources */,
 				247598DA69F0CBEF967008C0 /* ScreenAndInput.swift in Sources */,
+				0D47F61BB016DE5D4D070BA5 /* ScreenCaptureBackend.swift in Sources */,
+				678291465A62970F63FB4672 /* VoiceActions.swift in Sources */,
+				90AE940B8B3CA6E654738324 /* VoiceAgentLoop.swift in Sources */,
+				A1EAA28560DE2B80AEFB81B1 /* VoiceCommand.swift in Sources */,
+				0F06CDFC232DE570431FC408 /* VoiceControl.swift in Sources */,
+				8CF8AE74736899958366CAE6 /* VoiceDesktopDirectory.swift in Sources */,
+				D8FC6DCF12DA22B4AC61FDA0 /* VoiceEndpoint.swift in Sources */,
+				C8FB27ADAC13E7F0F2DB6F4F /* VoiceFusion.swift in Sources */,
+				56C0588D4DB9ADC021BACB20 /* VoiceGemmaVisionCoreAI.swift in Sources */,
+				AA485B188039FC52842E7733 /* VoiceJeff.swift in Sources */,
+				4825944E6733C0CA5B8EA26F /* VoiceJeffCoreAI.swift in Sources */,
+				11B993E534A287D6C6416907 /* VoiceLabelsCoreAI.swift in Sources */,
+				9B385DFCAB6B11CCB41A9E86 /* VoiceModelManager.swift in Sources */,
+				2C136E3BA57CCA91F94D9F8D /* VoiceModelPaths.swift in Sources */,
+				90344C582E606226636EC8FA /* VoicePlan.swift in Sources */,
+				88E4D5D27CA0536D678B70F4 /* VoiceQwen.swift in Sources */,
+				A2643DC49EB6D28BCEC33FDD /* VoiceQwenAdvisor.swift in Sources */,
+				493C76D27C13D960FBE9E8BE /* VoiceVisibility.swift in Sources */,
+				B498F0A3B8E5334AE407265E /* VoiceWhisperCoreAI.swift in Sources */,
+				905DD7BC6AD9E1DE66C780F7 /* VoiceWorldModel.swift in Sources */,
+				0F37E4D112D361053C3E38C8 /* WindowBinding.swift in Sources */,
+				9B5C18174E0E46639B459B8D /* WindowObservationCache.swift in Sources */,
+				C094469CBD288887F8225E8C /* gemma4_native.c in Sources */,
+				98286C852F7B02AFD18FD586 /* vision.c in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -153,42 +352,19 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
-				ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS = YES;
-				AUTOMATION_APPLE_EVENTS = NO;
-				"CODE_SIGN_IDENTITY[sdk=macosx*]" = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 40;
 				DEVELOPMENT_TEAM = ARRY5366Y3;
-				ENABLE_APP_SANDBOX = NO;
-				ENABLE_HARDENED_RUNTIME = YES;
-				ENABLE_INCOMING_NETWORK_CONNECTIONS = YES;
-				ENABLE_OUTGOING_NETWORK_CONNECTIONS = NO;
-				ENABLE_RESOURCE_ACCESS_AUDIO_INPUT = NO;
-				ENABLE_RESOURCE_ACCESS_BLUETOOTH = NO;
-				ENABLE_RESOURCE_ACCESS_CALENDARS = NO;
-				ENABLE_RESOURCE_ACCESS_CAMERA = NO;
-				ENABLE_RESOURCE_ACCESS_CONTACTS = NO;
-				ENABLE_RESOURCE_ACCESS_LOCATION = NO;
-				ENABLE_RESOURCE_ACCESS_PHOTO_LIBRARY = NO;
-				ENABLE_RESOURCE_ACCESS_PRINTING = NO;
-				ENABLE_RESOURCE_ACCESS_USB = NO;
 				INFOPLIST_FILE = AnemllAgentHost/Info.plist;
-				INFOPLIST_KEY_CFBundleDisplayName = "ANEMLL UI Agent";
-				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 0.1.9;
+				MARKETING_VERSION = 0.5.2;
 				PRODUCT_BUNDLE_IDENTIFIER = com.anemll.AnemllAgentHost;
-				RUNTIME_EXCEPTION_ALLOW_DYLD_ENVIRONMENT_VARIABLES = NO;
-				RUNTIME_EXCEPTION_ALLOW_JIT = NO;
-				RUNTIME_EXCEPTION_ALLOW_UNSIGNED_EXECUTABLE_MEMORY = NO;
-				RUNTIME_EXCEPTION_DEBUGGING_TOOL = NO;
-				RUNTIME_EXCEPTION_DISABLE_EXECUTABLE_PAGE_PROTECTION = NO;
-				RUNTIME_EXCEPTION_DISABLE_LIBRARY_VALIDATION = NO;
 				SDKROOT = macosx;
+				SWIFT_OBJC_BRIDGING_HEADER = "AnemllAgentHost/Gemma4Native-Bridging-Header.h";
 			};
 			name = Debug;
 		};
@@ -229,8 +405,11 @@
 				COPY_PHASE_STRIP = NO;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				ENABLE_APP_SANDBOX = NO;
+				ENABLE_HARDENED_RUNTIME = YES;
+				ENABLE_RESOURCE_ACCESS_AUDIO_INPUT = YES;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				GCC_C_LANGUAGE_STANDARD = gnu11;
 				GCC_DYNAMIC_NO_PIC = NO;
 				GCC_NO_COMMON_BLOCKS = YES;
@@ -246,7 +425,7 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				INFOPLIST_FILE = AnemllAgentHost/Info.plist;
-				MACOSX_DEPLOYMENT_TARGET = 13.0;
+				MACOSX_DEPLOYMENT_TARGET = 27.0;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
@@ -295,8 +474,11 @@
 				COPY_PHASE_STRIP = NO;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				ENABLE_APP_SANDBOX = NO;
+				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_RESOURCE_ACCESS_AUDIO_INPUT = YES;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				GCC_C_LANGUAGE_STANDARD = gnu11;
 				GCC_NO_COMMON_BLOCKS = YES;
 				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
@@ -306,7 +488,7 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				INFOPLIST_FILE = AnemllAgentHost/Info.plist;
-				MACOSX_DEPLOYMENT_TARGET = 13.0;
+				MACOSX_DEPLOYMENT_TARGET = 27.0;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				PRODUCT_NAME = AnemllAgentHost;
@@ -321,42 +503,19 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
-				ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS = YES;
-				AUTOMATION_APPLE_EVENTS = NO;
-				"CODE_SIGN_IDENTITY[sdk=macosx*]" = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 40;
 				DEVELOPMENT_TEAM = ARRY5366Y3;
-				ENABLE_APP_SANDBOX = NO;
-				ENABLE_HARDENED_RUNTIME = YES;
-				ENABLE_INCOMING_NETWORK_CONNECTIONS = YES;
-				ENABLE_OUTGOING_NETWORK_CONNECTIONS = NO;
-				ENABLE_RESOURCE_ACCESS_AUDIO_INPUT = NO;
-				ENABLE_RESOURCE_ACCESS_BLUETOOTH = NO;
-				ENABLE_RESOURCE_ACCESS_CALENDARS = NO;
-				ENABLE_RESOURCE_ACCESS_CAMERA = NO;
-				ENABLE_RESOURCE_ACCESS_CONTACTS = NO;
-				ENABLE_RESOURCE_ACCESS_LOCATION = NO;
-				ENABLE_RESOURCE_ACCESS_PHOTO_LIBRARY = NO;
-				ENABLE_RESOURCE_ACCESS_PRINTING = NO;
-				ENABLE_RESOURCE_ACCESS_USB = NO;
 				INFOPLIST_FILE = AnemllAgentHost/Info.plist;
-				INFOPLIST_KEY_CFBundleDisplayName = "ANEMLL UI Agent";
-				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 0.1.9;
+				MARKETING_VERSION = 0.5.2;
 				PRODUCT_BUNDLE_IDENTIFIER = com.anemll.AnemllAgentHost;
-				RUNTIME_EXCEPTION_ALLOW_DYLD_ENVIRONMENT_VARIABLES = NO;
-				RUNTIME_EXCEPTION_ALLOW_JIT = NO;
-				RUNTIME_EXCEPTION_ALLOW_UNSIGNED_EXECUTABLE_MEMORY = NO;
-				RUNTIME_EXCEPTION_DEBUGGING_TOOL = NO;
-				RUNTIME_EXCEPTION_DISABLE_EXECUTABLE_PAGE_PROTECTION = NO;
-				RUNTIME_EXCEPTION_DISABLE_LIBRARY_VALIDATION = NO;
 				SDKROOT = macosx;
+				SWIFT_OBJC_BRIDGING_HEADER = "AnemllAgentHost/Gemma4Native-Bridging-Header.h";
 			};
 			name = Release;
 		};

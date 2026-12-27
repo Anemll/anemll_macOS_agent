@@ -1,5 +1,7 @@
 # Claude Code/Codex Instructions
 
+> **ARCHITECTURAL MANDATE (2026-12-26):** For changes to `AnemllAgentHost` voice control, **STOP adding regex/phrase-specific routes** (`route.editor.local`, `route.browser.local`, verb regexes, syntax lectures). Voice control uses the **Agentic Tool-Calling Loop** (`VoiceAgentLoop.swift`). Read [AGENTS.md](AGENTS.md) and [docs/CC-agentic-loop.md](docs/CC-agentic-loop.md) before modifying any `Voice*.swift`, `PageContext.swift`, or `PanelTabController.swift` files.
+
 This document contains instructions for Claude Code agents to interact with the AnemllAgentHost UI automation server.
 
 ## Preconditions
@@ -20,7 +22,7 @@ The server also exposes an MCP JSON-RPC endpoint at:
 
 - `POST http://127.0.0.1:8765/mcp`
 
-Authentication is the same Bearer token (`Authorization: Bearer $ANEMLL_TOKEN`). If your MCP client can’t set headers, you can also use a query param: `http://127.0.0.1:8765/mcp?token=PASTE_TOKEN`.
+Use the `Authorization: Bearer $ANEMLL_TOKEN` header. In build 19, create a token for this client through **Client access…**. Query credentials are limited to legacy owner access for MCP and the debug viewer. Keep tokens out of chat and URLs.
 
 Quick check (list tools):
 
@@ -32,7 +34,9 @@ curl -s \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' | python3 -m json.tool
 ```
 
-Optional: Turn on "Show Cursor Overlay" in the menu app UI to draw a small red ring at the current cursor location. This makes the cursor visible in screenshots for alignment/debugging.
+The "Show agent cursor" switch controls the blue arrow. For an app control, prefer `/focus` with a specific window ID and offsets. Build 12 keeps the arrow inside the exposed part of that window and hides it when another window covers its tip. Reserve screen moves for the menu bar, pop-ups or desktop coordinates. `/mouse` confirms the stored position even when the arrow is hidden.
+
+Build 14 shows the window read indicator without changing the stored position. Check `overlay.state` in `/mouse` for visibility. The menu bar icon indicates activity while the target is covered. A verification capture immediately after scrolling preserves the scroll direction on the badge.
 
 ## Claude Code permissions (avoid repeated bash prompts)
 
@@ -47,7 +51,7 @@ Minimal allowlist (paste under `permissions.allow`):
   "Bash(curl -s -H \"Authorization: Bearer $ANEMLL_TOKEN\" \"$ANEMLL_HOST/health\")",
   "Bash(curl -s -H \"Authorization: Bearer $ANEMLL_TOKEN\" -X POST \"$ANEMLL_HOST/screenshot\"*)",
   "Bash(curl -s -H \"Authorization: Bearer $ANEMLL_TOKEN\" -H \"Content-Type: application/json\" -X POST \"$ANEMLL_HOST/click\" -d * )",
-  "Bash(curl -s -H \"Authorization: Bearer $ANEMLL_TOKEN\" -H \"Content-Type: application/json\" -X POST \"$ANEMLL_HOST/type\" -d * )",
+  "Bash(curl -s -H \"Authorization: Bearer $ANEMLL_TOKEN\" -H \"Content-Type: application/json\" -X POST \"$ANEMLL_HOST/set_text_window\" -d * )",
   "Bash(curl -s -H \"Authorization: Bearer $ANEMLL_TOKEN\" -H \"Content-Type: application/json\" -X POST \"$ANEMLL_HOST/move\" -d * )",
   "Bash(curl -s -H \"Authorization: Bearer $ANEMLL_TOKEN\" \"$ANEMLL_HOST/mouse\")",
   "Bash(curl -s -H \"Authorization: Bearer $ANEMLL_TOKEN\" \"$ANEMLL_HOST/windows\"*)",
@@ -72,9 +76,8 @@ If you prefer auto-allow when sandboxed, add this to your Claude settings and re
 export ANEMLL_HOST="http://127.0.0.1:8765"
 export ANEMLL_TOKEN="PASTE_TOKEN_FROM_MENU_APP"
 
-# sanity check
-echo "HOST=$ANEMLL_HOST"
-echo "TOKEN=[$ANEMLL_TOKEN]"
+# Check the target without printing the token.
+echo "$ANEMLL_HOST"
 ```
 
 ## 0) Verify you are on the right machine + server
@@ -97,10 +100,16 @@ curl -s \
 Expected:
 
 ```json
-{"ok":true,"version":"0.1.8"}
+{"ok":true,"version":"0.5.0","default_pointer":"agent","system_input_allowed":false}
 ```
 
-If you get `{"error":"unauthorized"}` then the token in the shell does not match the token shown in the app UI (or you are on the wrong Mac).
+Before input, verify `default_pointer` is `"agent"` and `system_input_allowed` is `false`. Stop if these fields are missing or differ. Older hosts can move the user's mouse.
+
+On `unauthorized`, verify the intended host and whether the token was revoked or rotated. With `scoped_access:true`, supply both `window_id` and `pid` for window operations. Stop on `scope_denied`. With `input_request_ids:true`, send a separate UUID as `request_id` for each action and retain it for any transport retry of that identical request.
+
+## Operate a covered window
+
+See [Agent pointer](README.md#agent-pointer) for the REST and MCP arguments. Use a verified `window_id` and optional `pid`. Choose the agent pointer for Accessibility actions while the user works in another app. Inspect the target again if an action is unavailable. Never retry with physical input automatically.
 
 ## 2) Take a screenshot
 
@@ -114,7 +123,7 @@ curl -s \
 ls -l /tmp/anemll_last.png
 ```
 
-By default, screenshots include a small red cursor ring. To disable it:
+Screenshots mark the virtual pointer in blue when available. Use `cursor: false` to hide the marker.
 
 ```sh
 curl -s \
@@ -137,8 +146,8 @@ curl -s \
 ```
 
 Notes:
-- Default coordinates are global screen points (origin bottom-left).
-- If you are using pixel coordinates from `/screenshot`, pass `"space":"image_pixels"` to convert from image pixels (origin top-left).
+- Global screen points use Quartz coordinates with a top-left origin on the main display.
+- Pass `"space":"image_pixels"` and the returned `screenshot_id` to act on the pixels of a specific screenshot, including crops and scaled images.
 
 Example using screenshot pixel coordinates:
 
@@ -147,20 +156,22 @@ curl -s \
   -H "Authorization: Bearer $ANEMLL_TOKEN" \
   -H "Content-Type: application/json" \
   -X POST "$ANEMLL_HOST/click" \
-  -d '{"x":1920,"y":1080,"space":"image_pixels"}'
+  -d '{"x":520,"y":300,"space":"image_pixels","screenshot_id":"REPLACE_WITH_SCREENSHOT_ID"}'
 ```
 
-## 4) Type text into the currently focused control
+## 4) Replace text in an accessible field
+
+Check the target window and field before replacing the full value. Secure fields and controls without writable values are unsupported.
 
 ```sh
 curl -s \
   -H "Authorization: Bearer $ANEMLL_TOKEN" \
   -H "Content-Type: application/json" \
-  -X POST "$ANEMLL_HOST/type" \
-  -d '{"text":"Hello from Claude Code"}'
+  -X POST "$ANEMLL_HOST/set_text_window" \
+  -d '{"window_id":123,"offset_x":160,"offset_y":80,"text":"Hello from Claude Code"}'
 ```
 
-## 5) Move mouse to coordinates (x,y)
+## 5) Move the agent cursor to screen coordinates
 
 ```sh
 curl -s \
@@ -180,7 +191,7 @@ curl -s \
   "$ANEMLL_HOST/mouse"
 ```
 
-The response includes screen-point coords and (when available) `image_x`/`image_y` in screenshot pixel space.
+The top-level coordinates describe the physical mouse. Read `agent.x` and `agent.y` for the independent cursor. Each includes `image_x` and `image_y` when the point maps into the screenshot.
 
 ---
 
@@ -296,14 +307,14 @@ curl -s \
 }
 ```
 
-**Important:** Use `trim_x` and `trim_y` to adjust click coordinates when image was cropped. For example, if you identify a button at pixel (500, 200) in the cropped image and `trim_x` was 784, the actual window coordinate is (500 + 784, 200) = (1284, 200).
+For manual window clicks on a crop, add `trim_x` and `trim_y` to get the original pixel position. Divide each axis by its original pixels-per-point ratio, using `original_w / bounds.w` and `original_h / bounds.h`. For scaled captures, multiply the output pixel position by `bounds.w / w` and `bounds.h / h` respectively. The OCR fields `click_x` and `click_y` already include the conversion.
 
 ### 9) Click inside a specific window
 
 Click at a position relative to a window's top-left corner. **No need to calculate global screen coordinates.**
 
 ```sh
-# Click center of window (default if no offset provided)
+# Press at the last position in this window or its center
 curl -s \
   -H "Authorization: Bearer $ANEMLL_TOKEN" \
   -H "Content-Type: application/json" \
@@ -325,13 +336,13 @@ curl -s \
   -d '{"app": "Safari", "offset_x": 100, "offset_y": 50}'
 ```
 
-**Coordinate conversion**: Window capture images are at 2x retina scale. To convert image pixel coordinates to window point offsets, divide by 2.
+For an image pixel, send the window’s `capture_id`, `window_id`, `space: "image_pixels"` and the pixel offsets. Use OCR click coordinates directly as window points.
 
-Example: If you see a button at pixel (326, 250) in the captured image, click at `offset_x: 163, offset_y: 125`.
+For an uncropped 2x image, if you see a button at pixel (326, 250) in the captured image, click at `offset_x: 163, offset_y: 125`.
 
 ### 10) Move cursor to position inside a window
 
-Move cursor without clicking. Useful for hover actions or preparing for drag operations.
+Position the blue arrow relative to a window. This does not send hover events, drag, or change the keyboard focus.
 
 ```sh
 # Move to center of window
@@ -380,7 +391,7 @@ curl -s \
 | Parameter | Default | Description |
 |-----------|---------|-------------|
 | `count` | 10 | Number of frames (max 100) |
-| `interval_ms` | 100 | Milliseconds between frames (min 10) |
+| `interval_ms` | 100 | Milliseconds between frames (10 to 60,000) |
 | `max_dimension` | 0 | Auto-resize frames (see capture options) |
 | `resize_mode` | "crop" | "crop" or "scale" |
 
@@ -394,8 +405,8 @@ curl -s \
   "duration_ms": 923,
   "fps": 9.75,
   "frames": [
-    {"frame": 0, "path": "/tmp/anemll_burst_0.png", "w": 1120, "h": 900, "ts": 1738000000000},
-    {"frame": 1, "path": "/tmp/anemll_burst_1.png", "w": 1120, "h": 900, "ts": 1738000000100},
+    {"frame": 0, "path": "/tmp/anemll_burst_<request-id>_0.png", "w": 1120, "h": 900, "ts": 1738000000000},
+    {"frame": 1, "path": "/tmp/anemll_burst_<request-id>_1.png", "w": 1120, "h": 900, "ts": 1738000000100},
     ...
   ]
 }
@@ -416,7 +427,7 @@ All window commands (`/capture`, `/click_window`, `/focus`) accept these identif
 
 You can combine filters for precision: `{"app": "Xcode", "title": "HostViewModel"}`
 
-Priority when multiple are provided: `window_id` > `pid` > `app` > `title`
+Agent input requires exactly one window matching all supplied filters. Prefer the exact `window_id` and `pid`.
 
 ---
 
@@ -510,7 +521,7 @@ lsof -nP -iTCP:8765 -sTCP:LISTEN
   - System Settings -> Privacy and Security -> Screen and System Audio Recording -> enable AnemllAgentHost
   - Quit and relaunch app
 
-**Click/type does not do anything:**
+**An Accessibility action fails**
 - Accessibility permission missing (or target app blocks automation).
 - Fix:
   - System Settings -> Privacy and Security -> Accessibility -> enable AnemllAgentHost
