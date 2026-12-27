@@ -9,6 +9,7 @@ import Combine
     private var commandPanel: CommandPanel!
     private var customAPIWindow: CustomAPISettingsWindow?
     private var modelManagerWindow: ModelManagerWindow?
+    private var aboutWindow: AboutWindow?
     private var cancellables = Set<AnyCancellable>()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -92,6 +93,14 @@ import Combine
                 self.modelManagerWindow = ModelManagerWindow(host: self.viewModel, voice: self.viewModel.voice)
             }
             self.modelManagerWindow?.present()
+        }
+        viewModel.voice.openAbout = { [weak self] in
+            guard let self else { return }
+            self.popover.performClose(nil)
+            if self.aboutWindow == nil {
+                self.aboutWindow = AboutWindow()
+            }
+            self.aboutWindow?.present()
         }
         ModelManager.shared.onModelsUpdated = { [weak self] in
             guard let self else { return }

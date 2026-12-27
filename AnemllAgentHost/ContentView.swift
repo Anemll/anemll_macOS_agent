@@ -272,17 +272,20 @@ struct ContentView: View {
 
     private var footerSection: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Button("Quit App") { NSApp.terminate(nil) }
+            HStack(spacing: 6) {
+                Button("Quit") { NSApp.terminate(nil) }
                     .controlSize(.small)
-                Button("Restart App") { vm.restartApp() }
+                Button("Restart") { vm.restartApp() }
                     .controlSize(.small)
-                Button(updater.isBusy ? "Checking…" : "Check Updates") {
+                Button(updater.isBusy ? "Checking…" : "Updates") {
                     Task { await updater.checkForUpdates(quiet: false) }
                 }
                 .controlSize(.small)
                 .disabled(updater.isBusy)
                 .help("Check Hugging Face for newer notarized builds and install directly")
+                Button("About") { vm.voice.openAbout?() }
+                    .controlSize(.small)
+                    .help("About Anemll Agent Host, links, and license agreement")
                 Spacer()
                 Button("Hide") { onHide?() }
                     .controlSize(.small)
@@ -693,6 +696,8 @@ private struct VoiceSection: View {
                     }
                     .disabled(AppUpdater.shared.isBusy)
                     Button("Microphone settings…") { openPrivacy("Microphone") }
+                    Divider()
+                    Button("About Anemll Agent Host…") { voice.openAbout?() }
                 } label: {
                     Label("Settings", systemImage: "slider.horizontal.3")
                         .font(.caption)
@@ -1175,4 +1180,138 @@ private struct PreviousCommandsView: View {
             }
         }
     }
+}
+
+// MARK: - About Window
+
+@MainActor
+final class AboutWindow: NSWindow {
+    init() {
+        super.init(
+            contentRect: NSRect(x: 0, y: 0, width: 470, height: 500),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        title = "About Anemll Agent Host"
+        isReleasedWhenClosed = false
+        level = .floating
+        center()
+        contentViewController = NSHostingController(rootView: AboutView(onClose: { [weak self] in
+            self?.close()
+        }))
+    }
+
+    func present() {
+        center()
+        NSApp.activate(ignoringOtherApps: true)
+        makeKeyAndOrderFront(nil)
+    }
+}
+
+private struct AboutView: View {
+    let onClose: () -> Void
+
+    private var appVersion: String {
+        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.5.2"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
+        return build.isEmpty ? "Version \(short)" : "Version \(short) (Build \(build))"
+    }
+
+    var body: some View {
+        VStack(spacing: 14) {
+            VStack(spacing: 6) {
+                Image(nsImage: NSApp.applicationIconImage)
+                    .resizable()
+                    .frame(width: 64, height: 64)
+                Text("Anemll Agent Host")
+                    .font(.title2.weight(.semibold))
+                Text(appVersion)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text("Local Apple Silicon Voice & Vision Desktop Agent")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.top, 4)
+
+            HStack(spacing: 8) {
+                aboutLinkButton("anemll.com", systemImage: "globe", url: "https://www.anemll.com")
+                aboutLinkButton("X · @anemll", systemImage: "at", url: "https://x.com/anemll")
+                aboutLinkButton("GitHub", systemImage: "chevron.left.forwardslash.chevron.right", url: "https://github.com/Anemll/anemll_macOS_agent")
+                aboutLinkButton("Models", systemImage: "cpu", url: "https://huggingface.co/anemll/anemll-agent-coreai")
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("License & Disclaimer")
+                        .font(.caption.weight(.semibold))
+                    Spacer()
+                    Button("Acknowledgments ↗") {
+                        if let url = URL(string: "https://huggingface.co/anemll/anemll-agent-coreai/blob/main/ACKNOWLEDGMENTS.md") {
+                            NSWorkspace.shared.open(url)
+                        }
+                    }
+                    .buttonStyle(.link)
+                    .font(.caption2)
+                }
+
+                ScrollView {
+                    Text(Self.licenseNotice)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(10)
+                }
+                .background(Color.secondary.opacity(0.08))
+                .cornerRadius(8)
+                .frame(maxHeight: 215)
+            }
+
+            HStack {
+                Text("© 2026 ANEMLL LLC · Apache License 2.0")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("Close") { onClose() }
+                    .keyboardShortcut(.defaultAction)
+                    .controlSize(.small)
+            }
+        }
+        .padding(18)
+        .frame(width: 470, height: 500)
+    }
+
+    private func aboutLinkButton(_ title: String, systemImage: String, url: String) -> some View {
+        Button {
+            if let dest = URL(string: url) {
+                NSWorkspace.shared.open(dest)
+            }
+        } label: {
+            Label(title, systemImage: systemImage)
+                .font(.caption.weight(.medium))
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+    }
+
+    private static let licenseNotice = """
+    Anemll macOS Agent Host
+    Copyright © 2026 ANEMLL LLC. Licensed under the Apache License, Version 2.0.
+
+    DISCLAIMER OF WARRANTY & LIMITATION OF LIABILITY ("AS IS"):
+    THIS SOFTWARE, INSTALLER, AND ALL ASSOCIATED MODEL WEIGHTS ARE PROVIDED STRICTLY "AS IS", WITHOUT WARRANTY, REPRESENTATION, GUARANTEE, OR PROMISE OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING WITHOUT LIMITATION ANY WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, ACCURACY, SAFETY, OR NON-INFRINGEMENT.
+
+    TO THE MAXIMUM EXTENT PERMITTED BY APPLICABLE LAW, IN NO EVENT SHALL ANEMLL LLC OR ITS CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING DATA LOSS, UNINTENDED DESKTOP ACTIONS, SYSTEM MALFUNCTION, OR COMMERCIAL LOSS) ARISING OUT OF OR IN CONNECTION WITH THE USE OF THIS SOFTWARE OR MODELS. YOU ASSUME ALL RISK AND SOLE RESPONSIBILITY FOR REVIEWING AND AUTHORIZING ALL ACTIONS.
+
+    THIRD-PARTY MODELS & ATTRIBUTIONS:
+    • OpenAI Whisper (MIT License)
+    • Google Gemma 4 E2B & EmbeddingGemma 2 (Gemma Terms of Use — Gemma is provided under and subject to the Gemma Terms of Use found at ai.google.dev/gemma/terms)
+    • Alibaba Qwen 35B-A3B (Apache License 2.0)
+    • MacPaw Research Screen2AX-Tree dataset (Apache License 2.0) — used to train Jeff macOS control-ranking adapters
+    • Google SentencePiece (Apache License 2.0)
+    """
 }

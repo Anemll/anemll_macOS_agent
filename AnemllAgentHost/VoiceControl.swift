@@ -390,6 +390,7 @@ final class VoiceControl: ObservableObject {
     @Published private(set) var hasCustomAPIKey: Bool = CustomAPIStore.hasAPIKey
     var openCustomAPISettings: (() -> Void)?
     var openModelManager: (() -> Void)?
+    var openAbout: (() -> Void)?
     private var monitor: Task<Void,Never>?
     private var healthRevision = 0
     #if COMMAND_PANEL_TESTS
