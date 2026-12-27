@@ -598,9 +598,9 @@ final class ManagedForgeSupervisor: ObservableObject {
             let parentDir = oldURL.deletingLastPathComponent()
             let fm = FileManager.default
             if oldURL.standardizedFileURL != sourceV026.standardizedFileURL,
-               fm.isWritableFile(atPath: parentDir.path) {
+               fm.isWritableFile(atPath: parentDir.path),
+               fm.isDeletableFile(atPath: oldURL.path) {
                 let staged = parentDir.appendingPathComponent(".AnemllForge-upgrade-\(UUID().uuidString).app", isDirectory: true)
-                let backup = parentDir.appendingPathComponent(".AnemllForge-backup-\(UUID().uuidString).app", isDirectory: true)
                 let copy = Process()
                 copy.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
                 copy.arguments = [sourceV026.path, staged.path]
@@ -609,12 +609,12 @@ final class ManagedForgeSupervisor: ObservableObject {
                 try? copy.run()
                 copy.waitUntilExit()
                 if copy.terminationStatus == 0 {
+                    var trashedURL: NSURL?
                     do {
                         if fm.fileExists(atPath: oldURL.path) {
-                            try fm.moveItem(at: oldURL, to: backup)
+                            try fm.trashItem(at: oldURL, resultingItemURL: &trashedURL)
                         }
                         try fm.moveItem(at: staged, to: oldURL)
-                        try? fm.removeItem(at: backup)
                         let unq = Process()
                         unq.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
                         unq.arguments = ["-dr", "com.apple.quarantine", oldURL.path]
@@ -624,13 +624,15 @@ final class ManagedForgeSupervisor: ObservableObject {
                         unq.waitUntilExit()
                         upgradeForgeNotice = "Upgraded \(oldURL.lastPathComponent) from v\(finding.version) to v\(srcInfo.version)."
                     } catch {
-                        if fm.fileExists(atPath: backup.path) { try? fm.moveItem(at: backup, to: oldURL) }
+                        if let trashed = trashedURL as URL?, fm.fileExists(atPath: trashed.path), !fm.fileExists(atPath: oldURL.path) {
+                            try? fm.moveItem(at: trashed, to: oldURL)
+                        }
                         try? fm.removeItem(at: staged)
                         upgradeForgeNotice = "Using bundled Forge v\(srcInfo.version). Remove old v\(finding.version) at \(oldURL.path) manually."
                     }
                 }
             } else {
-                upgradeForgeNotice = "Using bundled Forge v\(srcInfo.version). Please remove old v\(finding.version) from \(oldURL.lastPathComponent)."
+                upgradeForgeNotice = "Using bundled Forge v\(srcInfo.version). Please move old v\(finding.version) (\(oldURL.lastPathComponent)) to Trash."
             }
         }
         startBundledForgeAppServer(hardware: hardware)
