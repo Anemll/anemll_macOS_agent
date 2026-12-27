@@ -1,6 +1,8 @@
 # Computer Control with Gemma 4 E2B
 
-Version 0.5.0 (0) uses a floating command field, continuous on-device English voice sessions and short local answers. The native worker uses the 4K Core AI Tree8 decoder and SentencePiece tokenizer from Forge. It has no desktop controls, model server, Pi credentials or network client. The host validates app names and draft text against your original words. The field and voice controls work independently of the HTTP server.
+Agent Host runs Gemma 4 E2B and its vision encoder in the app using the [included native runtime](../AnemllAgentHost/Gemma4Native/). The [build instructions](#build) cover a standalone checkout. For current voice controls and planner settings, see the [Agent Host quick start](../README.md#quick-start).
+
+The following notes describe the original 0.5.0 command panel and its separate text worker.
 
 ## Qwen 35B test
 
@@ -48,35 +50,18 @@ For the tab interpreter Gemma receives the user's words and one flag indicating 
 
 ## Build
 
-The host uses Swift and Core AI for both native Whisper and Forge. Place the English speech bundle under `~/Library/Application Support/AnemllAgentHost/WhisperSmallEN`. The local worker requires no Python environment.
+Build the checked-in `AnemllAgentHost.xcodeproj` on an Apple silicon Mac with the macOS 27 SDK. The [main README](../README.md#building-from-source) has the command for a locally signed Release build. Xcode compiles the [Gemma 4 E2B runtime](../AnemllAgentHost/Gemma4Native/) into the host. Its Swift tokenizer reads the model’s `tokenizer.model` file.
 
-Use Apple silicon, macOS 27 and its Xcode SDK. Place the Forge E2B checkout next to this repository, or set the Xcode build setting `ANEMLL_FORGE_ROOT`. The checkout must contain the native Gemma sources in `research/qwen4/ios_qwen4_verify/GemmaE2B` and `coreai/swift_bridge/CoreAIBridge.swift`. Some experimental Forge checkouts have these files only in the working tree. The build reads those sources and the static SentencePiece dependency. It does not download anything or change Forge.
+On first launch, open **Setup & Models** and select **Download & Install**. The app verifies the [model files](https://huggingface.co/anemll/anemll-agent-coreai/tree/main/ForgeE2B) before Core AI prepares them for your Mac.
 
-If the dependency has not yet been built, prepare it explicitly using Forge's pinned build script. This step requires CMake and downloads the SentencePiece source.
-
-```sh
-forge=../anemll-forge-gemma-e2b/research/qwen4/ios_qwen4_verify/GemmaE2B
-mkdir -p "$forge/build/deps"
-bash "$forge/tokenizer.sh" "$forge/build/deps"
-```
-
-Use `ANEMLL_SENTENCEPIECE_DEPS` to point at an alternate dependencies folder. Build in Xcode or run the following from this repository.
-
-```sh
-xcodebuild -project AnemllAgentHost.xcodeproj -scheme AnemllAgentHost \
-  -configuration Debug -derivedDataPath build/CC \
-  -destination 'platform=macOS,arch=arm64' CC_GEMMA=YES build
-```
-
-The normal build automatically includes the worker when dependencies are available. `CC_GEMMA=YES` makes missing dependencies a build failure. `CC_GEMMA=NO` skips the worker. The worker has its own macOS 27 deployment target so the original desktop API can still build for older Macs.
-
-Weights stay outside the app. The default folder is `~/Library/Application Support/AnemllAgentHost/ForgeE2B`. The previous standalone export folder is supported if the new folder is missing. Set `FORGE_E2B_BUNDLE` before the first launch or choose the folder in the menu. It must contain `tree8.aimodel`, `drafter.aimodel`, `tokenizer.model` and the short bundle's lookup arrays. Cold compilation may take a minute or more. After retries for a Core AI nilError the worker requests one rebuild of the failing short-model cache entry. The worker exits after two idle minutes.
+A clean checkout may print `Skipping local Gemma worker`. This refers to the optional `AgentGemma` helper. The in-process runtime still builds. Only developers testing that separate helper need the external Forge E2B sources and C++ SentencePiece library. `CC_GEMMA=YES` makes the helper mandatory, while `CC_GEMMA=NO` skips it. Leave this setting unset for a standard build.
 
 ## Checks
 
 ```sh
 Tests/run-voice-checks.sh
-Tests/run-voice-checks.sh build/CC/Build/Products/Debug/AnemllAgentHost.app/Contents/Helpers/AgentGemma
+# Only for builds that include the optional AgentGemma helper
+Tests/run-voice-checks.sh build/CC/Build/Products/Release/AnemllAgentHost.app/Contents/Helpers/AgentGemma
 Tests/run-native-index-checks.sh
 Tests/run-native-panel-index-checks.sh build/CC/Build/Products/Debug/AnemllAgentHost.app
 Tests/run-panel-checks.sh

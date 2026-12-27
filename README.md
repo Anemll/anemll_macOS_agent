@@ -140,18 +140,26 @@ tail -n 60 -F "$HOME/Library/Logs/AnemllAgentHost/CC.log"
 
 ## Building from Source
 
-Requires **Apple silicon** and **Xcode** with the **macOS 27 SDK** (`CoreAI` framework). Follow the [native build instructions](Gemma/README.md#build) to prepare the sibling Forge E2B sources and SentencePiece dependency first.
+Use an **Apple silicon Mac** with **Xcode and the macOS 27 SDK**. This repository includes the [Gemma 4 E2B runtime](AnemllAgentHost/Gemma4Native/) and the Swift tokenizer. You can build Agent Host without a separate Forge checkout or model downloads.
+
+Open `AnemllAgentHost.xcodeproj` in Xcode or run this command from the repository root to sign the app for local testing.
+
+```sh
+xcodebuild -project AnemllAgentHost.xcodeproj \
+  -scheme AnemllAgentHost -configuration Release \
+  -destination 'platform=macOS,arch=arm64' -derivedDataPath build/CC \
+  CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= build
+```
+
+Open `build/CC/Build/Products/Release/AnemllAgentHost.app` and use **Setup & Models** to download the [Core AI models](https://huggingface.co/anemll/anemll-agent-coreai). If Xcode reports `Skipping local Gemma worker`, it skipped an [optional helper](Gemma/README.md#build). The app includes the in-process Gemma runtime.
 
 For local-only testing, omit the development flags `--qwen-test` and `--qwen-m6b`. They enable remote test servers, including for vision requests.
 
-```sh
-# Build Release app bundle
-xcodebuild -project AnemllAgentHost.xcodeproj \
-  -scheme AnemllAgentHost \
-  -configuration Release \
-  -derivedDataPath build/CC build
+### Packaging a release
 
-# Package a thin notarized DMG (embeds bundled AnemllForgeMac if present)
+To distribute a signed, notarized DMG, use your Developer ID and notary profile. The packaging script can bundle the Forge app for Qwen planning.
+
+```sh
 scripts/build-dmg.sh \
   --out build/AnemllAgentHost.dmg \
   --sign "Developer ID Application: <Your Team>" \
