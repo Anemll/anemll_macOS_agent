@@ -28,9 +28,15 @@ The project brings together several years of ANEMLL research on running models e
 ## Quick start
 
 1. Open the downloaded disk image, drag **AnemllAgentHost.app** into **Applications** and launch it. You can reopen **Setup & Models…** from the menu bar at any time.
-2. Follow the permission guide for **Screen Recording** to see the screen, **Accessibility** to operate controls and **Microphone** for voice input. If macOS asks for **System & App Protection Override**, review the requested access in System Settings.
+2. In **Permissions**, click **Grant Accessibility**. On macOS 27.3 or later, use **System & App Protection Override** to add Agent Host. Follow the [permission steps](#macos-permissions) for computer control, screen access and voice input.
 3. Review the model licenses and select **Download & Install**. The app downloads the Core AI pack from Hugging Face and verifies each file against its SHA-256 checksum.
 4. Choose a planner from the table below, set your shortcuts and select **Finish & Open Command Panel**.
+
+> **First launch on an M1 Mac**
+>
+> After the download, allow about **2–5 minutes** for the Core AI pack to compile models for the Apple Neural Engine (ANE). If you also start Forge locally, its first launch can take **4–8 minutes**. Leave the apps running while they finish. Later launches reuse the cache.
+>
+> The optional **Jeff** model was especially slow to compile on the M1 Neural Engine. Since build 72, Agent Host prefers the GPU for Jeff on M1 Macs.
 
 | What you want | Choose in setup | What runs where |
 |---|---|---|
@@ -38,6 +44,42 @@ The project brings together several years of ANEMLL research on running models e
 | Full multi-step control on your Mac | **ANEMLL Forge (Local or LAN)** | Choose the bundled server at `127.0.0.1:8081`. Select **Open Forge App** to download the separate Qwen4-35B-A3B IQ2_S weights. |
 | A planner on another Mac | **ANEMLL Forge (Local or LAN)** | Enter the address of a Forge server you trust on your network. |
 | Your own model endpoint | **Custom OpenAI-Compatible URL API** | Enter a local or hosted endpoint. The app stores API keys in macOS Keychain. |
+
+### macOS permissions
+
+Open **Setup & Models… → Permissions** and click **Grant Accessibility**. Open **System Settings → Privacy & Security**.
+
+**macOS 27.3 or later**
+
+1. Scroll down to **System & App Protection Override**.
+
+   <img src="docs/permissions/control-heading.png" alt="System &amp; App Protection Override in System Settings" width="488">
+
+2. Click **+** at the bottom left of the app list, even if the list is empty. Select **AnemllAgentHost** under **Recently Requested**. If it’s missing, use **Choose App…** to open the file picker. If the picker opens directly, you can skip the menu. Select **Applications → AnemllAgentHost.app** and click **Add**.
+
+   <img src="docs/permissions/add-control.png" alt="The plus button sits to the left of the minus button at the bottom of the list." width="488">
+
+3. [Choose how much access to grant](https://support.apple.com/en-us/149699).
+   - **Choose Apps** limits control to apps you select. Add each app you need and choose **Ask First** or **At Any Time** for each. Some desktop-wide commands may be unavailable.
+   - **Override System Protections** allows control of your entire Mac, including access to background windows and keystrokes. Choose this only if you trust Agent Host and need that access.
+
+**Is Allow dimmed?** For full control, scroll to the bottom of the warning and review every item. Click **OK** beside each one you accept. Once all items are acknowledged, click **Allow System & App Protection Override**. Authenticate and click **Modify Settings** if prompted.
+
+<img src="docs/permissions/control-granted.png" alt="Example of full control for AnemllAgentHost. Use the Info button on the right to review access." width="488">
+
+**macOS 27.0–27.2** — Open **Device Control and Data Access** and turn on **AnemllAgentHost**. If it’s missing, click **+** and select it in **Applications**. Earlier macOS releases call this setting **Accessibility**. The current Agent Host release requires macOS 27 or later.
+
+**Back in Permissions**
+
+- Click **Grant Screen Recording** so Agent Host can read the screen. In **Screen & System Audio Recording**, enable **AnemllAgentHost** for screen capture. Choose **Quit & Reopen** if prompted.
+
+  <img src="docs/permissions/recording.png" alt="Screen &amp; System Audio Recording enabled for AnemllAgentHost" width="488">
+
+- For voice commands, click **Grant Microphone** and allow access. If you previously declined, enable **AnemllAgentHost** in **Privacy & Security → Microphone**.
+
+  <img src="docs/permissions/microphone.png" alt="Microphone enabled for AnemllAgentHost" width="488">
+
+- Check for **Granted** beside each permission you enabled, then click **Next**.
 
 ### What stays on your Mac
 
