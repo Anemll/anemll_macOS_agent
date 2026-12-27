@@ -292,11 +292,25 @@ private final class JeffCoreAIEngine {
 
     var entry: String { "p\(TP)_\(man.pctxs[0] / 1024)k" }
 
-    func load(computeUnit: SpecializationOptions = SpecializationOptions(preferredComputeUnitKind: .neuralEngine)) async throws {
+    func load(computeUnit: SpecializationOptions = SpecializationOptions(
+        preferredComputeUnitKind: CoreAIHardware.isAppleM1Family ? .gpu : .neuralEngine
+    )) async throws {
+        let warmupToken = CoreAIWarmupMonitor.begin("Jeff")
+        defer { CoreAIWarmupMonitor.end(warmupToken) }
+        var activeUnit = computeUnit
         var pins: [String: JeffIOSpec] = [:]
         for spec in man.chunks {
+            let chunkStart = ContinuousClock.now
             let ch = Chunk(spec)
-            ch.model = try await AIModel(contentsOf: build.appendingPathComponent(spec.file), options: computeUnit)
+            ch.model = try await AIModel(contentsOf: build.appendingPathComponent(spec.file), options: activeUnit)
+            let chunkMs = CCTrace.milliseconds(since: chunkStart)
+            // If ANE compilation fails/stalls (>60 s for a single 4-layer chunk, e.g. older ANE
+            // generations where p256_2k fails ANECCompile after ~3 min), fall back to GPU for all
+            // remaining chunks instead of starving ANECompilerService for 15–20 minutes.
+            if activeUnit.preferredComputeUnitKind == .neuralEngine && chunkMs > 60_000 {
+                activeUnit = SpecializationOptions(preferredComputeUnitKind: .gpu)
+                CCTrace.event("jeff.ane_fallback_gpu", ["chunk_ms": chunkMs])
+            }
             guard let f = try ch.model.loadFunction(named: entry) else { throw JeffEngineError("\(spec.file): no function \(entry)") }
             ch.fn = JeffFn(f)
             let stateBases = ["conv", "rec", "pend"]
@@ -320,7 +334,7 @@ private final class JeffCoreAIEngine {
             let b = try JeffBuf(s.type, s.shape)
             if name == "x" { x = b } else { shared[name] = b }
         }
-        headModel = try await AIModel(contentsOf: build.appendingPathComponent(man.head.file), options: computeUnit)
+        headModel = try await AIModel(contentsOf: build.appendingPathComponent(man.head.file), options: activeUnit)
         let he = man.head.entry ?? "h1"
         guard let hf = try headModel.loadFunction(named: he) else { throw JeffEngineError("head: no function \(he)") }
         headFn = JeffFn(hf)

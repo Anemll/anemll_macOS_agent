@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import Carbon.HIToolbox
+import Combine
 
 /// User-configurable global wake-up shortcut for Voice / Command Panel.
 /// Backed by Carbon `RegisterEventHotKey` (zero event tap, zero keyboard logging).
@@ -450,6 +451,13 @@ final class VoiceControl: ObservableObject {
     private var panelOpen = false {
         didSet { if oldValue != panelOpen { monitorQwen() } }
     }
+    private var popoverOpen = false {
+        didSet { if oldValue != popoverOpen { monitorQwen() } }
+    }
+
+    func setPopoverOpen(_ open: Bool) {
+        popoverOpen = open
+    }
     // A session survives the short recognition tasks used for individual commands.
     // Only explicit microphone activation starts one. Typed submissions stay muted.
     private(set) var voiceSession = false
@@ -489,6 +497,7 @@ final class VoiceControl: ObservableObject {
     private let currentEditor: @MainActor () -> PiVoiceTarget?
     private var recent: [QuestionTurn] = []
     private var forgetQuestions: Task<Void,Never>?
+    private var warmupCancellable: AnyCancellable?
     private static let folderKey = "cc.gemmaFolder"
     private static let shortcutKey = "cc.hotkey"
     private static let shortcutCodeKey = "cc.hotkeyCode"
@@ -503,11 +512,22 @@ final class VoiceControl: ObservableObject {
 
     nonisolated private static func defaultWhisper() -> SpeechTranscribing? {
         #if canImport(CoreAI) && !COMMAND_PANEL_TESTS
-        if #available(macOS 27, *), let native = InProcessWhisper.available() {
+        if #available(macOS 27, *), let native = InProcessWhisper.shared {
             return native
         }
         #endif
         return SpeechWorker.Runtime.whisper().map(SpeechWorker.init)
+    }
+
+    private var localGemmaThinkingStatus: String {
+        #if canImport(CoreAI) && !COMMAND_PANEL_TESTS
+        if #available(macOS 27, *), let gemma = InProcessGemmaVision.shared, !gemma.isLoaded {
+            return CoreAIHardware.isAppleM1Family
+                ? "Compiling / loading Gemma E2B cache on Apple M1 (first run ~2 min — please wait)…"
+                : "Compiling / loading Gemma E2B cache (first run ~1 min)…"
+        }
+        #endif
+        return "Gemma is thinking locally…"
     }
 
     nonisolated private static func defaultLabelWorker() -> LabelIndexing? {
@@ -557,6 +577,14 @@ final class VoiceControl: ObservableObject {
         agentLoop.onTasksChanged = { [weak self] recent in
             self?.recentCommands = recent
         }
+        warmupCancellable = CoreAIWarmupMonitor.shared.$activeModel
+            .receive(on: RunLoop.main)
+            .sink { [weak self] active in
+                guard let self else { return }
+                if active == nil, self.status.hasPrefix("Compiling / loading Gemma") {
+                    self.status = "Gemma is thinking locally…"
+                }
+            }
     }
 
     /// Re-probes on-disk Core AI models after the Setup Wizard finishes downloading them,
@@ -869,8 +897,10 @@ final class VoiceControl: ObservableObject {
     private func monitorQwen() {
         monitor?.cancel()
         monitor = nil
-        updateAvailability(.checking)
-        guard qwenTest, panelOpen else { return }
+        let visible = panelOpen || popoverOpen
+        if !visible { return }
+        if qwenAvailability != .online { updateAvailability(.checking) }
+        guard qwenTest else { return }
         #if COMMAND_PANEL_TESTS
         guard let probe = testProbe else { return }  // offline tests never contact a server
         #else
@@ -880,7 +910,7 @@ final class VoiceControl: ObservableObject {
         monitor = Task { [weak self] in
             while !Task.isCancelled, let revision = self?.healthRevision {
                 let result = await probe(server)
-                guard !Task.isCancelled, let self, self.qwenTest, self.panelOpen, self.qwenServer == server else { return }
+                guard !Task.isCancelled, let self, self.qwenTest, (self.panelOpen || self.popoverOpen), self.qwenServer == server else { return }
                 if revision == self.healthRevision { self.updateAvailability(result) }
                 do { try await Task.sleep(for:.seconds(self.qwenAvailability.unavailable ? 5 : 15)) }
                 catch { return }
@@ -3256,7 +3286,7 @@ final class VoiceControl: ObservableObject {
                     var activeServer = qwenServer
                     var usedLocalGemma = !qwenOnline
                     if usedLocalGemma {
-                        status = "Gemma is thinking locally…"
+                        status = localGemmaThinkingStatus
                         if qwenTest { qwenStatus = "Local · Gemma E2B…" }
                     } else {
                         qwenStatus = previewOnly ? "Agentic · preview…" : "Agentic · \(qwenServer.rawValue)…"
@@ -3289,7 +3319,7 @@ final class VoiceControl: ObservableObject {
                         } else if localAgenticReady {
                             CCTrace.event("agent.fallback_gemma", ["from": backup.number])
                             usedLocalGemma = true
-                            status = "Gemma is thinking locally…"
+                            status = localGemmaThinkingStatus
                             qwenStatus = "Local · Gemma E2B…"
                             outcome = try await agentLoop.run(
                                 text, server: activeServer, runtime: runtime,

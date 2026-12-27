@@ -1,3 +1,4 @@
+import AppKit
 import CryptoKit
 import Darwin
 import Foundation
@@ -543,6 +544,97 @@ final class ManagedForgeSupervisor: ObservableObject {
     static let resumeAfterUpdateKey = "cc.resumeForgeAfterUpdate"
 
     @Published private(set) var externalPortOnline: Bool = false
+    @Published private(set) var isExternalCompiling: Bool = false
+    @Published private(set) var warmingSeconds: Int = 0
+    @Published private(set) var outdatedForge: VoiceModelPaths.OutdatedForgeFinding? = nil
+    @Published private(set) var upgradingOutdatedForge: Bool = false
+    @Published private(set) var upgradeForgeNotice: String? = nil
+
+    var isWarmingUp: Bool {
+        !isLocalServerActive && (isStarting || isExternalCompiling)
+    }
+
+    var warmingStatusLabel: String {
+        if warmingSeconds >= 5 {
+            return "Compiling cache / loading… (\(warmingSeconds)s)"
+        }
+        return "Compiling cache / loading…"
+    }
+
+    func refreshOutdatedForge() {
+        outdatedForge = VoiceModelPaths.detectOutdatedForge()
+    }
+
+    /// Stops any outdated pre-0.2.6 ANEMLL Forge, replaces it with our verified bundled v0.2.6
+    /// when writable (or launches bundled v0.2.6 directly), and starts the local :8081 server.
+    func upgradeOutdatedForgeToBundled(hardware: HardwareProfile = HardwareProfile.detect()) async {
+        guard !upgradingOutdatedForge else { return }
+        upgradingOutdatedForge = true
+        upgradeForgeNotice = nil
+        defer {
+            upgradingOutdatedForge = false
+            refreshOutdatedForge()
+        }
+
+        let finding = VoiceModelPaths.detectOutdatedForge()
+        // Terminate any running pre-0.2.6 Forge instances cleanly.
+        for app in runningForgeApps() {
+            if let url = app.bundleURL, let info = VoiceModelPaths.appBundleVersion(at: url),
+               !VoiceModelPaths.isForgeVersionSupported(info.version) {
+                app.terminate()
+            }
+        }
+        try? await Task.sleep(for: .milliseconds(500))
+
+        guard let sourceV026 = VoiceModelPaths.resolveForgeAppBundle(),
+              let srcInfo = VoiceModelPaths.appBundleVersion(at: sourceV026),
+              VoiceModelPaths.isForgeVersionSupported(srcInfo.version) else {
+            await AppUpdater.shared.reinstallOrUpdateForge()
+            return
+        }
+
+        if let finding {
+            let oldURL = URL(fileURLWithPath: finding.path, isDirectory: true)
+            let parentDir = oldURL.deletingLastPathComponent()
+            let fm = FileManager.default
+            if oldURL.standardizedFileURL != sourceV026.standardizedFileURL,
+               fm.isWritableFile(atPath: parentDir.path) {
+                let staged = parentDir.appendingPathComponent(".AnemllForge-upgrade-\(UUID().uuidString).app", isDirectory: true)
+                let backup = parentDir.appendingPathComponent(".AnemllForge-backup-\(UUID().uuidString).app", isDirectory: true)
+                let copy = Process()
+                copy.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+                copy.arguments = [sourceV026.path, staged.path]
+                copy.standardOutput = FileHandle.nullDevice
+                copy.standardError = FileHandle.nullDevice
+                try? copy.run()
+                copy.waitUntilExit()
+                if copy.terminationStatus == 0 {
+                    do {
+                        if fm.fileExists(atPath: oldURL.path) {
+                            try fm.moveItem(at: oldURL, to: backup)
+                        }
+                        try fm.moveItem(at: staged, to: oldURL)
+                        try? fm.removeItem(at: backup)
+                        let unq = Process()
+                        unq.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
+                        unq.arguments = ["-dr", "com.apple.quarantine", oldURL.path]
+                        unq.standardOutput = FileHandle.nullDevice
+                        unq.standardError = FileHandle.nullDevice
+                        try? unq.run()
+                        unq.waitUntilExit()
+                        upgradeForgeNotice = "Upgraded \(oldURL.lastPathComponent) from v\(finding.version) to v\(srcInfo.version)."
+                    } catch {
+                        if fm.fileExists(atPath: backup.path) { try? fm.moveItem(at: backup, to: oldURL) }
+                        try? fm.removeItem(at: staged)
+                        upgradeForgeNotice = "Using bundled Forge v\(srcInfo.version). Remove old v\(finding.version) at \(oldURL.path) manually."
+                    }
+                }
+            } else {
+                upgradeForgeNotice = "Using bundled Forge v\(srcInfo.version). Please remove old v\(finding.version) from \(oldURL.lastPathComponent)."
+            }
+        }
+        startBundledForgeAppServer(hardware: hardware)
+    }
 
     var hasBundledForgeApp: Bool {
         VoiceModelPaths.resolveForgeAppBundle() != nil
@@ -557,29 +649,113 @@ final class ManagedForgeSupervisor: ObservableObject {
         return false
     }
 
-    /// Probes `127.0.0.1:<port>` (`/v1/models` or `/health`) to detect whether a local Forge server
-    /// is already running (even if launched via Open Forge App or externally).
-    func probeLocalPort() async -> Bool {
-        let urls = [
-            URL(string: "http://127.0.0.1:\(port)/v1/models"),
-            URL(string: "http://127.0.0.1:\(port)/health"),
-        ].compactMap { $0 }
-        for url in urls {
-            var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 1.2)
-            if let (_, resp) = try? await URLSession.shared.data(for: req),
+    private enum LocalForgeProbe {
+        case ready
+        case loading
+        case offline
+    }
+
+    /// Queries `/health` first (which returns `{"status":"loading"}` while Forge compiles its
+    /// ANE/visual cache and `{"status":"ok"}` once ready), falling back to `/v1/models`.
+    private static func probeForgeEndpoint(port: Int) async -> LocalForgeProbe {
+        if let healthURL = URL(string: "http://127.0.0.1:\(port)/health") {
+            let req = URLRequest(url: healthURL, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 1.5)
+            if let (data, resp) = try? await URLSession.shared.data(for: req),
                let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) {
-                externalPortOnline = true
-                return true
+                if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let status = (obj["status"] as? String)?.lowercased() {
+                    if status == "loading" || status == "compiling" || status == "warming" || status == "starting" {
+                        return .loading
+                    }
+                    if status == "ok" || status == "ready" {
+                        return .ready
+                    }
+                }
+                return .ready
             }
         }
-        externalPortOnline = false
-        return false
+        if let modelsURL = URL(string: "http://127.0.0.1:\(port)/v1/models") {
+            let req = URLRequest(url: modelsURL, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 1.5)
+            if let (data, resp) = try? await URLSession.shared.data(for: req),
+               let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) {
+                if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let list = obj["data"] as? [Any], !list.isEmpty {
+                    return .ready
+                }
+            }
+        }
+        return .offline
+    }
+
+    /// Probes `127.0.0.1:<port>` (`/health` and `/v1/models`) to detect whether a local Forge server
+    /// is ready, actively loading/compiling its ANE/visual cache, or offline.
+    func probeLocalPort() async -> Bool {
+        let probe = await Self.probeForgeEndpoint(port: port)
+        switch probe {
+        case .ready:
+            externalPortOnline = true
+            isExternalCompiling = false
+            warmingSeconds = 0
+            return true
+        case .loading:
+            externalPortOnline = false
+            if process == nil {
+                isExternalCompiling = true
+                pollExternalHealth()
+            }
+            return false
+        case .offline:
+            externalPortOnline = false
+            let forgeAlive = !runningSupportedForgeApps().isEmpty
+            if forgeAlive && process == nil {
+                isExternalCompiling = true
+                pollExternalHealth()
+            } else if !forgeAlive {
+                isExternalCompiling = false
+                if !isStarting { warmingSeconds = 0 }
+            }
+            return false
+        }
+    }
+
+    /// Returns any currently running `AnemllForgeMac` (`com.anemll.forge`) apps.
+    private func runningForgeApps() -> [NSRunningApplication] {
+        NSWorkspace.shared.runningApplications.filter { app in
+            !app.isTerminated && (
+                app.bundleIdentifier?.lowercased() == "com.anemll.forge" ||
+                app.executableURL?.lastPathComponent == "AnemllForgeMac"
+            )
+        }
+    }
+
+    private func runningSupportedForgeApps() -> [NSRunningApplication] {
+        runningForgeApps().filter { app in
+            guard let url = app.bundleURL, let info = VoiceModelPaths.appBundleVersion(at: url) else {
+                return true
+            }
+            return VoiceModelPaths.isForgeVersionSupported(info.version)
+        }
     }
 
     /// Starts the bundled/installed `AnemllForgeMac` directly in `-server` mode on loopback port 8081.
+    /// Never spawns a second competing copy if an `AnemllForgeMac` instance is already running.
     func startBundledForgeAppServer(hardware: HardwareProfile = HardwareProfile.detect()) {
         UserDefaults.standard.set(true, forKey: Self.autoStartKey)
         guard process == nil else { return }
+        let existing = runningSupportedForgeApps()
+        if !existing.isEmpty {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let up = await self.probeLocalPort()
+                if !up && !self.isExternalCompiling {
+                    // Existing GUI Forge instance is open but its server isn't listening or compiling;
+                    // bring it forward rather than spawning a duplicate copy that fights over RAM/port.
+                    existing.first?.unhide()
+                    existing.first?.activate(options: [.activateAllWindows])
+                }
+            }
+            return
+        }
         guard let appURL = VoiceModelPaths.resolveForgeAppBundle() else {
             state = .unavailable("ANEMLL Forge not found")
             return
@@ -621,21 +797,50 @@ final class ManagedForgeSupervisor: ObservableObject {
         }
     }
 
-    /// Opens the bundled/installed `AnemllForgeMac 0.2.6` UI with server mode enabled on port 8081
-    /// so first-time users can download the qualified Qwen4-35B-A3B IQ2_S weights with chip-matched ANE chunks.
+    /// Opens the bundled/installed `AnemllForgeMac 0.2.6` UI while enforcing a single instance:
+    /// 1) If a GUI `AnemllForgeMac` is already running, unhide & activate it (never spawns a duplicate).
+    /// 2) If only our headless `-server` subprocess is running, stop it cleanly first so `:8081`
+    ///    and RAM are freed, then open one GUI instance with server mode enabled.
+    /// 3) Otherwise launch a single GUI instance (without `-n`).
     func openBundledForgeAppUI(hardware: HardwareProfile = HardwareProfile.detect()) -> Bool {
+        let managedPID = process?.processIdentifier
+        let existingGUI = runningSupportedForgeApps().filter { $0.processIdentifier != managedPID }
+        if let guiApp = existingGUI.first {
+            guiApp.unhide()
+            guiApp.activate(options: [.activateAllWindows])
+            return true
+        }
         guard let appURL = VoiceModelPaths.resolveForgeAppBundle() else { return false }
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        proc.arguments = ["-n", appURL.path, "--args"] + Self.forgeAppServerArguments(
+        let launchArgs = [appURL.path, "--args"] + Self.forgeAppServerArguments(
             port: port,
             physicalRAMGB: hardware.physicalRAMGB,
             headlessServer: false
         )
+        if managedPID != nil {
+            // Hand off cleanly from headless `-server` to single GUI instance with server mode on.
+            stop(userRequested: false)
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(350))
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+                proc.arguments = launchArgs
+                proc.standardOutput = FileHandle.nullDevice
+                proc.standardError = FileHandle.nullDevice
+                try? proc.run()
+                self?.isExternalCompiling = true
+                self?.pollExternalHealth()
+            }
+            return true
+        }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        proc.arguments = launchArgs
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
         do {
             try proc.run()
+            isExternalCompiling = true
+            pollExternalHealth()
             return true
         } catch {
             return false
@@ -711,14 +916,16 @@ final class ManagedForgeSupervisor: ObservableObject {
         idleTask?.cancel()
         idleTask = nil
         state = .stopped
-        let wasExternalOnline = externalPortOnline
+        let wasExternalActive = externalPortOnline || isExternalCompiling
         externalPortOnline = false
+        isExternalCompiling = false
+        warmingSeconds = 0
         if let proc = process {
             process = nil
             if proc.isRunning {
                 proc.terminate()
             }
-        } else if userRequested && wasExternalOnline {
+        } else if userRequested && wasExternalActive {
             // Stop an externally-opened local AnemllForgeMac instance on user request.
             let killProc = Process()
             killProc.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
@@ -732,29 +939,80 @@ final class ManagedForgeSupervisor: ObservableObject {
 
     private func pollHealth(pid: Int32) {
         healthTask?.cancel()
-        let urls = [
-            URL(string: "http://127.0.0.1:\(port)/v1/models"),
-            URL(string: "http://127.0.0.1:\(port)/health"),
-        ].compactMap { $0 }
-        guard !urls.isEmpty else { return }
+        warmingSeconds = 0
+        let targetPort = port
         healthTask = Task { [weak self] in
-            for _ in 0..<60 {
+            let started = ContinuousClock.now
+            // First-run ANE/visual pyramid cache compilation can take 1–5+ minutes on cold caches.
+            for _ in 0..<600 {
                 if Task.isCancelled { return }
-                for url in urls {
-                    var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 1.5)
-                    if let (_, resp) = try? await URLSession.shared.data(for: req),
-                       let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) {
-                        await MainActor.run {
-                            guard let self, self.process?.processIdentifier == pid else { return }
-                            self.externalPortOnline = true
-                            self.state = .running(pid: pid)
-                            self.touchActivity()
-                            CCTrace.event("forge.managed_ready", ["pid": Int(pid)])
-                        }
-                        return
+                let stillRunning = await MainActor.run { self?.process?.processIdentifier == pid && (self?.process?.isRunning ?? false) }
+                if !stillRunning { return }
+                let probe = await Self.probeForgeEndpoint(port: targetPort)
+                if probe == .ready {
+                    await MainActor.run {
+                        guard let self, self.process?.processIdentifier == pid else { return }
+                        self.externalPortOnline = true
+                        self.isExternalCompiling = false
+                        self.warmingSeconds = 0
+                        self.state = .running(pid: pid)
+                        self.touchActivity()
+                        CCTrace.event("forge.managed_ready", ["pid": Int(pid)])
+                    }
+                    return
+                }
+                let elapsed = Int((ContinuousClock.now - started).components.seconds)
+                await MainActor.run {
+                    if self?.process?.processIdentifier == pid {
+                        self?.warmingSeconds = elapsed
                     }
                 }
-                try? await Task.sleep(for: .milliseconds(500))
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
+    }
+
+    /// Background watcher while an external/GUI `AnemllForgeMac` process is alive and compiling
+    /// its ANE/visual cache before `:8081/health` reports `"status": "ok"` (up to 10 minutes).
+    private func pollExternalHealth() {
+        guard process == nil else { return }
+        if healthTask != nil && isExternalCompiling { return }
+        healthTask?.cancel()
+        warmingSeconds = 0
+        let targetPort = port
+        healthTask = Task { [weak self] in
+            let started = ContinuousClock.now
+            for _ in 0..<300 {
+                if Task.isCancelled { return }
+                let probe = await Self.probeForgeEndpoint(port: targetPort)
+                if probe == .ready {
+                    await MainActor.run {
+                        guard let self else { return }
+                        self.externalPortOnline = true
+                        self.isExternalCompiling = false
+                        self.warmingSeconds = 0
+                        self.healthTask = nil
+                    }
+                    return
+                }
+                let elapsed = Int((ContinuousClock.now - started).components.seconds)
+                let stillAlive = await MainActor.run { () -> Bool in
+                    guard let self else { return false }
+                    if self.runningSupportedForgeApps().isEmpty && probe == .offline {
+                        self.isExternalCompiling = false
+                        self.warmingSeconds = 0
+                        self.healthTask = nil
+                        return false
+                    }
+                    self.warmingSeconds = elapsed
+                    return true
+                }
+                if !stillAlive { return }
+                try? await Task.sleep(for: .seconds(2))
+            }
+            await MainActor.run {
+                self?.isExternalCompiling = false
+                self?.healthTask = nil
             }
         }
     }

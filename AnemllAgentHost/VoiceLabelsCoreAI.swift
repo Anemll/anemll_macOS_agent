@@ -487,11 +487,15 @@ final class InProcessLabels: LabelIndexing, @unchecked Sendable {
 
     func warm() {
         Task.detached(priority: .utility) { [self] in
-            await gate.acquire()
-            defer { gate.release() }
-            _ = try? await ensureLoadedLocked()
-            scheduleIdleUnload()
+            await warmAndWait()
         }
+    }
+
+    func warmAndWait() async {
+        await gate.acquire()
+        defer { gate.release() }
+        _ = try? await ensureLoadedLocked()
+        scheduleIdleUnload()
     }
 
     func unload() {
@@ -621,6 +625,8 @@ final class InProcessLabels: LabelIndexing, @unchecked Sendable {
 
     private func ensureLoadedLocked() async throws -> LabelsCoreAIEngine {
         if let existing = stateLock.withLock({ engine }) { return existing }
+        let warmupToken = CoreAIWarmupMonitor.begin("EmbeddingGemma 2")
+        defer { CoreAIWarmupMonitor.end(warmupToken) }
         let start = ContinuousClock.now
         let created = try await LabelsCoreAIEngine(root: root, cache: vectorCache)
         _ = try await created.embed("warm", role: .query)

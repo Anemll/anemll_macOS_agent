@@ -410,11 +410,26 @@ private final class WhisperCoreAIEngine: @unchecked Sendable {
 /// Serializes Core AI IOSurface access via `AsyncSerialGate` and unloads after 120 s idle.
 @available(macOS 27, *)
 final class InProcessWhisper: SpeechTranscribing, @unchecked Sendable {
+    private static let sharedLock = NSLock()
+    private static var cachedShared: InProcessWhisper?
+    static var shared: InProcessWhisper? {
+        sharedLock.withLock {
+            if let cachedShared { return cachedShared }
+            let loaded = InProcessWhisper.available()
+            cachedShared = loaded
+            return loaded
+        }
+    }
+
     private let root: URL
     private let gate = AsyncSerialGate()
     private let stateLock = NSLock()
     private var engine: WhisperCoreAIEngine?
     private var idleTask: Task<Void, Never>?
+
+    var isLoaded: Bool {
+        stateLock.withLock { engine != nil }
+    }
 
     static func defaultRoot() -> URL {
         VoiceModelPaths.resolveWhisperRoot()
@@ -433,11 +448,15 @@ final class InProcessWhisper: SpeechTranscribing, @unchecked Sendable {
 
     func warm() {
         Task.detached(priority: .utility) { [self] in
-            await gate.acquire()
-            defer { gate.release() }
-            _ = try? await ensureLoadedLocked()
-            scheduleIdleUnload()
+            await warmAndWait()
         }
+    }
+
+    func warmAndWait() async {
+        await gate.acquire()
+        defer { gate.release() }
+        _ = try? await ensureLoadedLocked()
+        scheduleIdleUnload()
     }
 
     func unload() {
@@ -471,6 +490,8 @@ final class InProcessWhisper: SpeechTranscribing, @unchecked Sendable {
 
     private func ensureLoadedLocked() async throws -> WhisperCoreAIEngine {
         if let existing = stateLock.withLock({ engine }) { return existing }
+        let warmupToken = CoreAIWarmupMonitor.begin("Whisper")
+        defer { CoreAIWarmupMonitor.end(warmupToken) }
         let start = ContinuousClock.now
         let created = try await WhisperCoreAIEngine(root: root)
         try await created.warmUp()

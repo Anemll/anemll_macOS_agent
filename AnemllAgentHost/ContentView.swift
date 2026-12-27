@@ -3,6 +3,7 @@ import AVFoundation
 import Carbon.HIToolbox
 import CoreGraphics
 import ApplicationServices
+import IOKit
 
 struct ContentView: View {
     @EnvironmentObject var vm: HostViewModel
@@ -11,6 +12,7 @@ struct ContentView: View {
     @State private var managingClients = false
     @State private var showingHistory = false
     @State private var showMCPBridge = false
+    @State private var secureInputHolder: String? = nil
     var onHide: (() -> Void)? = nil
 
     private var appVersion: String {
@@ -41,10 +43,41 @@ struct ContentView: View {
             .frame(width: 420)
         }
         .frame(width: 420, height: 540)
-        .onAppear { vm.refreshPermissions() }
+        .onAppear {
+            vm.refreshPermissions()
+            vm.voice.setPopoverOpen(true)
+            secureInputHolder = Self.detectSecureInputHolder()
+            modelManager.forgeSupervisor.refreshOutdatedForge()
+        }
+        .onDisappear {
+            vm.voice.setPopoverOpen(false)
+        }
         .onChange(of: vm.serverRunning) { running in
             if !running { managingClients = false }
         }
+    }
+
+    /// Detects if macOS Secure Event Input is currently locked (which blocks global hotkeys
+    /// like ⌥A / ⌥Z system-wide) and identifies the holding app when possible.
+    private static func detectSecureInputHolder() -> String? {
+        guard IsSecureEventInputEnabled() else { return nil }
+        let root = IORegistryGetRootEntry(kIOMainPortDefault)
+        defer { if root != 0 { IOObjectRelease(root) } }
+        if root != 0,
+           let cfVal = IORegistryEntryCreateCFProperty(root, "IOConsoleUsers" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue(),
+           let users = cfVal as? [[String: Any]] {
+            for user in users {
+                if let pidNum = user["kCGSSessionSecureInputPID"] as? NSNumber {
+                    let pid = pid_t(pidNum.intValue)
+                    if let app = NSRunningApplication(processIdentifier: pid),
+                       let name = app.localizedName, !name.isEmpty {
+                        return "\(name) (PID \(pid))"
+                    }
+                    return "PID \(pid)"
+                }
+            }
+        }
+        return "another app"
     }
 
     private var mainContentView: some View {
@@ -77,6 +110,68 @@ struct ContentView: View {
 
             if updater.isBannerVisible {
                 UpdateBannerView(updater: updater)
+            }
+
+            if let outdated = modelManager.forgeSupervisor.outdatedForge {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: "exclamationmark.octagon.fill")
+                            .foregroundStyle(.red)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Outdated ANEMLL Forge (v\(outdated.version)) — Update to v\(VoiceModelPaths.minimumRequiredForgeVersion) Strongly Recommended")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(.red)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Text("Pre-\(VoiceModelPaths.minimumRequiredForgeVersion) Forge lacks the fixed visual pyramid KV cache and will cause Vision & planning errors (\(URL(fileURLWithPath: outdated.path).lastPathComponent)\(outdated.isRunning ? " · currently running" : "")).")
+                                .font(.caption2)
+                                .foregroundStyle(.red.opacity(0.92))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    HStack(spacing: 8) {
+                        Button(modelManager.forgeSupervisor.upgradingOutdatedForge ? "Upgrading…" : "Upgrade Forge to v\(VoiceModelPaths.minimumRequiredForgeVersion)") {
+                            Task {
+                                await modelManager.forgeSupervisor.upgradeOutdatedForgeToBundled()
+                                vm.voice.connectLocalForge()
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.red)
+                        .controlSize(.mini)
+                        .disabled(modelManager.forgeSupervisor.upgradingOutdatedForge)
+                        Spacer()
+                    }
+                }
+                .padding(8)
+                .background(Color.red.opacity(0.14))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .strokeBorder(Color.red.opacity(0.65), lineWidth: 1)
+                )
+                .cornerRadius(6)
+            }
+
+            if let holder = secureInputHolder {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "lock.trianglebadge.exclamationmark.fill")
+                        .foregroundStyle(.orange)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Global shortcuts paused by macOS Secure Input")
+                            .font(.caption.weight(.semibold))
+                        Text("\(holder) is holding Secure Input, blocking ⌥A and ⌥Z system-wide. Finish any password prompt or relaunch \(holder.components(separatedBy: " (").first ?? "that app").")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 4)
+                    Button("Recheck") {
+                        secureInputHolder = Self.detectSecureInputHolder()
+                    }
+                    .controlSize(.mini)
+                }
+                .padding(8)
+                .background(Color.orange.opacity(0.12))
+                .cornerRadius(6)
             }
 
             if !modelManager.outdatedPackages.isEmpty || modelManager.isDownloadingAny {
@@ -492,6 +587,7 @@ struct StalePermissionHelpView: View {
 private struct VoiceSection: View {
     @ObservedObject var voice: VoiceControl
     @ObservedObject private var forge = ModelManager.shared.forgeSupervisor
+    @ObservedObject private var coreAIWarmup = CoreAIWarmupMonitor.shared
     var onOpenHistory: () -> Void = {}
     private enum HotkeyTarget { case toggle, pushToTalk }
     @State private var editingVocabulary = false
@@ -719,7 +815,13 @@ private struct VoiceSection: View {
                 Label("Whisper",systemImage:voice.hasWhisper ? "checkmark.circle.fill" : "exclamationmark.triangle")
                 Spacer()
                 if voice.qwenTest {
-                    if voice.qwenAvailability.unavailable {
+                    if voice.qwenServer == .m5 && forge.isWarmingUp {
+                        HStack(spacing: 4) {
+                            ProgressView().controlSize(.mini).scaleEffect(0.65)
+                            Text("Warming up Forge…")
+                                .foregroundStyle(.orange)
+                        }
+                    } else if voice.qwenAvailability.unavailable {
                         HStack(spacing: 4) {
                             Circle().fill(.red).frame(width: 6, height: 6)
                             Text("Disconnected · \(voice.qwenTitle)")
@@ -742,6 +844,12 @@ private struct VoiceSection: View {
                     .buttonStyle(.borderless)
                     .foregroundStyle(.orange)
                     .help("Local Forge is running on :8081 — click to connect Planner (LLM)")
+                } else if forge.isWarmingUp {
+                    HStack(spacing: 4) {
+                        ProgressView().controlSize(.mini).scaleEffect(0.65)
+                        Text("Forge compiling cache…")
+                            .foregroundStyle(.orange)
+                    }
                 } else {
                     HStack(spacing: 4) {
                         Circle().fill(.red).frame(width: 6, height: 6)
@@ -751,40 +859,90 @@ private struct VoiceSection: View {
                 }
             }
             .font(.caption2).foregroundStyle(.secondary)
-            if forge.hasBundledForgeApp {
-                let localLost = !forge.isLocalServerActive && !forge.isStarting && voice.qwenTest && voice.qwenServer == .m5
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(forge.isLocalServerActive ? Color.green : (forge.isStarting ? Color.orange : (localLost ? Color.red : Color.secondary.opacity(0.45))))
-                        .frame(width: 7, height: 7)
-                    Text("Local Forge v\(VoiceModelPaths.installedForgeVersionString()) (:8081)")
-                        .font(.caption2.weight(.medium))
-                    Text(forge.isLocalServerActive ? "Running" : (forge.isStarting ? "Starting…" : (localLost ? "Disconnected" : "Stopped")))
+            if let compileLabel = coreAIWarmup.statusLabel {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .scaleEffect(0.7)
+                            .frame(width: 10, height: 10)
+                        Text(compileLabel)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.orange)
+                        Spacer()
+                    }
+                    Text(CoreAIHardware.isAppleM1Family
+                         ? "Apple M1 detected: first-run Neural Engine cache compilation takes ~2–5 min. Please don't quit or restart — later starts are instant."
+                         : "First-run Apple Neural Engine cache compilation (~1 min). Later starts are instant.")
                         .font(.caption2)
-                        .foregroundStyle(forge.isLocalServerActive ? .green : (forge.isStarting ? .orange : (localLost ? .red : .secondary)))
-                    Spacer()
-                    if forge.isLocalServerActive || forge.isStarting {
-                        Button("Stop") {
-                            forge.stop(userRequested: true)
-                        }
-                        .controlSize(.mini)
-                    } else {
-                        Button("Start") {
-                            forge.startBundledForgeAppServer()
-                            voice.connectLocalForge()
-                        }
-                        .controlSize(.mini)
-                        .buttonStyle(.borderedProminent)
-                    }
-                    Button("Open Forge") {
-                        _ = forge.openBundledForgeAppUI()
-                    }
-                    .controlSize(.mini)
-                    .help("Open the ANEMLL Forge app window")
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 5)
-                .background(Color.secondary.opacity(0.08))
+                .background(Color.orange.opacity(0.10))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .strokeBorder(Color.orange.opacity(0.45), lineWidth: 0.75)
+                )
+                .cornerRadius(6)
+            }
+            if forge.hasBundledForgeApp {
+                let localWarming = forge.isWarmingUp
+                let localLost = !forge.isLocalServerActive && !localWarming && voice.qwenTest && voice.qwenServer == .m5
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        if localWarming {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .scaleEffect(0.7)
+                                .frame(width: 10, height: 10)
+                        } else {
+                            Circle()
+                                .fill(forge.isLocalServerActive ? Color.green : (localLost ? Color.red : Color.secondary.opacity(0.45)))
+                                .frame(width: 7, height: 7)
+                        }
+                        Text("Local Forge v\(VoiceModelPaths.installedForgeVersionString()) (:8081)")
+                            .font(.caption2.weight(.medium))
+                        Text(forge.isLocalServerActive ? "Running" : (localWarming ? forge.warmingStatusLabel : (localLost ? "Disconnected" : "Stopped")))
+                            .font(.caption2)
+                            .foregroundStyle(forge.isLocalServerActive ? .green : (localWarming ? .orange : (localLost ? .red : .secondary)))
+                        Spacer()
+                        if forge.isLocalServerActive || localWarming {
+                            Button("Stop") {
+                                forge.stop(userRequested: true)
+                            }
+                            .controlSize(.mini)
+                        } else {
+                            Button("Start") {
+                                forge.startBundledForgeAppServer()
+                                voice.connectLocalForge()
+                            }
+                            .controlSize(.mini)
+                            .buttonStyle(.borderedProminent)
+                        }
+                        Button("Open Forge") {
+                            _ = forge.openBundledForgeAppUI()
+                        }
+                        .controlSize(.mini)
+                        .help("Open the ANEMLL Forge app window")
+                    }
+                    if localWarming {
+                        Text(CoreAIHardware.isAppleM1Family
+                             ? "Apple M1 detected: first-run Forge & Vision cache compilation can take 4–8 min. Please keep Forge running without restarting — future starts take seconds."
+                             : "First run or update can take 1–3 min to compile the ANE & visual cache before :8081 is ready.")
+                            .font(.caption2)
+                            .foregroundStyle(.orange.opacity(0.9))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(localLost ? Color.red.opacity(0.10) : (localWarming ? Color.orange.opacity(0.10) : Color.secondary.opacity(0.08)))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .strokeBorder(localLost ? Color.red.opacity(0.45) : (localWarming ? Color.orange.opacity(0.45) : Color.clear), lineWidth: 0.75)
+                )
                 .cornerRadius(6)
             }
             Text(voice.status).font(.caption).lineLimit(3).fixedSize(horizontal:false,vertical:true)

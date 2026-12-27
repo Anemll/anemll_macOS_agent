@@ -1,3 +1,6 @@
+#if canImport(AppKit)
+import AppKit
+#endif
 import Foundation
 
 /// Unified on-disk model path resolver for all Core AI models and Managed ANEMLL Forge.
@@ -193,6 +196,58 @@ enum VoiceModelPaths {
             URL(fileURLWithPath: "/Applications/AnemllForgeMac.app", isDirectory: true),
         ]
         return fallbacks.first(where: isValid)
+    }
+
+    static let minimumRequiredForgeVersion = "0.2.6"
+
+    struct OutdatedForgeFinding: Equatable, Sendable {
+        let version: String
+        let path: String
+        let isRunning: Bool
+    }
+
+    static func isForgeVersionSupported(_ version: String) -> Bool {
+        compareVersions((version, 0), (minimumRequiredForgeVersion, 0)) >= 0
+    }
+
+    /// Detects any running or installed pre-0.2.6 `AnemllForgeMac` / `AnemllForge` app
+    /// (which lacks the fixed visual pyramid KV cache and causes Vision/planning errors).
+    static func detectOutdatedForge(fm: FileManager = .default) -> OutdatedForgeFinding? {
+        #if canImport(AppKit)
+        // 1) Check currently running Forge processes first (highest priority).
+        for app in NSWorkspace.shared.runningApplications where !app.isTerminated {
+            let bid = app.bundleIdentifier?.lowercased() ?? ""
+            let exe = app.executableURL?.lastPathComponent.lowercased() ?? ""
+            guard bid == "com.anemll.forge" || exe.contains("anemllforge") else { continue }
+            if let bundleURL = app.bundleURL, let info = appBundleVersion(at: bundleURL),
+               !isForgeVersionSupported(info.version) {
+                return OutdatedForgeFinding(version: info.version, path: bundleURL.path, isRunning: true)
+            }
+        }
+        #endif
+        // 2) Check common installed locations (/Applications, ~/Applications, and user Helpers override).
+        var candidates: [URL] = [userInstalledForgeAppURL]
+        let appDirs = [
+            URL(fileURLWithPath: "/Applications", isDirectory: true),
+            fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications", isDirectory: true),
+        ]
+        for dir in appDirs {
+            if let entries = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+                for url in entries where url.pathExtension == "app" {
+                    let lower = url.lastPathComponent.lowercased()
+                    if lower.contains("anemllforge") {
+                        candidates.append(url)
+                    }
+                }
+            }
+        }
+        for url in candidates {
+            guard fm.fileExists(atPath: url.appendingPathComponent("Contents/Info.plist").path),
+                  let info = appBundleVersion(at: url),
+                  !isForgeVersionSupported(info.version) else { continue }
+            return OutdatedForgeFinding(version: info.version, path: url.path, isRunning: false)
+        }
+        return nil
     }
 
     static func installedForgeVersionString() -> String {

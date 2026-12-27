@@ -2,10 +2,13 @@
 
 All notable changes to AnemllAgentHost are documented here.
 
-## 0.5.2 - 2026-12-27 (Build 70)
+## 0.5.2 - 2026-12-27 (Build 72)
 
 ### Added
 
+- **Outdated ANEMLL Forge (< v0.2.6) Red Alert & One-Click Upgrade** — detects any running or installed pre-0.2.6 `AnemllForge` app (which lacks the fixed visual pyramid KV cache) and displays a high-visibility red warning banner with a one-click **Upgrade Forge to v0.2.6** button in both the menu bar popover and Setup Step 3.
+- **M1 / Cold-Cache Core AI & Forge Compilation Fix** — eliminates 15–20 min Apple M1 `ANECompilerService` contention caused by unconditional background `Jeff` ANE compilation (`p256_2k` now uses GPU on Apple M1 with a 60s fallback guard and only warms when `--jeff-shadow` is enabled); serializes Core AI warm-up in priority order (`Whisper → Gemma 4 E2B → EmbeddingGemma 2`); parses Forge `/health` `"status":"loading"` cleanly; and displays live amber compiling spinners (`Compiling <model> cache…`) for both Core AI and ANEMLL Forge first-run cache compilation.
+- **Single-Instance ANEMLL Forge Lifecycle** — **Open Forge** activates an existing GUI window or hands off cleanly from headless `-server` mode without ever spawning duplicate instances fighting over port `:8081` / RAM; live popover health polling (`Online` / `Disconnected`) and an inline warning banner when another app holds macOS Secure Input (blocking `⌥A` / `⌥Z`).
 - **About Anemll Agent Host** window accessible from the top header, footer, and `Settings ▾`, with clickable links to `anemll.com`, `@anemll` on X, GitHub, Hugging Face models, full Apache 2.0 / "AS IS" liability disclaimer, and third-party model/dataset attributions.
 
 - **Local Core AI Voice & Vision Desktop Agent** running in-process on Apple Silicon Neural Engine (macOS 27+): Whisper Small EN speech recognition, Gemma 4 E2B + Vision screen inspection & offline planning, EmbeddingGemma 2 semantic label matching, and Jeff v4 hierarchical control ranking.

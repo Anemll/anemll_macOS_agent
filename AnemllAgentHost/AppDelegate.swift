@@ -107,10 +107,9 @@ import Combine
             self.viewModel.voice.reloadLocalModels()
             #if canImport(CoreAI) && !COMMAND_PANEL_TESTS
             if #available(macOS 27, *) {
-                InProcessGemmaVision.shared?.warm()
-                InProcessWhisper.available()?.warm()
-                InProcessLabels.shared?.warm()
-                Task { await InProcessJeff.shared.reload() }
+                CoreAIWarmupCoordinator.warmAllInPriorityOrder(
+                    includeJeff: JeffShadow.enabled && JeffShadow.profile.isNative
+                )
             }
             #endif
         }
@@ -228,7 +227,9 @@ import Combine
         }
         #if canImport(CoreAI) && !COMMAND_PANEL_TESTS
         if #available(macOS 27, *) {
-            InProcessGemmaVision.shared?.warm()
+            CoreAIWarmupCoordinator.warmAllInPriorityOrder(
+                includeJeff: JeffShadow.enabled && JeffShadow.profile.isNative
+            )
         }
         #endif
     }
@@ -406,32 +407,45 @@ import Combine
         return image
     }
 
+    private func makeStatusBarSymbol(_ name: String, color: NSColor, accessibilityDescription: String) -> NSImage? {
+        let config = NSImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
+            .applying(NSImage.SymbolConfiguration(paletteColors: [color]))
+        guard let image = NSImage(systemSymbolName: name, accessibilityDescription: accessibilityDescription)?
+            .withSymbolConfiguration(config) else {
+            return nil
+        }
+        image.isTemplate = false
+        return image
+    }
+
     private func updateStatusIcon(isRunning: Bool, activity: AgentPointer.Activity?) {
         guard let button = statusItem.button else { return }
         let voice = viewModel.voice
+        // Keep contentTintColor = nil so macOS draws the menu bar title with native
+        // high-contrast light/dark menu bar appearance (white on dark bar, black on light bar),
+        // while the leading SF Symbol carries a crisp palette accent color.
+        button.contentTintColor = nil
         if voice.phase != .idle {
             statusItem.length = NSStatusItem.variableLength
             button.imagePosition = .imageLeading
             if let qwenKind = voice.qwenActiveKind {
-                button.image = NSImage(systemSymbolName: "sparkles",
-                                       accessibilityDescription: qwenKind)
-                button.contentTintColor = .systemGreen
+                button.image = makeStatusBarSymbol("sparkles", color: .systemGreen, accessibilityDescription: qwenKind)
                 button.title = " " + qwenKind
             } else {
-                button.image = NSImage(systemSymbolName:voice.phase == .listening ? "mic.fill" : "waveform",
-                                       accessibilityDescription:voice.status)
-                button.contentTintColor = voice.phase == .listening ? .systemRed : .systemBlue
-                button.title = voice.phase == .listening ? " Listening" : voice.phase == .interpreting ? " Gemma" : " Voice"
+                let isListening = voice.phase == .listening
+                let symbolName = isListening ? "mic.fill" : "waveform"
+                let accent: NSColor = isListening ? .systemRed : .systemBlue
+                button.image = makeStatusBarSymbol(symbolName, color: accent, accessibilityDescription: voice.status)
+                button.title = isListening ? " Listening" : voice.phase == .interpreting ? " Gemma" : " Voice"
             }
-            button.toolTip = voice.status
+            button.toolTip = "Anemll Agent Host — \(voice.phase == .listening ? "Listening" : "Active")"
             return
         }
         statusItem.length = NSStatusItem.squareLength
         button.title = ""
         button.imagePosition = .imageOnly
         guard isRunning, let activity else {
-            button.contentTintColor = nil
-            button.toolTip = voice.status
+            button.toolTip = "Anemll Agent Host"
             button.image = makeStatusBarIcon(isRunning: isRunning)
             return
         }
@@ -450,8 +464,7 @@ import Combine
         }
         let label = "Agent · " + activity.rawValue.replacingOccurrences(of: "_", with: " ")
         button.toolTip = label
-        button.contentTintColor = .systemBlue
-        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label) ?? makeStatusBarIcon(isRunning: true)
+        button.image = makeStatusBarSymbol(symbol, color: .systemBlue, accessibilityDescription: label) ?? makeStatusBarIcon(isRunning: true)
     }
 }
 

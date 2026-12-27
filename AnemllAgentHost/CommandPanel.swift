@@ -1326,6 +1326,7 @@ private struct OnboardingAndModelsView: View {
     @ObservedObject var voice: VoiceControl
     @ObservedObject var manager: ModelManager
     @ObservedObject var forge: ManagedForgeSupervisor
+    @ObservedObject private var coreAIWarmup = CoreAIWarmupMonitor.shared
     @ObservedObject private var updater = AppUpdater.shared
     let onClose: () -> Void
 
@@ -1698,6 +1699,39 @@ private struct OnboardingAndModelsView: View {
 
         GroupBox("Apple Core AI Models") {
             VStack(alignment: .leading, spacing: 10) {
+                if let compileLabel = coreAIWarmup.statusLabel {
+                    HStack(alignment: .top, spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                            .scaleEffect(0.75)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(compileLabel)
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(.orange)
+                            Text(CoreAIHardware.isAppleM1Family
+                                 ? "Apple M1 first-run Neural Engine compilation takes ~2–5 min. Please wait without quitting — later starts are instant."
+                                 : "Compiling Neural Engine cache (~1 min first run). Later starts are instant.")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .padding(8)
+                    .background(Color.orange.opacity(0.10))
+                    .cornerRadius(6)
+                } else if CoreAIHardware.isAppleM1Family {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "clock.badge.exclamationmark")
+                            .foregroundColor(.orange)
+                        Text("Apple M1 Mac detected: after downloading, first-run Neural Engine cache compilation takes ~2–5 min for Core AI (and ~4–8 min if you enable Forge). Please let it finish without quitting or restarting — subsequent launches are instant.")
+                            .font(.caption2)
+                            .foregroundColor(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(8)
+                    .background(Color.orange.opacity(0.10))
+                    .cornerRadius(6)
+                }
                 ForEach(manager.manifest.packages.filter { $0.kind == .coreAI }) { pkg in
                     packageRow(pkg, recommended: false)
                     if pkg.id != manager.manifest.packages.filter({ $0.kind == .coreAI }).last?.id {
@@ -1745,6 +1779,48 @@ private struct OnboardingAndModelsView: View {
                 .foregroundColor(.accentColor)
         }
 
+        if let outdated = forge.outdatedForge {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.octagon.fill")
+                        .foregroundColor(.red)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Outdated ANEMLL Forge Detected (v\(outdated.version)) — Update to v\(VoiceModelPaths.minimumRequiredForgeVersion) Strongly Recommended")
+                            .font(.callout.weight(.bold))
+                            .foregroundColor(.red)
+                        Text("Pre-\(VoiceModelPaths.minimumRequiredForgeVersion) Forge lacks the fixed visual pyramid KV cache and will cause Vision & planning errors. Found \(outdated.path)\(outdated.isRunning ? " (currently running)" : "").")
+                            .font(.caption)
+                            .foregroundColor(.red.opacity(0.92))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                HStack(spacing: 8) {
+                    Button(forge.upgradingOutdatedForge ? "Upgrading…" : "Upgrade Forge to v\(VoiceModelPaths.minimumRequiredForgeVersion) Now") {
+                        Task {
+                            await forge.upgradeOutdatedForgeToBundled(hardware: manager.hardware)
+                            voice.connectLocalForge()
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+                    .controlSize(.small)
+                    .disabled(forge.upgradingOutdatedForge)
+                    if let notice = forge.upgradeForgeNotice {
+                        Text(notice)
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                }
+            }
+            .padding(10)
+            .background(Color.red.opacity(0.14))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder(Color.red.opacity(0.70), lineWidth: 1.25)
+            )
+            .cornerRadius(8)
+        }
+
         HStack(alignment: .top, spacing: 8) {
             Image(systemName: "info.circle.fill")
                 .foregroundColor(.orange)
@@ -1756,6 +1832,7 @@ private struct OnboardingAndModelsView: View {
         .background(Color.orange.opacity(0.10))
         .cornerRadius(6)
         .onAppear {
+            forge.refreshOutdatedForge()
             if manager.plannerMode == .externalForge && forgeTestResult == nil && !testingForge {
                 testingForge = true
                 Task {
@@ -1765,6 +1842,29 @@ private struct OnboardingAndModelsView: View {
                     testingForge = false
                 }
             }
+        }
+
+        if CoreAIHardware.isAppleM1Family {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "clock.badge.exclamationmark")
+                    .foregroundColor(.orange)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Apple M1 First-Run Compilation Takes 4–8 Minutes")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.orange)
+                    Text("On M1 / M1 Pro / M1 Max / M1 Ultra, ANEMLL Forge compiles its 3 Vision bundles and ANE cache on first launch or after an update. It may look busy while compiling — please do not quit or restart Forge until it finishes. Every start after that loads in seconds.")
+                        .font(.caption2)
+                        .foregroundColor(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(8)
+            .background(Color.orange.opacity(0.12))
+            .overlay(
+                RoundedRectangle(cornerRadius: 6)
+                    .strokeBorder(Color.orange.opacity(0.45), lineWidth: 0.75)
+            )
+            .cornerRadius(6)
         }
 
         Picker("Planner mode", selection: $manager.plannerMode) {
@@ -1842,9 +1942,9 @@ private struct OnboardingAndModelsView: View {
                             VStack(alignment: .leading, spacing: 1) {
                                 Text("Bundled ANEMLL Forge \(forgeVer) (\(ramNote) · qualified IQ2_S)")
                                     .font(.caption.weight(.medium))
-                                Text("Status: \(forgeTestOK && !forge.isRunning ? "Online on \(manager.externalForgeURL)" : forge.state.label)")
+                                Text("Status: \(forgeTestOK && !forge.isRunning ? "Online on \(manager.externalForgeURL)" : (forge.isWarmingUp ? "\(forge.warmingStatusLabel) (\(CoreAIHardware.isAppleM1Family ? "4–8 min" : "1–3 min") first run)" : forge.state.label))")
                                     .font(.caption2)
-                                    .foregroundColor(.secondary)
+                                    .foregroundColor(forge.isWarmingUp ? .orange : .secondary)
                             }
                             Spacer()
                             if forge.isRunning {

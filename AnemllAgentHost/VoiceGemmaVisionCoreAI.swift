@@ -36,6 +36,7 @@ final class InProcessGemmaVision: @unchecked Sendable {
     private var idleTask: Task<Void, Never>?
 
     var hasVision: Bool { visionPath != nil }
+    var isLoaded: Bool { stateLock.withLock { engine != nil } }
 
     private static let visualBudget = 140
     private static let describeVisualBudget = 280
@@ -102,11 +103,15 @@ final class InProcessGemmaVision: @unchecked Sendable {
 
     func warm() {
         Task.detached(priority: .utility) { [self] in
-            await gate.acquire()
-            defer { gate.release() }
-            _ = try? ensureLoadedLocked()
-            scheduleIdleUnload()
+            await warmAndWait()
         }
+    }
+
+    func warmAndWait() async {
+        await gate.acquire()
+        defer { gate.release() }
+        _ = try? ensureLoadedLocked()
+        scheduleIdleUnload()
     }
 
     func unload() {
@@ -353,6 +358,8 @@ final class InProcessGemmaVision: @unchecked Sendable {
         if let eng = stateLock.withLock({ engine }), let tok = stateLock.withLock({ tokenizer }) {
             return (eng, tok)
         }
+        let warmupToken = CoreAIWarmupMonitor.begin("Gemma 4 E2B")
+        defer { CoreAIWarmupMonitor.end(warmupToken) }
         let start = ContinuousClock.now
         let tok: GemmaSentencePieceBPE
         if let existingTok = stateLock.withLock({ tokenizer }) {
