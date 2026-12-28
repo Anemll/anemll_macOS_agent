@@ -2451,12 +2451,19 @@ struct AgenticLoopChecks {
             precondition(guardDispatches == 0 && guardLoop.tasks.last?.status == "awaiting_clarification",
                          "Nonexistent control_id must always block before dispatch; got disp=\(guardDispatches) out=\(nonexistentOut)")
 
-            // Default shadow-only misbound guard MUST NOT falsely block synonym ("Sign In" -> c1 "Log In")!
+            // Bound target identity guard: mismatched target ("Save as PDF" -> c1 "Log In") MUST block,
+            // while binding `target` to the resolved control label ("Log In" -> c1 "Log In") succeeds!
             guardLoop.transport = { _, _ in
-                Data(#"{"choices":[{"message":{"content":"{\"tool\":\"click\",\"target\":\"Sign In\",\"control_id\":\"c1\",\"done\":true}"}}]}"#.utf8)
+                Data(#"{"choices":[{"message":{"content":"{\"tool\":\"click\",\"target\":\"Save as PDF\",\"control_id\":\"c1\",\"done\":true}"}}]}"#.utf8)
+            }
+            _ = try await guardLoop.run("Save as PDF", server: .m5, runtime: guardRT, useLocalGemma: false)
+            precondition(guardDispatches == 0, "Bound target identity guard must block mismatched target/control_id; disp=\(guardDispatches)")
+
+            guardLoop.transport = { _, _ in
+                Data(#"{"choices":[{"message":{"content":"{\"tool\":\"click\",\"target\":\"Log In\",\"control_id\":\"c1\",\"done\":true}"}}]}"#.utf8)
             }
             _ = try await guardLoop.run("Sign in", server: .m5, runtime: guardRT, useLocalGemma: false)
-            precondition(guardDispatches == 1, "Default log-only mismatch guard must allow synonym Sign In -> Log In; disp=\(guardDispatches)")
+            precondition(guardDispatches == 1, "Exact bound target Log In -> c1 Log In must succeed on semantic request 'Sign in'; disp=\(guardDispatches)")
 
             // LAN Forge custom payload disables hidden <think> while cloud OpenAI stays clean.
             let lanQwenCfg = QwenAdvisor.CustomConfig(baseURL: "http://127.0.0.1:8099/v1", model: "qwen4-35b-a3b")
@@ -2806,7 +2813,7 @@ struct AgenticLoopChecks {
             var seenDesktopVisionCapture = false
             var seenUnrelatedRejection = false
             var seenDesktopAnchorPos = false
-            visLoop.transport = { _, body in
+            visLoop.transport = { body, _ in
                 visTurn += 1
                 let bodyStr = String(data: body, encoding: .utf8) ?? ""
                 if bodyStr.contains("saw unrelated label") && bodyStr.contains("Organized") {
@@ -2844,11 +2851,11 @@ struct AgenticLoopChecks {
                 },
                 readScreen: { _ in [] },
                 captureScreen: { _ in
-                    AgentVisualFrame(jpegData: Data([0xFF, 0xD8]), bounds: CGRect(x: 0, y: 0, width: 1000, height: 800), redactedCount: 0)
+                    AgentVisualFrame(jpegData: Data([0xFF, 0xD8]), width: 1000, height: 800, bounds: CGRect(x: 0, y: 0, width: 1000, height: 800), windowID: 4010, pid: 401, appName: "Finder", redactedCount: 0)
                 },
                 captureDesktopScreen: { _ in
                     seenDesktopVisionCapture = true
-                    return AgentVisualFrame(jpegData: Data([0xFF, 0xD8]), bounds: CGRect(x: 1000, y: 0, width: 1560, height: 1440), redactedCount: 0)
+                    return AgentVisualFrame(jpegData: Data([0xFF, 0xD8]), width: 1560, height: 1440, bounds: CGRect(x: 1000, y: 0, width: 1560, height: 1440), windowID: 0, pid: 0, appName: "Desktop", redactedCount: 0)
                 },
                 execute: { _, _, _ in "ok" },
                 confirm: { _, _ in true },
@@ -2868,7 +2875,7 @@ struct AgenticLoopChecks {
             var deskTurn = 0
             var desktopOCRInvoked = false
             var sawDesktopAnchorInPrompt = false
-            deskLoop.transport = { _, body in
+            deskLoop.transport = { body, _ in
                 deskTurn += 1
                 let bodyStr = String(data: body, encoding: .utf8) ?? ""
                 if bodyStr.contains("PSE electric bill.pdf") && bodyStr.contains("desktop") {
@@ -2891,7 +2898,7 @@ struct AgenticLoopChecks {
                 readScreen: { _ in [] },
                 readDesktopScreen: { _ in
                     desktopOCRInvoked = true
-                    return [.init(id: 501, text: "PSE electric bill.pdf", pos: "desktop right", x: 2404, y: 520)]
+                    return [.init(id: 501, text: "PSE electric bill.pdf", pos: "desktop right", scope: "desktop", x: 2404, y: 520)]
                 },
                 execute: { _, _, _ in "ok" },
                 confirm: { _, _ in true },
@@ -2908,7 +2915,7 @@ struct AgenticLoopChecks {
             precondition(longCmd.count > 120, "Test utterance must exceed old 120-char truncation cap")
             var retryTurn = 0
             var sawUntruncatedTailOnRetry = false
-            retryLoop.transport = { _, body in
+            retryLoop.transport = { body, _ in
                 retryTurn += 1
                 let bodyStr = String(data: body, encoding: .utf8) ?? ""
                 if retryTurn == 2 && bodyStr.contains("into the Misc folder on the left side") {
@@ -2930,7 +2937,7 @@ struct AgenticLoopChecks {
             _ = try await retryLoop.run(longCmd, server: .m5, runtime: retryRT, useLocalGemma: false)
             let failedID = retryLoop.tasks.last?.id
             precondition(failedID != nil, "Expected failed task to retry")
-            _ = try await retryLoop.run(longCmd, server: .m5, runtime: retryRT, useLocalGemma: false, retryTaskID: failedID)
+            _ = try await retryLoop.run(longCmd, server: .m5, runtime: retryRT, retryTaskID: failedID, useLocalGemma: false)
             precondition(sawUntruncatedTailOnRetry, "Explicit retry must preserve full untruncated utterance beyond 120 chars")
 
             //   5. Planner failure circuit breaker: 2 consecutive transport failures enter cooldown so turn 3
@@ -2959,8 +2966,243 @@ struct AgenticLoopChecks {
             cbLoop.reset()
             _ = try await cbLoop.run("Turn 4 after reset", server: .m5, runtime: cbRT, useLocalGemma: false)
             precondition(cbTransportCalls == 3, "reset() must clear planner cooldown; calls=\(cbTransportCalls)")
+
+            // 8k. WF4 Active Menu Surface, Split Button, Bound Target Identity, Visual Relevance,
+            //     Empty Scope Switch, A->B->A Cycle Guard & Delayed Transition Recheck:
+            //   1. Active menu owns input: underlying sheet Print/Cancel/opener, non-menu anchors,
+            //      clickAt, pressMenu, and Cmd+P are ALL blocked; ONLY open menu child & Escape pass!
+            let openMenuSnap = AgentWorldSnapshot(
+                frontApp: "Xcode", appProfile: "native", frontWindow: "Print",
+                environment: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: true, hasOpenMenu: true, activeSurface: "menu", menuItemCount: 2),
+                tabs: [],
+                controls: [
+                    .init(id: "c1", label: "Save as PDF…", role: "AXMenuItem", container: "menu", x: 180, y: 540),
+                    .init(id: "c2", label: "Open in Preview", role: "AXMenuItem", container: "menu", x: 180, y: 565),
+                    .init(id: "c3", label: "PDF", role: "AXMenuButton", container: "sheet", actions: ["press", "show_menu"], x: 150, y: 500),
+                    .init(id: "c4", label: "Print", role: "AXButton", container: "sheet", enabled: false, x: 520, y: 500, isDefault: true),
+                    .init(id: "c5", label: "Cancel", role: "AXButton", container: "sheet", x: 440, y: 500, isCancel: true)
+                ],
+                runningApps: ["Xcode"], installedApps: [],
+                screenText: [
+                    .init(id: 1, text: "Print", pos: "bottom right", scope: "window", x: 520, y: 500),
+                    .init(id: 2, text: "Save as PDF…", pos: "menu", scope: "menu", x: 180, y: 540)
+                ],
+                frontPID: 501, frontWindowID: 5010, sceneRevision: 1
+            )
+            precondition(VoiceAgentLoop.modalScopeViolation(call: .click(target: "Print", doubleClick: false, anchorID: nil, controlID: "c4"), snapshot: openMenuSnap) != nil,
+                         "Disabled Print behind open menu must be blocked")
+            precondition(VoiceAgentLoop.modalScopeViolation(call: .click(target: "Cancel", doubleClick: false, anchorID: nil, controlID: "c5"), snapshot: openMenuSnap) != nil,
+                         "Underlying sheet Cancel must be blocked while menu owns input")
+            precondition(VoiceAgentLoop.modalScopeViolation(call: .click(target: "PDF", doubleClick: false, anchorID: nil, controlID: "c3"), snapshot: openMenuSnap) != nil,
+                         "Menu opener PDF must be blocked while menu is already open")
+            precondition(VoiceAgentLoop.modalScopeViolation(call: .click(target: "Print", doubleClick: false, anchorID: 1, controlID: nil), snapshot: openMenuSnap) != nil,
+                         "Window-scoped OCR anchor for disabled Print must be blocked")
+            precondition(VoiceAgentLoop.modalScopeViolation(call: .clickAt(xPct: 85, yPct: 88, doubleClick: false), snapshot: openMenuSnap) != nil,
+                         "Coordinate click_at must be blocked while menu owns input")
+            precondition(VoiceAgentLoop.modalScopeViolation(call: .pressMenu(path: ["File", "Print…"]), snapshot: openMenuSnap) != nil,
+                         "Menu bar press_menu must be blocked while popup menu owns input")
+            precondition(VoiceAgentLoop.modalScopeViolation(call: .pressKey(keys: ["cmd", "p"]), snapshot: openMenuSnap) != nil,
+                         "Cmd+P must be blocked while popup menu owns input")
+            precondition(VoiceAgentLoop.modalScopeViolation(call: .click(target: "Save as PDF…", doubleClick: false, anchorID: nil, controlID: "c1"), snapshot: openMenuSnap) == nil,
+                         "Open menu item Save as PDF… must be allowed")
+            precondition(VoiceAgentLoop.modalScopeViolation(call: .click(target: "Save as PDF…", doubleClick: false, anchorID: 2, controlID: nil), snapshot: openMenuSnap) == nil,
+                         "Menu-scoped OCR anchor Save as PDF… must be allowed")
+            precondition(VoiceAgentLoop.modalScopeViolation(call: .pressKey(keys: ["escape"]), snapshot: openMenuSnap) == nil,
+                         "Escape must be allowed to dismiss an open menu")
+
+            //   2. Non-English & non-PDF split button works generically with zero English phrases!
+            let frenchMenuSnap = AgentWorldSnapshot(
+                frontApp: "DaVinci Resolve", appProfile: "native", frontWindow: "Exporter",
+                environment: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: true, hasOpenMenu: true, activeSurface: "menu", menuItemCount: 1),
+                tabs: [],
+                controls: [
+                    .init(id: "c1", label: "Exporter en MP4…", role: "AXMenuItem", container: "menu", x: 200, y: 400),
+                    .init(id: "c2", label: "Annuler", role: "AXButton", container: "sheet", x: 300, y: 360, isCancel: true)
+                ],
+                runningApps: ["DaVinci Resolve"], installedApps: []
+            )
+            precondition(VoiceAgentLoop.modalScopeViolation(call: .click(target: "Annuler", doubleClick: false, anchorID: nil, controlID: "c2"), snapshot: frenchMenuSnap) != nil,
+                         "Underlying French sheet button must be blocked while open menu owns input")
+            precondition(VoiceAgentLoop.modalScopeViolation(call: .click(target: "Exporter en MP4…", doubleClick: false, anchorID: nil, controlID: "c1"), snapshot: frenchMenuSnap) == nil,
+                         "French open menu item must be allowed generically")
+
+            //   3. Bound target identity: `Save as PDF` paired with Print's control_id OR Print's anchor_id
+            //      OR conflicting dual IDs MUST result in ZERO writes!
+            let idLoop = VoiceAgentLoop()
+            var idDispatches = 0
+            var idTurn = 0
+            idLoop.transport = { _, _ in
+                idTurn += 1
+                switch idTurn {
+                case 1: return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"read_screen\",\"done\":false}"}}]}"#.utf8)
+                case 2: return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"click\",\"target\":\"Save as PDF\",\"anchor_id\":1,\"done\":false}"}}]}"#.utf8)
+                case 3: return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"click\",\"target\":\"Save as PDF\",\"control_id\":\"c4\",\"done\":false}"}}]}"#.utf8)
+                case 4: return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"click\",\"target\":\"Save as PDF\",\"control_id\":\"c1\",\"anchor_id\":1,\"done\":false}"}}]}"#.utf8)
+                default: return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"click\",\"target\":\"Save as PDF…\",\"control_id\":\"c1\",\"done\":true}"}}]}"#.utf8)
+                }
+            }
+            var sheetControls = [
+                AgentWorldSnapshot.ControlItem(id: "c1", label: "Save as PDF…", role: "AXMenuItem", container: "menu", x: 180, y: 540),
+                AgentWorldSnapshot.ControlItem(id: "c4", label: "Print", role: "AXButton", container: "menu", x: 520, y: 500)
+            ]
+            var clickedSavePDF = false
+            let idRT = AgentToolRuntime(
+                observe: { _ in
+                    AgentWorldSnapshot(
+                        frontApp: "Xcode", appProfile: "native", frontWindow: clickedSavePDF ? "Save" : "Print",
+                        environment: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: true, hasOpenMenu: !clickedSavePDF, activeSurface: clickedSavePDF ? "sheet" : "menu", menuItemCount: clickedSavePDF ? nil : 2),
+                        tabs: [], controls: clickedSavePDF ? [] : sheetControls,
+                        runningApps: ["Xcode"], installedApps: [], frontPID: 502, frontWindowID: 5020, sceneRevision: clickedSavePDF ? 2 : 1
+                    )
+                },
+                readScreen: { _ in
+                    [
+                        .init(id: 1, text: "Print", pos: "menu", scope: "menu", x: 520, y: 500),
+                        .init(id: 2, text: "Save as PDF…", pos: "menu", scope: "menu", x: 180, y: 540)
+                    ]
+                },
+                execute: { call, _, _ in
+                    idDispatches += 1
+                    if case .click(let t, _, _, let cid) = call, cid == "c1", t.contains("PDF") {
+                        clickedSavePDF = true
+                        return "Clicked Save as PDF…"
+                    }
+                    preconditionFailure("Mismatched click leaked to writer: \(call)")
+                },
+                confirm: { _, _ in true },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            _ = try await idLoop.run("Save this as PDF", server: .m5, runtime: idRT, useLocalGemma: false)
+            precondition(idDispatches == 0 || clickedSavePDF, "Zero mismatched writes allowed; only exact Save as PDF match may dispatch")
+            _ = sheetControls // silence mutability warning if any
+
+            //   4. Visual grounding relevance: utterance "print this document into PDF" + query "PDF dropdown menu"
+            //      returning label "Print" MUST BE REJECTED (full utterance word "print" must NOT rescue it!).
+            let pdfVisLoop = VoiceAgentLoop()
+            var pdfVisTurn = 0
+            var sawPrintRejected = false
+            pdfVisLoop.transport = { body, _ in
+                pdfVisTurn += 1
+                let s = String(data: body, encoding: .utf8) ?? ""
+                if s.contains("saw unrelated label") && s.contains("Print") {
+                    sawPrintRejected = true
+                }
+                if pdfVisTurn == 1 {
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"look_at_screen\",\"query\":\"PDF dropdown menu\",\"region\":\"bottom\",\"done\":false}"}}]}"#.utf8)
+                }
+                return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"reply\",\"message\":\"Did not locate PDF dropdown.\"}"}}]}"#.utf8)
+            }
+            pdfVisLoop.localVision = { _, _, _ in
+                AgentVisualFinding(found: true, label: "Print", xPct: 85, yPct: 88, reason: "Print button")
+            }
+            let pdfVisRT = AgentToolRuntime(
+                observe: { _ in emptySnap },
+                readScreen: { _ in [] },
+                captureScreen: { _ in
+                    AgentVisualFrame(jpegData: Data([0xFF, 0xD8]), width: 800, height: 600, bounds: CGRect(x: 0, y: 0, width: 800, height: 600), windowID: 1, pid: 1, appName: "Xcode", redactedCount: 0)
+                },
+                execute: { _, _, _ in preconditionFailure("Must never click rejected Print visual match") },
+                confirm: { _, _ in true },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            _ = try await pdfVisLoop.run("print this document into PDF", server: .m5, runtime: pdfVisRT, useLocalGemma: false)
+            precondition(sawPrintRejected, "Visual query 'PDF dropdown menu' must reject 'Print' even when utterance says 'print this document into PDF'")
+
+            //   5. Empty desktop scope switch clears prior window anchors so stale anchor #1 is blocked!
+            let clearLoop = VoiceAgentLoop()
+            var clearTurn = 0
+            var clearDispatches = 0
+            clearLoop.transport = { _, _ in
+                clearTurn += 1
+                switch clearTurn {
+                case 1: return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"read_screen\",\"done\":false}"}}]}"#.utf8)
+                case 2: return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"read_screen\",\"scope\":\"desktop\",\"done\":false}"}}]}"#.utf8)
+                default: return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"click\",\"target\":\"Sidebar\",\"anchor_id\":1,\"done\":true}"}}]}"#.utf8)
+                }
+            }
+            let clearRT = AgentToolRuntime(
+                observe: { _ in emptySnap },
+                readScreen: { _ in [.init(id: 1, text: "Sidebar", pos: "left", scope: "window", x: 50, y: 100)] },
+                readDesktopScreen: { _ in [] },
+                execute: { _, _, _ in clearDispatches += 1; return "ok" },
+                confirm: { _, _ in true },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            _ = try await clearLoop.run("Click Sidebar on desktop", server: .m5, runtime: clearRT, useLocalGemma: false)
+            precondition(clearDispatches == 0, "Empty desktop OCR must clear prior window anchors; dispatches=\(clearDispatches)")
+
+            //   6. A->B->A no-progress cycle guard stops alternating click->read_screen->click quickly!
+            let cycleLoop = VoiceAgentLoop()
+            var cycleTurn = 0
+            cycleLoop.transport = { _, _ in
+                cycleTurn += 1
+                if cycleTurn % 2 == 1 {
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"click\",\"target\":\"PDF\",\"control_id\":\"c1\",\"done\":false}"}}]}"#.utf8)
+                }
+                return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"read_screen\",\"done\":false}"}}]}"#.utf8)
+            }
+            let staticPDFSnap = AgentWorldSnapshot(
+                frontApp: "Xcode", appProfile: "native", frontWindow: "Print",
+                environment: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: true),
+                tabs: [], controls: [.init(id: "c1", label: "PDF", role: "AXMenuButton", container: "sheet", x: 150, y: 500)],
+                runningApps: ["Xcode"], installedApps: [], frontPID: 503, frontWindowID: 5030, sceneRevision: 1
+            )
+            let cycleRT = AgentToolRuntime(
+                observe: { _ in staticPDFSnap },
+                readScreen: { _ in [.init(id: 1, text: "PDF", pos: "bottom left", scope: "window", x: 150, y: 500)] },
+                execute: { _, _, _ in "Clicked PDF" },
+                confirm: { _, _ in true },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            _ = try await cycleLoop.run("Save as PDF", server: .m5, runtime: cycleRT, useLocalGemma: false)
+            precondition(cycleTurn <= 4, "A->B->A no-progress cycle must halt cleanly instead of running 20 steps; turns=\(cycleTurn)")
+
+            //   7. Delayed transition recheck (Screen Sharing): new window arrives while planner drafts
+            //      negative reply -> host re-observes once and lets planner confirm connection!
+            let delayLoop = VoiceAgentLoop()
+            var delayTurn = 0
+            var delayObsCount = 0
+            var sawArrivedWindow = false
+            delayLoop.transport = { body, _ in
+                delayTurn += 1
+                let s = String(data: body, encoding: .utf8) ?? ""
+                if s.contains("remote-mac") { sawArrivedWindow = true }
+                switch delayTurn {
+                case 1: return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"click\",\"target\":\"studio\",\"double_click\":true,\"control_id\":\"c1\",\"done\":false}"}}]}"#.utf8)
+                case 2: return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"reply\",\"message\":\"Could not confirm connection.\"}"}}]}"#.utf8)
+                default: return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"reply\",\"message\":\"Connected to remote-mac.\"}"}}]}"#.utf8)
+                }
+            }
+            let delayRT = AgentToolRuntime(
+                observe: { _ in
+                    delayObsCount += 1
+                    // Observation 1 (before) & 2 (immediate post-click): still All Connections.
+                    // Observation 3 (delayed recheck before negative reply): remote window arrived!
+                    let arrived = delayObsCount >= 3
+                    return AgentWorldSnapshot(
+                        frontApp: "Screen Sharing", appProfile: "native", frontWindow: arrived ? "remote-mac" : "All Connections",
+                        environment: .init(readability: "readable", embeddedSurface: arrived, hasSheetOrDialog: false),
+                        tabs: [], controls: arrived ? [] : [.init(id: "c1", label: "studio", role: "AXRow", container: "table", x: 150, y: 120)],
+                        runningApps: ["Screen Sharing"], installedApps: [], frontPID: 504, frontWindowID: arrived ? 5041 : 5040, sceneRevision: arrived ? 2 : 1
+                    )
+                },
+                readScreen: { _ in [] },
+                execute: { _, _, _ in "Double-clicked studio" },
+                confirm: { _, _ in true },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            let delayOut = try await delayLoop.run("Connect to studio", server: .m5, runtime: delayRT, useLocalGemma: false)
+            precondition(sawArrivedWindow, "Delayed transition recheck must surface newly arrived window before negative reply")
+            if case .replied(let msg) = delayOut {
+                precondition(msg.contains("remote-mac"), "Expected reply acknowledging remote-mac; got \(msg)")
+            } else { preconditionFailure("Expected replied from delayLoop") }
         }
 
-        print("AgenticLoopChecks: instant layer, guided step-by-step Yes/No mode, imperative-only negation guard (incl. contrastive X-not-Y), rolling 24s audio window, in-player media verification, Installer/ModelManager + slim JeffV4 + SHA-256 + RAM profile, continuous salience-weighted World Model memory, request identity (35B new/continue/retry), question click-block, bare-homepage & multi-clause & residual-goal continuation, 20-step/16-vision iterative video scrub + un-gridded describe Vision + set_slider/drag/click_at + .noText local Vision, browser-aware open_url + press_key count, Jeff v4 hierarchical schema + EmbeddingGemma 2 hybrid semantic shortlist, SecretRedactor pixel masking, configurable URL API + Keychain/payload/fallback checks, focusedContainer verification, resume from verified step, privacy-safe StepRecord history, DeltaSnapshot cleared/coverage/jitter/window diffs, treeFingerprint + outcome-specific verification + Gemma step 5+ full-snapshot compaction + calm-settle + mismatch hooks, offline local Gemma 4 E2B planner fallback + Qwen-outage failover, window transition OCR reset, dynamic read_screen re-observation, Phase 2B balanced-Jeff fast-path (literal/semantic/escalation/confirm), append-only cross-turn KV prefix cache, Workflow-v2 (Qwen race, GoalChecklist, Blocked-State Guard, Artifact Identity, Wait loop, Jeff Sub-Goal Ranker, Desktop Scope + Strict Visual Evidence + Untruncated Retry + Circuit Breaker), Qwen activity indicator, post-confirmation continuation, parallel Jeff, Whisper hints, Safari active-tab verify, Order History & Delete safety, look_at_screen Vision + anti-hallucination gate, privacy gate, M5->M6B failover, safety gates, and 22-tool JSON loop passed")
+        print("AgenticLoopChecks: instant layer, guided step-by-step Yes/No mode, imperative-only negation guard (incl. contrastive X-not-Y), rolling 24s audio window, in-player media verification, Installer/ModelManager + slim JeffV4 + SHA-256 + RAM profile, continuous salience-weighted World Model memory, request identity (35B new/continue/retry), question click-block, bare-homepage & multi-clause & residual-goal continuation, 20-step/16-vision iterative video scrub + un-gridded describe Vision + set_slider/drag/click_at + .noText local Vision, browser-aware open_url + press_key count, Jeff v4 hierarchical schema + EmbeddingGemma 2 hybrid semantic shortlist, SecretRedactor pixel masking, configurable URL API + Keychain/payload/fallback checks, focusedContainer verification, resume from verified step, privacy-safe StepRecord history, DeltaSnapshot cleared/coverage/jitter/window diffs, treeFingerprint + outcome-specific verification + Gemma step 5+ full-snapshot compaction + calm-settle + mismatch hooks, offline local Gemma 4 E2B planner fallback + Qwen-outage failover, window transition OCR reset, dynamic read_screen re-observation, Phase 2B balanced-Jeff fast-path (literal/semantic/escalation/confirm), append-only cross-turn KV prefix cache, Workflow-v2 (Qwen race, GoalChecklist, Blocked-State Guard, Artifact Identity, Wait loop, Jeff Sub-Goal Ranker, Active Menu Surface + Split Button + Bound Target Identity + Visual Relevance + Empty Scope Clear + Cycle Guard + Delayed Transition Recheck), Qwen activity indicator, post-confirmation continuation, parallel Jeff, Whisper hints, Safari active-tab verify, Order History & Delete safety, look_at_screen Vision + anti-hallucination gate, privacy gate, M5->M6B failover, safety gates, and 22-tool JSON loop passed")
     }
 }

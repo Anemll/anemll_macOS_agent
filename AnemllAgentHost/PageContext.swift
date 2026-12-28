@@ -1335,6 +1335,53 @@ enum DisplayReading {
         return (output, bounds, exposedPct)
     }
 
+    /// Privacy-safe OCR scoped strictly to a live open popup menu owned by `pid` (e.g. a Print
+    /// sheet's `PDF ▾` NSMenu at layer 101, including parts extending beyond `parentBounds`).
+    /// Underlying sheet/window buttons are excluded completely so the active menu owns input.
+    static func visiblePopupMenuLines(pid: pid_t, parentBounds: CGRect, accurate: Bool = false) async throws -> (lines: [ScreenAndInput.OCRResult], menuBounds: CGRect)? {
+        guard CGPreflightScreenCaptureAccess() else { return nil }
+        guard let menuExp = AgentPointer.activePopupMenuExposure(pid: pid, parentBounds: parentBounds),
+              !menuExp.regions.isEmpty else { return nil }
+        var ids = [CGDirectDisplayID](repeating: 0, count: 32), count: UInt32 = 0
+        guard CGGetActiveDisplayList(32, &ids, &count) == .success, count > 0 else { return nil }
+        var bestDisplay: (id: CGDirectDisplayID, bounds: CGRect, area: CGRect)?
+        for display in ids.prefix(Int(count)) {
+            let db = CGDisplayBounds(display)
+            let inter = db.intersection(menuExp.bounds)
+            guard !inter.isEmpty, menuExp.regions.contains(where: { $0.intersects(inter) }) else { continue }
+            if bestDisplay == nil || (inter.width * inter.height) > (bestDisplay!.area.width * bestDisplay!.area.height) {
+                bestDisplay = (display, db, inter)
+            }
+        }
+        guard let target = bestDisplay else { return nil }
+        let capture = try await ScreenCaptureBackend.frameSource(for: .display(target.id))
+        let image = try await capture()
+        try Task.checkCancellation()
+        guard target.bounds == CGDisplayBounds(target.id) else { return nil }
+        let scaleX = CGFloat(image.width) / target.bounds.width
+        let scaleY = CGFloat(image.height) / target.bounds.height
+        var output = [ScreenAndInput.OCRResult]()
+        for region in menuExp.regions.prefix(6) {
+            let inter = region.intersection(target.area)
+            guard inter.width >= 20 && inter.height >= 14 else { continue }
+            let cropRect = inter
+                .offsetBy(dx: -target.bounds.minX, dy: -target.bounds.minY)
+                .applying(CGAffineTransform(scaleX: scaleX, y: scaleY))
+            guard let crop = image.cropping(to: cropRect) else { continue }
+            let frame = CaptureImage(crop, maxDimension: 1800, mode: .scale, ocrOnly: true)
+            let recognized = try ScreenAndInput.performOCR(on: frame.image, reportingSize: inter.size, accurate: accurate)
+            for line in recognized where safeLine(line.text) {
+                let gx = Int((inter.minX + CGFloat(line.x)).rounded())
+                let gy = Int((inter.minY + CGFloat(line.y)).rounded())
+                output.append(.init(text: line.text, x: gx, y: gy, w: line.w, h: line.h, confidence: line.confidence))
+            }
+        }
+        // Recheck that the popup menu is still open and uncovered before publishing anchors.
+        guard let after = AgentPointer.activePopupMenuExposure(pid: pid, parentBounds: parentBounds),
+              after == menuExp else { return nil }
+        return (output, menuExp.bounds)
+    }
+
     private static func safeLine(_ value:String) -> Bool {
         value.count >= 2 && VoiceCommand.usableText(value) &&
         value.range(of:#"(?i)(password|passphrase|bearer|token|secret|api.?key|credential|verification code|\b\d{5,}\b|[a-z0-9_-]{24,}|://|@)"#,options:.regularExpression) == nil

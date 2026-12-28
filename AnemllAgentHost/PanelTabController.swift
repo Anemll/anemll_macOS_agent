@@ -1285,6 +1285,8 @@ final class PanelTabController {
         var menuItems = [String]()
 
         var hasSheetOrDialog = false
+        var hasOpenMenu = false
+        var openMenuItemCount = 0
         var focusedContainer: String? = nil
         var regionCounts = [String: Int]()
         let frontIsPasswordManager = SecretRedactor.isPasswordManager(
@@ -1355,7 +1357,10 @@ final class PanelTabController {
                     guard ctrl.label.count <= 80, let safe = QwenPrivacy.name(ctrl.label) else { return nil }
                     if let exp = frontExposure, !exp.regions.isEmpty, (ctrl.x != 0 || ctrl.y != 0) {
                         let ptRect = CGRect(x: CGFloat(ctrl.x - 1), y: CGFloat(ctrl.y - 1), width: 2, height: 2)
-                        if !exp.contains(ptRect) {
+                        let visibleInParent = exp.contains(ptRect)
+                        let visibleInMenu = (ctrl.container == "menu" || ctrl.role == kAXMenuItemRole)
+                            && AgentPointer.isPointInOwnedTransientOverlay(pid: pid, point: CGPoint(x: ctrl.x, y: ctrl.y), parentBounds: local.bounds)
+                        if !visibleInParent && !visibleInMenu {
                             occludedCount += 1
                             return nil
                         }
@@ -1417,11 +1422,26 @@ final class PanelTabController {
                         pos: pos,
                         order: ord,
                         near: near,
+                        enabled: item.raw.enabled ? nil : false,
+                        actions: item.raw.actions.isEmpty ? nil : item.raw.actions,
                         x: item.raw.x,
-                        y: item.raw.y
+                        y: item.raw.y,
+                        isDefault: item.raw.isDefault ? true : nil,
+                        isCancel: item.raw.isCancel ? true : nil
                     ))
                 }
-                if enriched.count <= 36 {
+                let liveMenuControls = enriched.filter { $0.container == "menu" || $0.role == kAXMenuItemRole }
+                let hasMenuOverlay = AgentPointer.activePopupMenuExposure(pid: pid, parentBounds: local.bounds) != nil
+                if !liveMenuControls.isEmpty || hasMenuOverlay {
+                    hasOpenMenu = true
+                    openMenuItemCount = liveMenuControls.count
+                }
+                // Active Menu Input Ownership: when a live popup menu owns input and exposes its items,
+                // scope `controlItems` strictly to the active menu so underlying disabled/blocked sheet
+                // controls (Print, Cancel, opener) are never offered as clickable candidates.
+                if !liveMenuControls.isEmpty {
+                    controlItems = Array(liveMenuControls.prefix(36))
+                } else if enriched.count <= 36 {
                     controlItems = enriched
                 } else {
                     // Universal rank-before-cut: always preserve visible interactive input fields
@@ -1555,6 +1575,7 @@ final class PanelTabController {
             hierarchy.append(frontWindowTitle + suffix)
         }
         if hasSheetOrDialog { hierarchy.append("active dialog/sheet") }
+        if hasOpenMenu { hierarchy.append("active popup menu") }
         let regionSummaries: [AgentWorldSnapshot.RegionSummary]? = regionCounts.isEmpty
             ? nil
             : regionCounts.keys.sorted().map { .init(name: $0, count: regionCounts[$0]!) }
@@ -1563,13 +1584,17 @@ final class PanelTabController {
         let desktopArea = max(1.0, desktopDisplayBounds.width * desktopDisplayBounds.height)
         let desktopExposedArea = desktopExposureNow.regions.reduce(0.0) { $0 + ($1.width * $1.height) }
         let desktopExposedPct = Int(((desktopExposedArea / desktopArea) * 100.0).rounded())
+        let activeSurface: String? = hasOpenMenu ? "menu" : (hasSheetOrDialog ? "sheet" : nil)
         let envContext = AgentWorldSnapshot.EnvironmentContext(
             readability: readability,
             embeddedSurface: embeddedSurface,
             hasSheetOrDialog: hasSheetOrDialog,
             hierarchy: hierarchy,
             regions: regionSummaries,
-            desktopExposedPct: desktopExposedPct > 0 ? desktopExposedPct : nil
+            desktopExposedPct: desktopExposedPct > 0 ? desktopExposedPct : nil,
+            hasOpenMenu: hasOpenMenu ? true : nil,
+            activeSurface: activeSurface,
+            menuItemCount: hasOpenMenu ? openMenuItemCount : nil
         )
 
         let effectiveWindowTitle = frontWindowTitle.isEmpty
@@ -1626,6 +1651,29 @@ final class PanelTabController {
         if SecretRedactor.isPasswordManager(bundleID: ocrApp?.bundleIdentifier, appName: win.appName, windowTitle: win.title) {
             CCTrace.event("agent.ocr", ["items": 0, "raw": 0, "blocked_pw_mgr": 1])
             return []
+        }
+        // Active Popup Menu Scope: when an owned popup menu (layer >= 25, e.g. Print sheet's
+        // PDF ▾ NSMenu at layer 101) currently owns input, OCR strictly the active popup menu
+        // surface (including parts extending beyond `win.bounds`) and exclude underlying sheet
+        // buttons so Print/Cancel cannot leak into `screen_text`!
+        if let menuRes = try? await DisplayReading.visiblePopupMenuLines(pid: win.pid, parentBounds: win.bounds, accurate: false),
+           !menuRes.lines.isEmpty {
+            let rawMenuItems: [AgentWorldSnapshot.OCRItem] = menuRes.lines.compactMap { line -> AgentWorldSnapshot.OCRItem? in
+                guard !SecretRedactor.containsSensitiveSecret(line.text),
+                      let safeText = QwenPrivacy.name(line.text) ?? (line.text.count <= 80 && !line.text.contains("@") ? line.text : nil) else {
+                    return nil
+                }
+                let cx = line.x + line.w / 2
+                let cy = line.y + line.h / 2
+                return AgentWorldSnapshot.OCRItem(id: 0, text: safeText, pos: "menu", scope: "menu", x: cx, y: cy)
+            }
+            let menuItems: [AgentWorldSnapshot.OCRItem] = rawMenuItems.prefix(48).enumerated().map { idx, item in
+                AgentWorldSnapshot.OCRItem(id: idx + 1, text: item.text, pos: item.pos, scope: "menu", x: item.x, y: item.y)
+            }
+            if !menuItems.isEmpty {
+                CCTrace.event("agent.ocr", ["items": menuItems.count, "raw": menuRes.lines.count, "menu_scope": 1])
+                return menuItems
+            }
         }
         guard let anchors = await world.ocrProvider?(win.id, win.pid) else {
             CCTrace.event("agent.ocr", ["items": 0, "raw": 0])
@@ -1724,7 +1772,7 @@ final class PanelTabController {
             selected = top.map(\.idx).sorted().map { allItems[$0] }
         }
         let numbered = selected.enumerated().map { idx, item in
-            AgentWorldSnapshot.OCRItem(id: 501 + idx, text: item.text, pos: item.pos, x: item.x, y: item.y)
+            AgentWorldSnapshot.OCRItem(id: 501 + idx, text: item.text, pos: item.pos, scope: "desktop", x: item.x, y: item.y)
         }
         CCTrace.event("agent.ocr_desktop", ["items": numbered.count, "raw": allItems.count, "exposed_pct": res.exposedPct])
         return numbered
@@ -2435,9 +2483,36 @@ final class PanelTabController {
                     let lWords = Set(labelNorm.split(separator: " ").filter { $0.count >= 3 })
                     return !tWords.isEmpty && !tWords.isDisjoint(with: lWords) ? ctrl : nil
                 }()
-                if let controlID, let ctrl = matchedControlByID {
+                if let controlID {
+                    guard let ctrl = matchedControlByID else {
+                        let actualLabel = snapshot.controls.first(where: { $0.id == controlID })?.label ?? "unknown"
+                        throw VoiceFailure("Refused click: control_id \(controlID) (“\(actualLabel)”) does not match requested target “\(target)”. Nothing clicked.")
+                    }
+                    guard ctrl.enabled != false else {
+                        throw VoiceFailure("Refused click: control “\(ctrl.label)” (\(controlID)) is disabled.")
+                    }
                     if !confirmed && VoiceControl.isSensitiveAction(ctrl.label) {
                         throw VoiceFailure("Refused unconfirmed click on sensitive control “\(ctrl.label)”.")
+                    }
+                    // For split buttons / AXMenuButton / AXPopUpButton offering AXShowMenu when no menu
+                    // is open yet, invoke AXShowMenu directly before falling back to a screen click so
+                    // the disclosure menu opens deterministically instead of firing the primary face.
+                    if !doubleClick,
+                       snapshot.environment.hasOpenMenu != true,
+                       (ctrl.actions?.contains("show_menu") == true),
+                       (ctrl.role == "AXMenuButton" || ctrl.role == "AXPopUpButton"),
+                       let focus = try? AgentPointer.focusedIdentity(pid: pid),
+                       let (verb, point) = try? AgentPointer.pressNativeControl(
+                           pid: pid, expectedFocus: focus, label: ctrl.label, role: ctrl.role,
+                           activate: true, preferShowMenu: true, isCurrent: { !Task.isCancelled }
+                       ) {
+                        if let win = self.world.model.frontWindow, win.pid == pid {
+                            if let point {
+                                self.cursorOverlay?.indicateAction(to: .screen(point, surface: .init(id: win.id, pid: pid)), activity: .press)
+                            }
+                            self.world.invalidateWindow(pid: pid, windowID: win.id)
+                        }
+                        return "\(verb) “\(ctrl.label)” in \(appName)."
                     }
                     // Pre-act fresh AX re-find (Skyfall/Freefall/DeskDive rule): never blindly click
                     // stale snapshot coordinates. Re-locate the live control in AX first; if the live
@@ -2524,13 +2599,23 @@ final class PanelTabController {
                     return "\(doubleClick ? "Double-clicked" : "Clicked") “\(ctrl.label)” in \(appName)."
                 }
                 // 0b. If the model selected a specific numbered OCR/visual anchor (`anchor_id`), click it directly
-                //     after verifying exposure and sensitivity (disambiguates duplicate labels like Rex rows).
-                if let anchorID, let hit = ocr.first(where: { $0.id == anchorID }) {
+                //     after verifying target-identity agreement, exposure, and sensitivity (never fall through!).
+                if let anchorID {
+                    guard let hit = ocr.first(where: { $0.id == anchorID }) else {
+                        throw VoiceFailure("Anchor #\(anchorID) is no longer visible. Re-observing.")
+                    }
+                    let tTrim = target.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let isLiteralAnchorTarget = tTrim == "#\(anchorID)" || tTrim == "\(anchorID)"
+                    if !isLiteralAnchorTarget, !tTrim.isEmpty, !hit.text.isEmpty,
+                       tTrim.caseInsensitiveCompare(hit.text) != .orderedSame,
+                       !VoiceAgentLoop.hasLexicalOverlap(query: tTrim, label: hit.text) {
+                        throw VoiceFailure("Refused click: anchor #\(anchorID) (“\(hit.text)”) does not match requested target “\(tTrim)”. Nothing clicked.")
+                    }
                     if !confirmed && VoiceControl.isSensitiveAction(hit.text) {
                         throw VoiceFailure("Refused unconfirmed click on sensitive control “\(hit.text)”.")
                     }
                     let pt = CGPoint(x: hit.x, y: hit.y)
-                    let isDesktopAnchor = (hit.pos?.hasPrefix("desktop") == true)
+                    let isDesktopAnchor = (hit.scope == "desktop") || (hit.pos?.hasPrefix("desktop") == true)
                     let preClickWin = isDesktopAnchor ? nil : (self.world.model.frontWindow?.pid == pid ? self.world.model.frontWindow : nil)
                     let preClickWinID = preClickWin?.id ?? snapshot.frontWindowID
                     let preClickBounds = preClickWin?.bounds

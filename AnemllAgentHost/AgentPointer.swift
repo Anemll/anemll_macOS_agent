@@ -241,6 +241,35 @@ final class AgentPointer {
         return false
     }
 
+    /// Returns the exposed bounds + exposure geometry of an active elevated popup menu window
+    /// owned by `pid` (e.g. `NSMenu` at `kCGPopUpMenuWindowLevel = 101`, or a popover `layer >= 25`)
+    /// that is NOT covered by foreign windows. Used to scope OCR and input strictly to the active
+    /// popup menu even when it extends beyond `parentBounds`.
+    static func activePopupMenuExposure(pid: pid_t, parentBounds: CGRect) -> DesktopExposure? {
+        let stack = surfaces()
+        var displays = [CGDirectDisplayID](repeating: 0, count: 32), count: UInt32 = 0
+        guard CGGetActiveDisplayList(32, &displays, &count) == .success, count > 0 else { return nil }
+        let displayRects = displays.prefix(Int(count)).map(CGDisplayBounds)
+        // macOS NSMenu popups sit at kCGPopUpMenuWindowLevel (101); avoid tiny tooltips (< 60x28).
+        for (idx, win) in stack.enumerated() {
+            guard win.pid == pid, win.layer >= 25,
+                  win.bounds.width >= 60, win.bounds.height >= 28 else { continue }
+            // Must be near or overlapping the parent window/sheet (within 240 pt margin) so
+            // unrelated status-bar items on another corner of the display are never mistaken for a sheet popup.
+            let expandedParent = parentBounds.insetBy(dx: -240, dy: -240)
+            guard win.bounds.intersects(expandedParent) else { continue }
+            let above: [CGRect] = stack.prefix(idx).compactMap { cover in
+                // Submenus of the same app (higher layer) don't occlude their own menu surface;
+                // ALL foreign app windows DO occlude strictly.
+                if cover.pid == pid && cover.layer > win.layer { return nil }
+                return cover.bounds
+            }
+            let exp = DesktopExposure(bounds: win.bounds, displays: displayRects, above: above)
+            if !exp.regions.isEmpty { return exp }
+        }
+        return nil
+    }
+
     /// Strictly exposed desktop regions on `displayBounds` (subtracting EVERY visible window,
     /// overlay, password manager, and AnemllAgentHost panel on that display). Never reads behind
     /// any window. Used for explicit `scope:"desktop"` perception and bare-desktop inspection
@@ -1062,16 +1091,40 @@ private extension AgentPointer {
                     : ([values[kAXTitleAttribute], values[kAXDescriptionAttribute]]
                         .compactMap { $0 as? String }.first { !$0.isEmpty } ?? "")
                 if labelsOnly {
-                    if !title.isEmpty, role != "AXHeading", values[kAXEnabledAttribute] as? Bool != false {
+                    let isEnabledVal = values[kAXEnabledAttribute] as? Bool ?? true
+                    let isDisclosureRole = role == "AXMenuButton" || role == "AXPopUpButton" || role == "AXDisclosureTriangle"
+                    var rawActions: CFArray?
+                    let axActions: [String] = (AXUIElementCopyActionNames(element, &rawActions) == .success ? (rawActions as? [String]) : nil) ?? []
+                    var capActions = [String]()
+                    if axActions.contains(kAXPressAction) { capActions.append("press") }
+                    if axActions.contains(kAXShowMenuAction) { capActions.append("show_menu") }
+                    let effectiveTitle: String = {
+                        if !title.isEmpty { return title }
+                        // Preserve unlabeled disclosure/menu controls when AX role + actions establish function.
+                        if isDisclosureRole && (!capActions.isEmpty) {
+                            let roleDesc = (attribute(element, kAXRoleDescriptionAttribute) as? String ?? "")
+                                .trimmingCharacters(in: .whitespacesAndNewlines)
+                            return roleDesc.isEmpty ? "Menu" : String(roleDesc.prefix(40))
+                        }
+                        return ""
+                    }()
+                    // Keep enabled controls, plus disabled dialog/sheet buttons (marked enabled=false) so
+                    // the host & planner know a button (e.g. Print with No Printer Selected) is disabled!
+                    let keepDisabledContext = !isEnabledVal && (container == "dialog" || container == "sheet") && role == "AXButton"
+                    if !effectiveTitle.isEmpty, role != "AXHeading", (isEnabledVal || keepDisabledContext) {
                         let kind = values[kAXSubroleAttribute] as? String == "AXTabButton" ? "AXTab" : role
                         controlBounds.append(clickRect)
-                        controls.append([
-                            "label": title,
+                        var entry: [String: Any] = [
+                            "label": effectiveTitle,
                             "role": kind,
                             "container": container,
                             "x": Int(clickRect.midX.rounded()),
-                            "y": Int(clickRect.midY.rounded())
-                        ])
+                            "y": Int(clickRect.midY.rounded()),
+                            "enabled": isEnabledVal,
+                            "ax_identity": AXIdentity(element)
+                        ]
+                        if !capActions.isEmpty { entry["actions"] = capActions }
+                        controls.append(entry)
                     }
                 } else {
                     var item: [String: Any] = [
@@ -1360,6 +1413,7 @@ extension AgentPointer {
     /// AXPress (or AXConfirm / double-click activation for a row/cell).
     static func pressNativeControl(pid: pid_t, expectedFocus: AXIdentity, label: String,
                                    role expectedRole: String? = nil, activate: Bool = true, inspectOnly: Bool = false,
+                                   preferShowMenu: Bool = false,
                                    isCurrent: () -> Bool = { !Task.isCancelled }) throws -> (verb: String, point: CGPoint?) {
         let stale = Failure.actionUnavailable("The window changed. Nothing clicked.")
         guard AXIsProcessTrusted() else { throw Failure.accessibilityRequired }
@@ -1486,6 +1540,11 @@ extension AgentPointer {
             throw Failure.actionUnavailable("Couldn’t focus field “\(label)” via Accessibility.")
         }
 
+        if (preferShowMenu || !actionNames.contains(kAXPressAction)) && actionNames.contains(kAXShowMenuAction) {
+            let status = AXUIElementPerformAction(hit.element, kAXShowMenuAction as CFString)
+            guard status == .success else { throw Failure.actionFailed(status) }
+            return ("Opened menu", center)
+        }
         guard actionNames.contains(kAXPressAction) else {
             throw Failure.actionUnavailable("Control “\(label)” cannot be pressed via Accessibility.")
         }
@@ -1720,10 +1779,36 @@ extension AgentPointer {
         let container: String
         let x: Int
         let y: Int
+        let enabled: Bool
+        let actions: [String]
+        let isDefault: Bool
+        let isCancel: Bool
+
+        init(
+            label: String,
+            role: String,
+            container: String,
+            x: Int,
+            y: Int,
+            enabled: Bool = true,
+            actions: [String] = [],
+            isDefault: Bool = false,
+            isCancel: Bool = false
+        ) {
+            self.label = label
+            self.role = role
+            self.container = container
+            self.x = x
+            self.y = y
+            self.enabled = enabled
+            self.actions = actions
+            self.isDefault = isDefault
+            self.isCancel = isCancel
+        }
     }
 
     /// Preserves every distinct visible exposed control in tree order (never merges duplicates),
-    /// carrying its real AX container role and verified Quartz center coordinates.
+    /// carrying its real AX container role, capability actions, default/cancel identity, and verified Quartz center coordinates.
     static func focusedStructuredControls(pid: pid_t, includeTitle: Bool = false) throws ->
         (focus: AXIdentity, controls: [StructuredControl], window: String, bounds: CGRect, reasons: [ScanReason]) {
         guard AXIsProcessTrusted() else { throw Failure.accessibilityRequired }
@@ -1735,7 +1820,23 @@ extension AgentPointer {
         let window = includeTitle && exposure(pid: pid, bounds: bounds)?.state == .visible
             ? attribute(root, kAXTitleAttribute) as? String ?? "" : ""
         guard try focusedIdentity(pid: pid) == focus else { throw Failure.windowNotFound }
-        var items: [StructuredControl] = snapshot.controls.compactMap { entry in
+        // Inspect live AppKit AXDefaultButton and AXCancelButton attributes on root + attached AXSheets
+        // so real macOS dialogs (where buttons expose role == "AXButton") carry exact commit/cancel identity.
+        var defaultIDs = [AXIdentity]()
+        var cancelIDs = [AXIdentity]()
+        var dialogContainers: [AXUIElement] = [root]
+        if let sheets = attribute(root, "AXSheets") as? [AXUIElement] {
+            dialogContainers.append(contentsOf: sheets.prefix(4))
+        }
+        for dc in dialogContainers {
+            if let defEl = elementAttribute(dc, kAXDefaultButtonAttribute) {
+                defaultIDs.append(AXIdentity(defEl))
+            }
+            if let canEl = elementAttribute(dc, kAXCancelButtonAttribute) {
+                cancelIDs.append(AXIdentity(canEl))
+            }
+        }
+        var items: [StructuredControl] = snapshot.controls.compactMap { entry -> StructuredControl? in
             guard let label = entry["label"] as? String else { return nil }
             let clean = label.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !clean.isEmpty else { return nil }
@@ -1743,7 +1844,15 @@ extension AgentPointer {
             let container = (entry["container"] as? String) ?? "window"
             let x = (entry["x"] as? Int) ?? 0
             let y = (entry["y"] as? Int) ?? 0
-            return StructuredControl(label: clean, role: role, container: container, x: x, y: y)
+            let enabled = (entry["enabled"] as? Bool) ?? true
+            let actions = (entry["actions"] as? [String]) ?? []
+            let axID = entry["ax_identity"] as? AXIdentity
+            let isDefault = (role == "AXDefaultButton") || (axID.map { defaultIDs.contains($0) } ?? false)
+            let isCancel = (role == "AXCancelButton") || (axID.map { cancelIDs.contains($0) } ?? false)
+            return StructuredControl(
+                label: clean, role: role, container: container, x: x, y: y,
+                enabled: enabled, actions: actions, isDefault: isDefault, isCancel: isCancel
+            )
         }
         // Surface live open transient popup menus (e.g. Print sheet's `PDF ▾` NSMenu) that macOS
         // attaches to AXApplication OR to a sheet/AXMenuButton/AXPopUpButton, even when the popup
