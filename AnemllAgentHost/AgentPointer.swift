@@ -1425,22 +1425,34 @@ extension AgentPointer {
         return attribute(root, "AXFullScreen") as? Bool == true
     }
 
-    /// Detects whether the focused window is a modal dialog/sheet or currently
-    /// presents a child AXSheet / AXDialog (by AX role/subrole, never by text).
+    /// Detects whether the focused or main window is a modal dialog/sheet or currently
+    /// presents a child AXSheet / AXDialog / AXModal (by AX attributes/role/subrole, never by text).
     static func hasSheetOrDialog(pid: pid_t) -> Bool {
         guard AXIsProcessTrusted() else { return false }
         let app = timed(AXUIElementCreateApplication(pid))
-        guard let root = try? focusedWindow(in: app, pid: pid) else { return false }
-        let role = attribute(root, kAXRoleAttribute) as? String ?? ""
-        let subrole = attribute(root, kAXSubroleAttribute) as? String ?? ""
-        if role == kAXSheetRole || subrole == kAXDialogSubrole || subrole == kAXSystemDialogSubrole || subrole == "AXSheet" {
-            return true
+        var roots = [AXUIElement]()
+        if let focused = try? focusedWindow(in: app, pid: pid) { roots.append(focused) }
+        if let main = elementAttribute(app, kAXMainWindowAttribute),
+           !roots.contains(where: { CFEqual($0, main) }) {
+            roots.append(main)
         }
-        if let children = attribute(root, kAXChildrenAttribute) as? [AXUIElement] {
-            for child in children.prefix(24) {
-                let cRole = attribute(child, kAXRoleAttribute) as? String ?? ""
-                let cSub = attribute(child, kAXSubroleAttribute) as? String ?? ""
-                if cRole == kAXSheetRole || cSub == kAXDialogSubrole || cSub == kAXSystemDialogSubrole {
+        guard !roots.isEmpty else { return false }
+        func isModalElement(_ el: AXUIElement) -> Bool {
+            if attribute(el, "AXModal") as? Bool == true { return true }
+            let role = attribute(el, kAXRoleAttribute) as? String ?? ""
+            let subrole = attribute(el, kAXSubroleAttribute) as? String ?? ""
+            return role == kAXSheetRole
+                || subrole == kAXDialogSubrole
+                || subrole == kAXSystemDialogSubrole
+                || subrole == "AXSheet"
+        }
+        for root in roots {
+            if isModalElement(root) { return true }
+            if let sheets = attribute(root, "AXSheets") as? [AXUIElement], !sheets.isEmpty {
+                return true
+            }
+            if let children = attribute(root, kAXChildrenAttribute) as? [AXUIElement] {
+                for child in children.prefix(32) where isModalElement(child) {
                     return true
                 }
             }

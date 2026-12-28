@@ -1508,16 +1508,18 @@ final class PanelTabController {
                 }
             }
             // Include up to 12 utterance-relevant enabled menu paths so the planner doesn't guess.
-            // Filter out transient 3rd-level dynamic history/recent/bookmark entries unless explicitly requested.
+            // Zero hardcoded English allowlists: in native apps, retain 3rd-level menu paths (e.g.
+            // File -> Open Recent -> <host>) for local lexical + EmbeddingGemma ranking; in browsers,
+            // prune massive 3rd-level History/Bookmarks submenus unless a leaf/submenu overlaps the utterance.
             let normUtterance = VoiceEndpoint.words(text)
-            let wantsDynamicHistory = ["recent", "recently", "closed", "bookmark", "bookmarks", "browser history"].contains { normUtterance.contains($0) }
+            let uttWords = Set(normUtterance.split(separator: " ").map(String.init).filter { $0.count >= 2 })
             let enabledMenus = scan.menus.filter { entry in
                 guard entry.enabled else { return false }
-                if !wantsDynamicHistory, entry.path.count >= 3 {
+                if appProfile == "browser", entry.path.count >= 3 {
                     let top = entry.path[0].lowercased()
-                    let sub = entry.path[1].lowercased()
-                    if top == "history" || top == "bookmarks" || sub.contains("recent") {
-                        return false
+                    if top == "history" || top == "bookmarks" {
+                        let entryWords = Set(VoiceEndpoint.words(entry.displayPath).split(separator: " ").map(String.init).filter { $0.count >= 2 })
+                        return !entryWords.isDisjoint(with: uttWords)
                     }
                 }
                 return true
@@ -2261,6 +2263,11 @@ final class PanelTabController {
                    let liveWin = self.world.model.frontWindow, liveWin.pid == pid, liveWin.id != expectedWin {
                     throw VoiceFailure("Active window in \(appName) changed since observation. Re-observing.")
                 }
+                // Serialized writer modal-scope recheck: if a modal sheet/dialog appeared after observation,
+                // refuse to dispatch a click against the now-blocked parent window!
+                if !snapshot.environment.hasSheetOrDialog && AgentPointer.hasSheetOrDialog(pid: pid) {
+                    throw VoiceFailure("A dialog or sheet appeared in \(appName) before clicking. Re-observing.")
+                }
                 // If the planner tried to click a tab strip entry for the tab that is ALREADY active,
                 // tell it clearly so it inspects the current page instead of looping on the tab bar.
                 if let activeTab = snapshot.tabs.first(where: \.active),
@@ -2652,10 +2659,30 @@ final class PanelTabController {
         case .pressKey(let keys, let count):
             let app = try verifyBoundForeground(snapshot: snapshot)
             let pid = app.processIdentifier
+            let appName = app.localizedName ?? "app"
             let repeatCount = max(1, min(10, count))
             voice.releasePanelFocus?()
             try await Task.sleep(for: .milliseconds(40))
             return try await ActionCoordinator.shared.perform {
+                if AgentPointer.hasSheetOrDialog(pid: pid) {
+                    let modalSnap = AgentWorldSnapshot(
+                        frontApp: appName,
+                        appProfile: snapshot.appProfile,
+                        frontWindow: snapshot.frontWindow,
+                        environment: .init(
+                            readability: snapshot.environment.readability,
+                            embeddedSurface: snapshot.environment.embeddedSurface,
+                            hasSheetOrDialog: true
+                        ),
+                        tabs: [],
+                        controls: snapshot.controls,
+                        runningApps: [],
+                        installedApps: []
+                    )
+                    if let violation = VoiceAgentLoop.modalScopeViolation(call: .pressKey(keys: keys, count: count), snapshot: modalSnap) {
+                        throw VoiceFailure(violation)
+                    }
+                }
                 for i in 0..<repeatCount {
                     guard Self.sendHotkey(keys) else {
                         throw VoiceFailure("Unsupported or failed key combination: \(keys.joined(separator: "+")).")
@@ -2668,7 +2695,7 @@ final class PanelTabController {
                     self.world.invalidateWindow(pid: pid, windowID: win.id)
                 }
                 let suffix = repeatCount > 1 ? " ×\(repeatCount)" : ""
-                return "Pressed \(keys.joined(separator: "+"))\(suffix) in \(app.localizedName ?? "app")."
+                return "Pressed \(keys.joined(separator: "+"))\(suffix) in \(appName)."
             }
 
         case .pressMenu(let path):
@@ -2677,6 +2704,9 @@ final class PanelTabController {
             let appName = app.localizedName ?? "app"
             voice.releasePanelFocus?()
             return try await ActionCoordinator.shared.perform {
+                if AgentPointer.hasSheetOrDialog(pid: pid) {
+                    throw VoiceFailure("Blocked by open dialog/sheet in \(appName): parent menu “\(path.joined(separator: " → "))” cannot receive input until the dialog is resolved.")
+                }
                 _ = try DesktopDirectory.pressMenuItem(pid: pid, path: path, allowConfirmed: confirmed)
                 if let win = self.world.model.frontWindow, win.pid == pid {
                     self.world.invalidateWindow(pid: pid, windowID: win.id)

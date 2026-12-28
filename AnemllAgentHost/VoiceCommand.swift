@@ -47,6 +47,12 @@ enum VoiceCommand: Equatable {
               !isDictation(text),
               (try? resolve(text,label:"OPEN")) == nil else { return false }
         let words = text.trimmingCharacters(in:.whitespaces)
+        // Explicit imperative prohibitions ("do not click ...", "don't open ...", "never ...")
+        // are NEVER questions even though "do" starts interrogatives.
+        if words.range(of: #"(?i)^(?:do\s+not|don['’]?t|never)\b"#, options: .regularExpression) != nil,
+           !words.hasSuffix("?") {
+            return false
+        }
         return words.hasSuffix("?") || words.range(
             of:#"(?i)^(?:what|where|when|why|which|whose|who|how|is|are|can|could|will|would|does|did|do|should|explain|tell me)\b.+"#,
             options:.regularExpression) != nil

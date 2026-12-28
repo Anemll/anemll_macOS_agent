@@ -936,17 +936,34 @@ enum AgentToolCall: Equatable, Sendable {
         }
     }
 
-    /// True for tools that commit or submit a dialog/operation (e.g. Save/Export/OK or Return in a sheet).
-    var isCommitAction: Bool {
+    /// True for tools that structurally commit/submit a dialog (AXDefaultButton, Return key, or menu).
+    /// Zero hardcoded English button labels — driven strictly by macOS Accessibility roles.
+    func isCommitAction(snapshot: AgentWorldSnapshot) -> Bool {
         switch self {
         case .pressKey(let keys, _):
             return Self.canonicalKeys(keys) == ["return"]
-        case .click(let target, _, _, _):
-            let w = target.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            return ["save", "export", "ok", "print", "create", "done", "apply", "submit", "continue", "download", "open"].contains(w)
-                || w.hasPrefix("save ") || w.hasPrefix("export ")
+        case .click(_, _, _, let cid):
+            if let cid, let ctrl = snapshot.controls.first(where: { $0.id == cid }) {
+                return ctrl.role == "AXDefaultButton"
+            }
+            return false
         case .pressMenu:
             return true
+        default:
+            return false
+        }
+    }
+
+    /// True for tools that structurally cancel a sheet/dialog (Escape key or AXCancelButton).
+    func isCancelAction(snapshot: AgentWorldSnapshot) -> Bool {
+        switch self {
+        case .pressKey(let keys, _):
+            return Self.canonicalKeys(keys) == ["escape"]
+        case .click(_, _, _, let cid):
+            if let cid, let ctrl = snapshot.controls.first(where: { $0.id == cid }) {
+                return ctrl.role == "AXCancelButton"
+            }
+            return false
         default:
             return false
         }
@@ -1024,6 +1041,15 @@ enum AgentToolCall: Equatable, Sendable {
     }
 }
 
+/// Privacy-safe filesystem verification receipt for newly saved/exported files
+/// (records ONLY filename, folder path, byte size, and mtime — never reads file contents).
+struct VerifiedFileArtifact: Equatable, Sendable {
+    let fileName: String
+    let folderPath: String
+    let byteSize: Int64
+    let modifiedAt: Date
+}
+
 /// Host-supplied runtime closures for executing the macOS primitives.
 /// Keeps VoiceAgentLoop pure Swift and independently unit-testable.
 struct AgentToolRuntime {
@@ -1042,6 +1068,10 @@ struct AgentToolRuntime {
     var onWorldMismatch: (@MainActor (String, DesktopWorldModel.Diagnosis, Bool) -> Void)? = nil
     /// Read existing state only. A stale observation invalidates telemetry, never an action.
     var shadowSnapshotCurrent: (@MainActor (AgentWorldSnapshot) -> Bool)? = nil
+    /// Optional filesystem artifact verifier (`(expectedName, folderHint, sinceDate) -> VerifiedFileArtifact?`).
+    /// In live macOS runs, nil falls back to `VoiceAgentLoop.defaultVerifySavedFile(...)`; unit tests
+    /// can inject a deterministic temp-directory verifier without touching user home folders.
+    var verifySavedFile: (@MainActor (String?, String?, Date) async -> VerifiedFileArtifact?)? = nil
     var settleDelay: Duration = .milliseconds(250)
     var verifyRetryDelay: Duration = .milliseconds(350)
 }
@@ -1178,8 +1208,21 @@ final class VoiceAgentLoop {
         var artifacts: [TaskArtifact] = []
 
         struct GoalItem: Codable, Equatable, Sendable {
+            enum ExpectedEffect: String, Codable, Equatable, Sendable {
+                case anyChange = "any_change"
+                case appActive = "app_active"
+                case windowOrTabChanged = "window_or_tab_changed"
+                case dialogOpened = "dialog_opened"
+                case dialogClosed = "dialog_closed"
+                case fileCreated = "file_created"
+                case controlChanged = "control_changed"
+                case screenInspected = "screen_inspected"
+            }
+
             let id: String          // "g1", "g2", ...
             var description: String
+            var expect: ExpectedEffect = .anyChange
+            var target: String? = nil
             var status: String      // "pending" | "verified" | "blocked"
             var evidence: String?
         }
@@ -1188,8 +1231,13 @@ final class VoiceAgentLoop {
             let id: String          // "art_1", "art_2", ...
             let kind: String        // "file" | "window" | "tab"
             let name: String
-            let location: String?
+            /// Privacy-safe destination alias (e.g. "Downloads", "Desktop", or app name — NEVER an absolute path).
+            var location: String?
+            /// Private local-only directory path (NEVER serialized into planner prompts or trace logs).
+            var localPath: String? = nil
             let createdAtStep: Int
+            var verifiedOnDisk: Bool = false
+            var byteSize: Int64? = nil
         }
 
         var clarificationSummary: String {
@@ -1218,7 +1266,7 @@ final class VoiceAgentLoop {
         }
 
         var checklistSummary: String {
-            guard checklist.count >= 2 else { return "" }
+            guard checklist.count >= 2 || (checklist.count == 1 && checklist[0].expect != .anyChange) else { return "" }
             let parts = checklist.map { item -> String in
                 switch item.status {
                 case "verified": return "\(item.id):done(\(item.description))"
@@ -1233,7 +1281,8 @@ final class VoiceAgentLoop {
             guard !artifacts.isEmpty else { return "" }
             let parts = artifacts.map { art -> String in
                 let loc = art.location.map { " in \($0)" } ?? ""
-                return "\(art.id): \(art.kind) \"\(art.name)\"\(loc) (step \(art.createdAtStep))"
+                let diskTag = art.verifiedOnDisk ? " [verified on disk]" : ""
+                return "\(art.id): \(art.kind) \"\(art.name)\"\(loc)\(diskTag) (step \(art.createdAtStep))"
             }
             return "[" + parts.joined(separator: ", ") + "]"
         }
@@ -1306,9 +1355,14 @@ final class VoiceAgentLoop {
     /// shortlist for Qwen ONLY when controls exceed 28 (avoids blinding Qwen on normal 10-28 control screens).
     var enableJeffRankerForQwen: Bool = false
     var qwenRankedShortlistLimit: Int = 14
-    /// Uses already-finished parallel balanced Jeff V4 scores (0 ms added latency) to veto speculative
-    /// zero-lexical-overlap substitute clicks when Jeff strongly abstains (`none >= 0.65`, `proposed < 0.12`).
-    var enableJeffSubstituteVeto: Bool = true
+    /// When true, balanced Jeff V4 vetoes zero-lexical-overlap clicks when `none >= 0.65 && proposed < 0.12`.
+    /// Default false (log-only shadow telemetry `agent.jeff_veto_shadow`) so indirect semantic clicks
+    /// ("spreadsheet from Microsoft" -> Excel) are never falsely blocked into Yes/No prompts.
+    var enableJeffSubstituteVeto: Bool = false
+    /// When true, target-vs-control_id lexical mismatch halts the turn; default false (log-only
+    /// `agent.control_id_mismatch_shadow`) so valid synonyms ("Sign In" -> "Log In") never abort turns.
+    /// Nonexistent `control_id` (not present in snapshot) is ALWAYS rejected deterministically.
+    var enforceMisboundControlGuard: Bool = false
     /// Allows the verified literal-only fast path to fire on individual sub-goal steps of a host-owned
     /// multi-step checklist (skipping sheets with editable text fields and falling back to Qwen on any miss).
     var enableMultiStepFastPath: Bool = true
@@ -1319,7 +1373,18 @@ final class VoiceAgentLoop {
     private var qwenSessionTokens: Int = 0
     private var qwenSessionSnapshot: AgentWorldSnapshot? = nil
     private static let maxQwenSessionTokens = 12000
-    private static let maxQwenSessionMessages = 36
+    private static let maxQwenSessionMessages = 32
+    private static let maxLocalForgeSessionTokens = 6500
+    private static let maxLocalForgeSessionMessages = 16
+    /// Enables real macOS `FileManager` verification when a `.fileCreated` subgoal or Save sheet
+    /// completes (checks standard user folders or injected `runtime.verifySavedFile`).
+    var enableFilesystemArtifactVerification: Bool = {
+        #if COMMAND_PANEL_TESTS
+        return false
+        #else
+        return true
+        #endif
+    }()
     /// Enabled by default in the live host; off by default in isolated unit tests unless explicitly enabled.
     var enableCrossTurnPrefixCache: Bool = {
         #if COMMAND_PANEL_TESTS
@@ -1394,8 +1459,9 @@ final class VoiceAgentLoop {
         }
     }
 
-    /// Optional `"plan": ["step 1", "step 2"]` extractor from planner JSON (keeps `parseStep` tuple unchanged).
-    static func parsePlanSteps(raw: String) -> [String]? {
+    /// Structured model-generated plan extractor validated strictly by Swift (zero sentence splitting,
+    /// zero hardcoded English verb/extension heuristics). Maps `expect` strictly to `ExpectedEffect`.
+    static func parseValidatedPlan(raw: String, utterance: String = "") -> [TaskRecord.GoalItem]? {
         var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.hasPrefix("```") {
             if let nl = text.firstIndex(of: "\n") { text = String(text[text.index(after: nl)...]) }
@@ -1404,118 +1470,269 @@ final class VoiceAgentLoop {
         guard let start = text.firstIndex(of: "{"), let end = text.lastIndex(of: "}"), start < end,
               let data = String(text[start...end]).data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let rawPlan = obj["plan"] as? [String] else { return nil }
-        let cleaned = rawPlan.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-        return cleaned.count >= 2 ? Array(cleaned.prefix(8)) : nil
+              let rawPlan = obj["plan"] as? [Any], !rawPlan.isEmpty else { return nil }
+
+        var items: [TaskRecord.GoalItem] = []
+        for entry in rawPlan.prefix(6) {
+            let desc: String
+            var exp: TaskRecord.GoalItem.ExpectedEffect = .anyChange
+            var target: String? = nil
+            if let s = entry as? String {
+                desc = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            } else if let dict = entry as? [String: Any],
+                      let g = (dict["goal"] as? String ?? dict["description"] as? String ?? dict["step"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !g.isEmpty {
+                desc = g
+                if let rawExp = (dict["expect"] as? String ?? dict["outcome"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                   let parsed = TaskRecord.GoalItem.ExpectedEffect(rawValue: rawExp) {
+                    exp = parsed
+                }
+                if let rawTgt = (dict["target"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !rawTgt.isEmpty {
+                    target = String(rawTgt.prefix(80))
+                }
+            } else {
+                continue
+            }
+            guard !desc.isEmpty else { continue }
+            items.append(TaskRecord.GoalItem(
+                id: "g\(items.count + 1)",
+                description: String(desc.prefix(100)),
+                expect: exp,
+                target: target,
+                status: "pending",
+                evidence: nil
+            ))
+        }
+        return !items.isEmpty ? items : nil
     }
 
-    /// Derives an ordered host-owned goal checklist for multi-step commands using purely structural
-    /// sequence boundaries (preserving dates like "March 3, 2026" and single-step commands).
-    static func deriveInitialChecklist(from utterance: String) -> [TaskRecord.GoalItem] {
-        let trimmed = utterance.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !VoiceCommand.isQuestion(trimmed) else { return [] }
-        // Protect month-day-year commas ("March 3, 2026") from splitting a single clause.
-        var normalized = trimmed
-        let dateCommaPattern = #"(?<=\b[A-Za-z]{3,9}\s\d{1,2}),(?=\s+\d{4}\b)"#
-        if let regex = try? NSRegularExpression(pattern: dateCommaPattern) {
-            normalized = regex.stringByReplacingMatches(
-                in: normalized,
-                range: NSRange(normalized.startIndex..., in: normalized),
-                withTemplate: " "
-            )
-        }
-        // Split on strong sequential delimiters first.
-        var segments = [normalized]
-        for delim in [" and then ", " -> ", " then ", " after that ", ";"] {
-            segments = segments.flatMap { seg in
-                seg.components(separatedBy: delim)
-            }
-        }
-        // Split commas only when BOTH non-empty sides have >= 2 meaningful words.
-        var refined = [String]()
-        for seg in segments {
-            let parts = seg.split(separator: ",")
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty }
-            if parts.count >= 2 && parts.allSatisfy({ VoiceEndpoint.words($0).split(separator: " ").count >= 2 }) {
-                refined.append(contentsOf: parts)
-            } else {
-                let cleanSeg = seg.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ",")))
-                if !cleanSeg.isEmpty { refined.append(cleanSeg) }
-            }
-        }
-        // Split trailing " and <clause>" when BOTH sides have >= 2 meaningful words and neither is a bare noun pair.
-        var finalParts = [String]()
-        for seg in refined where !seg.isEmpty {
-            let range = seg.range(of: " and ", options: [.caseInsensitive, .backwards])
-            if let range {
-                let left = String(seg[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-                let right = String(seg[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-                let lw = VoiceEndpoint.words(left).split(separator: " ")
-                let rw = VoiceEndpoint.words(right).split(separator: " ")
-                if lw.count >= 2 && rw.count >= 2 {
-                    finalParts.append(left)
-                    finalParts.append(right)
-                    continue
+    /// Back-compat wrapper returning plain goal descriptions from `parseValidatedPlan`.
+    static func parsePlanSteps(raw: String) -> [String]? {
+        parseValidatedPlan(raw: raw)?.map(\.description)
+    }
+
+    /// Privacy-safe Swift `FileManager` check verifying that a real file matching `expectedName` or
+    /// extension was created/modified at or after `since` in the requested macOS folder.
+    /// Reads ONLY metadata (filename, size, mtime) — never reads file contents.
+    static func defaultVerifySavedFile(
+        expectedName: String?,
+        folderHint: String?,
+        since: Date,
+        searchDirectories: [URL]? = nil
+    ) -> VerifiedFileArtifact? {
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser
+        let dirs: [URL]
+        if let searchDirectories, !searchDirectories.isEmpty {
+            dirs = searchDirectories
+        } else if let hint = folderHint?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !hint.isEmpty {
+            switch hint {
+            case "downloads": dirs = [home.appendingPathComponent("Downloads", isDirectory: true)]
+            case "desktop": dirs = [home.appendingPathComponent("Desktop", isDirectory: true)]
+            case "documents": dirs = [home.appendingPathComponent("Documents", isDirectory: true)]
+            default:
+                let expanded = NSString(string: folderHint ?? "").expandingTildeInPath
+                if fm.fileExists(atPath: expanded) {
+                    dirs = [URL(fileURLWithPath: expanded, isDirectory: true)]
+                } else {
+                    dirs = [
+                        home.appendingPathComponent("Downloads", isDirectory: true),
+                        home.appendingPathComponent("Desktop", isDirectory: true),
+                        home.appendingPathComponent("Documents", isDirectory: true),
+                    ]
                 }
             }
-            finalParts.append(seg)
+        } else {
+            dirs = [
+                home.appendingPathComponent("Downloads", isDirectory: true),
+                home.appendingPathComponent("Desktop", isDirectory: true),
+                home.appendingPathComponent("Documents", isDirectory: true),
+            ]
         }
-        let usable = finalParts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { VoiceEndpoint.words($0).split(separator: " ").count >= 2 }
-        guard usable.count >= 2 else { return [] }
-        return usable.prefix(8).enumerated().map { idx, desc in
-            TaskRecord.GoalItem(id: "g\(idx + 1)", description: String(desc.prefix(100)), status: "pending", evidence: nil)
+
+        let cutoff = since.addingTimeInterval(-2.0)
+        let normExpected = expectedName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let expectedExt: String? = {
+            if normExpected.hasPrefix(".") { return String(normExpected.dropFirst()) }
+            let ext = URL(fileURLWithPath: normExpected).pathExtension
+            return ext.isEmpty ? nil : ext
+        }()
+        let exactName = (!normExpected.isEmpty && !normExpected.hasPrefix(".")) ? normExpected : nil
+
+        var best: VerifiedFileArtifact? = nil
+        let keys: [URLResourceKey] = [.isRegularFileKey, .contentModificationDateKey, .creationDateKey, .fileSizeKey]
+        for dir in dirs {
+            guard let urls = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]) else { continue }
+            for url in urls {
+                guard let vals = try? url.resourceValues(forKeys: Set(keys)),
+                      vals.isRegularFile == true else { continue }
+                let size = Int64(vals.fileSize ?? 0)
+                // Reject empty 0-byte placeholder/decoy files!
+                guard size > 0 else { continue }
+                let mtime = vals.contentModificationDate ?? vals.creationDate ?? .distantPast
+                guard mtime >= cutoff else { continue }
+                let fname = url.lastPathComponent
+                let fnameLower = fname.lowercased()
+                if let exactName {
+                    // Require exact filename match (never substring-match Q4_Budget_old.pdf for Q4_Budget.pdf!).
+                    guard fnameLower == exactName else { continue }
+                } else if let expectedExt {
+                    guard url.pathExtension.lowercased() == expectedExt else { continue }
+                }
+                let candidate = VerifiedFileArtifact(fileName: fname, folderPath: dir.path, byteSize: size, modifiedAt: mtime)
+                if best == nil || candidate.modifiedAt > best!.modifiedAt {
+                    best = candidate
+                }
+            }
+        }
+        return best
+    }
+
+    /// Evaluates whether a step's post-action observation concretely satisfies a subgoal's bound `ExpectedEffect`.
+    static func verifyGoalItemOutcome(
+        item: TaskRecord.GoalItem,
+        call: AgentToolCall,
+        before: AgentWorldSnapshot,
+        after: AgentWorldSnapshot,
+        executorVerified: Bool,
+        verifiedDiskFile: VerifiedFileArtifact?,
+        hasActiveDiskVerifier: Bool = false
+    ) -> (satisfied: Bool, evidence: String?) {
+        let uiChanged = after.treeFingerprint != before.treeFingerprint
+            || after.frontPID != before.frontPID
+            || after.frontWindowID != before.frontWindowID
+            || after.frontWindow != before.frontWindow
+            || after.environment.hasSheetOrDialog != before.environment.hasSheetOrDialog
+            || after.tabs != before.tabs
+        switch item.expect {
+        case .appActive:
+            if let tgt = item.target, !tgt.isEmpty {
+                let a = VoiceEndpoint.words(after.frontApp), t = VoiceEndpoint.words(tgt)
+                if a == t || a.contains(t) || t.contains(a) {
+                    return (true, "Active app: \(after.frontApp)")
+                }
+                return (false, nil)
+            }
+            return (after.frontPID != before.frontPID || after.frontApp != before.frontApp, "Active app: \(after.frontApp)")
+        case .windowOrTabChanged:
+            let ok = executorVerified || after.frontWindow != before.frontWindow || after.frontWindowID != before.frontWindowID || after.tabs != before.tabs || after.frontPID != before.frontPID
+            if ok, let tgt = item.target, !tgt.isEmpty {
+                let needle = VoiceEndpoint.words(tgt)
+                let haystack = ([after.frontApp, after.frontWindow] + after.tabs.filter(\.active).map(\.title)).map(VoiceEndpoint.words).joined(separator: " ")
+                if !needle.isEmpty && !haystack.contains(needle) && !executorVerified {
+                    return (false, nil)
+                }
+            }
+            return (ok, ok ? "Surface: \(after.frontWindow)" : nil)
+        case .dialogOpened:
+            let ok = after.environment.hasSheetOrDialog && !before.environment.hasSheetOrDialog
+            return (ok, ok ? "Dialog opened in \(after.frontApp)" : nil)
+        case .dialogClosed:
+            let ok = before.environment.hasSheetOrDialog && !after.environment.hasSheetOrDialog
+            return (ok, ok ? "Dialog closed" : nil)
+        case .fileCreated:
+            // Cancel/Escape closing a Save sheet NEVER proves a file was created!
+            if call.isCancelAction(snapshot: before) {
+                return (false, nil)
+            }
+            if let disk = verifiedDiskFile {
+                return (true, "Verified on disk: \(disk.fileName) (\(disk.byteSize) B)")
+            }
+            // When real disk verification is active, a closed sheet with no disk file is UNVERIFIED!
+            if hasActiveDiskVerifier {
+                return (false, nil)
+            }
+            // In pure offline/in-memory sims without a disk verifier, require a structural commit
+            // action (`AXDefaultButton` or Return key) closing a sheet (never Cancel / non-default button).
+            let committedClose = call.isCommitAction(snapshot: before) && before.environment.hasSheetOrDialog && !after.environment.hasSheetOrDialog
+            return (committedClose, committedClose ? "Save committed" : nil)
+        case .screenInspected:
+            switch call {
+            case .readScreen, .lookAtScreen: return (true, "Screen inspected")
+            default: return (false, nil)
+            }
+        case .controlChanged:
+            let ok = executorVerified || uiChanged
+            return (ok, ok ? "Verified control change" : nil)
+        case .anyChange:
+            // Never auto-tick untyped `any_change` items purely by step order; typed effects own verification!
+            return (false, nil)
         }
     }
 
-    /// Detects an unexpected conflict or error modal dialog appearing after a mutating action
-    /// (name collision / Replace / Overwrite / failed save / permission error) so the host halts
-    /// and asks the user instead of letting the planner improvise a destructive substitute.
+    /// Host-owned Modal Input Scope Enforcement:
+    /// When `snapshot.environment.hasSheetOrDialog == true`, parent-window controls, menu bar items,
+    /// and parent document shortcuts cannot receive input until the active modal is resolved.
+    static func modalScopeViolation(call: AgentToolCall, snapshot: AgentWorldSnapshot) -> String? {
+        guard snapshot.environment.hasSheetOrDialog else { return nil }
+        let modalContainers: Set<String> = ["sheet", "dialog", "popover", "alert", "menu"]
+        let parentContainers: Set<String> = [
+            "toolbar", "sidebar", "sidebar list", "tab bar", "tab group",
+            "web page", "content", "file list", "table", "window"
+        ]
+        switch call {
+        case .click(let target, _, _, let cid):
+            let hasModalControls = snapshot.controls.contains { ctrl in
+                let c = (ctrl.container ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                return modalContainers.contains(c) || ctrl.role == "AXDefaultButton" || ctrl.role == "AXSheet"
+            }
+            guard hasModalControls else { return nil }
+            let ctrl: AgentWorldSnapshot.ControlItem? = cid.flatMap { id in snapshot.controls.first(where: { $0.id == id }) }
+                ?? snapshot.controls.first(where: { $0.label.caseInsensitiveCompare(target) == .orderedSame })
+            if let ctrl, let rawCont = ctrl.container?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               !rawCont.isEmpty, parentContainers.contains(rawCont) {
+                return "Blocked by open modal dialog/sheet in \(snapshot.frontApp): parent control “\(ctrl.label)” (\(rawCont)) cannot receive input until the dialog is resolved."
+            }
+            return nil
+        case .pressMenu(let path):
+            let joined = path.joined(separator: " → ")
+            return "Blocked by open modal dialog/sheet in \(snapshot.frontApp): parent menu “\(joined)” cannot receive input until the dialog is resolved."
+        case .pressKey(let keys, _):
+            let set = AgentToolCall.canonicalKeys(keys)
+            let blockedParentShortcuts: Set<Set<String>> = [
+                ["cmd", "o"], ["cmd", "n"], ["cmd", "t"], ["cmd", "w"], ["cmd", "l"], ["cmd", "p"]
+            ]
+            if blockedParentShortcuts.contains(set) {
+                return "Blocked by open modal dialog/sheet in \(snapshot.frontApp): shortcut \(keys.joined(separator: "+")) targets the blocked parent window. Interact with or dismiss the open dialog first."
+            }
+            return nil
+        default:
+            return nil
+        }
+    }
+
+    /// Pure structural blocked-dialog detector (zero hardcoded English word lists — AGENTS.md Rule 1):
+    /// Halts and asks the user when a structural commit (`AXDefaultButton`/Return) inside an
+    /// already-open modal sheet produces a DIFFERENT modal alert without an editable text field
+    /// (e.g. file conflict / Replace, read-only volume, permission denied, disk full) instead of closing.
+    /// Never fires on normal first-level dialog openers (Cmd+P -> Print) or Print -> Save As transitions.
     static func detectBlockedDialog(
         before: AgentWorldSnapshot,
         after: AgentWorldSnapshot,
         lastCall: AgentToolCall
     ) -> String? {
-        guard lastCall.isMutating, after.environment.hasSheetOrDialog else { return nil }
-        let dialogAppeared = !before.environment.hasSheetOrDialog
-            || after.frontWindow != before.frontWindow
+        guard lastCall.isMutating,
+              before.environment.hasSheetOrDialog,
+              after.environment.hasSheetOrDialog,
+              lastCall.isCommitAction(snapshot: before) else { return nil }
+        let dialogChanged = after.frontWindow != before.frontWindow
             || Set(after.controls.map(\.label)) != Set(before.controls.map(\.label))
-        guard dialogAppeared else { return nil }
+        guard dialogChanged else { return nil }
+        // Never treat a live AXProgressIndicator as a blocked error dialog.
+        if hasInProgressIndicator(after) { return nil }
 
-        let labelsLower = after.controls.map { $0.label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-        let labelSet = Set(labelsLower)
-        let combinedText = ([after.frontWindow] + labelsLower).joined(separator: " ")
+        let inputRoles: Set<String> = ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"]
+        let hasEditableInput = after.controls.contains { inputRoles.contains($0.role) }
+        guard !hasEditableInput else { return nil }
 
-        // 1. Name collision / overwrite prompt (e.g. Replace + Cancel / Keep Both / Don't Replace)
-        let hasReplace = labelSet.contains("replace") || labelSet.contains("overwrite")
-            || labelSet.contains("keep both") || labelSet.contains("don't replace") || labelSet.contains("dont replace")
-        if hasReplace {
-            let options = after.controls
-                .filter { $0.role == "AXButton" || $0.role == "AXDefaultButton" }
-                .map(\.label)
-                .filter { !$0.isEmpty }
-                .prefix(3)
-                .joined(separator: " / ")
-            let opts = options.isEmpty ? "Replace / Cancel" : options
-            return "Blocked by a file conflict dialog (\(opts)). Tell me if you want me to replace it or cancel."
+        let buttons = after.controls.filter { $0.role == "AXButton" || $0.role == "AXDefaultButton" }
+        let opts = buttons.map(\.label).filter { !$0.isEmpty }.prefix(3).joined(separator: " / ")
+        let title = after.frontWindow.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !title.isEmpty && !opts.isEmpty {
+            return "Blocked by modal dialog “\(title)” (\(opts)). Tell me how you'd like to proceed."
         }
-
-        // 2. Failure / retry / permission / read-only error alert
-        let hasRetry = labelSet.contains("try again") || labelSet.contains("retry")
-        let errorSignals = [
-            "could not be saved", "cannot be saved", "couldn't be saved", "failed", "save failed",
-            "permission denied", "don't have permission", "do not have permission", "read-only",
-            "read only", "is locked", "unable to", "error"
-        ]
-        let hasErrorSignal = errorSignals.contains { combinedText.contains($0) }
-        if hasRetry || hasErrorSignal {
-            let title = after.frontWindow.trimmingCharacters(in: .whitespacesAndNewlines)
-            let detail = title.isEmpty ? "an error dialog appeared" : "“\(title)” appeared"
-            return "Blocked: \(detail). Tell me how you'd like to proceed."
-        }
-
-        return nil
+        let detail = title.isEmpty ? (opts.isEmpty ? "an unexpected modal alert appeared" : opts) : "“\(title)” appeared"
+        return "Blocked: \(detail). Tell me how you'd like to proceed."
     }
 
     /// Detects when the planner proposes clicking an older/different file with a similar stem
@@ -1562,18 +1779,11 @@ final class VoiceAgentLoop {
         return nil
     }
 
-    /// True when the active surface exposes a progress/busy indicator or active saving/exporting status,
-    /// signaling the host should wait/poll rather than declaring failure and risking duplicate clicks.
+    /// Pure AX structural check (zero English busy-word lists): true when the active surface
+    /// exposes an Accessibility progress/busy indicator (`AXProgressIndicator` / `AXBusyIndicator`).
     static func hasInProgressIndicator(_ snapshot: AgentWorldSnapshot) -> Bool {
         let busyRoles: Set<String> = ["AXProgressIndicator", "AXBusyIndicator"]
-        if snapshot.controls.contains(where: { busyRoles.contains($0.role) }) {
-            return true
-        }
-        let busyWords = ["saving", "exporting", "loading", "copying", "preparing", "processing", "uploading", "downloading", "rendering", "compiling"]
-        return snapshot.controls.contains { ctrl in
-            let lower = ctrl.label.lowercased()
-            return busyWords.contains { lower.contains($0) } && (ctrl.role == "AXStaticText" || ctrl.role == "AXSheet" || ctrl.role == "AXGroup" || lower.hasSuffix("…") || lower.hasSuffix("..."))
-        }
+        return snapshot.controls.contains(where: { busyRoles.contains($0.role) })
     }
 
     /// Uses balanced Jeff V4's probability distribution + EmbeddingGemma semantic scores on the active
@@ -2017,7 +2227,7 @@ final class VoiceAgentLoop {
     2. Explicit container app & visibility: if the user explicitly names another Mac app to use ("in Safari…", "using Screen Sharing…"), call `open_app` first. `freshness:"remembered"` or `"covered"`/`"minimized"`/`"another Space"` windows are NOT live — answer with `"Last I saw…"` or `open_app` first.
     3. Website search: on sites with a `web page` search field (`Search`), click its `control_id` first or call `open_url` with the site's search URL (`done:true`) — never click Safari's toolbar `Smart Search Field` or `"Ask YouTube"`, and never call `type_text` without clicking/focusing the field first.
     4. Questions, abstention & corrections: never mutate on pure information questions (`reply`/`read_screen`/`look_at_screen` only). If a requested control, menu, section, or file is absent on a readable screen, call `read_screen` or `reply`/`ask_user` — NEVER click a different substitute section, setting, or older file to guess. On a user correction ("I meant X"), call the corrected tool immediately (no prose narration).
-    5. Completion, tasks & video search: set `"done":true` ONLY when this single tool completes the ENTIRE request (never on dialog openers like `cmd+p`/Print/Save or intermediate steps inside an open sheet); optional `"expect":"app_change"|"window_change"|"space_change"|"dialog_or_change"|"dialog_resolved"` or `{"kind":"title_contains"|"control_visible"|"focus_in_region","target":"..."}`. For `Open tasks:`, set `"task_relation":"continue"|"retry","task_id":"tN"` only when continuing/retrying that task (omit for new commands; never reuse old `control_id`/tab indexes from prior turns). For video frame searches, iteratively seek + `look_at_screen(mode:"describe")` across timestamps before replying. Never invent `file://`/`javascript:` URLs. Start your reply immediately with `{` — zero prose before or after the JSON object.
+    5. Completion, structured plans & tasks: set `"done":true` ONLY when this single tool completes the ENTIRE request (never on dialog openers like `cmd+p`/Print/Save or intermediate steps inside an open sheet; NEVER narrate a future action inside `reply` — call the next tool directly!). For multi-step requests, include `"plan":[{"goal":"...","expect":"app_active|window_or_tab_changed|dialog_opened|dialog_closed|file_created|control_changed|screen_inspected","target":"..."}]` (2-6 subgoals) on Step 1; optional `"expect":"app_change"|"window_change"|"space_change"|"dialog_or_change"|"dialog_resolved"` or `{"kind":"title_contains"|"control_visible"|"focus_in_region","target":"..."}`. For `Open tasks:`, set `"task_relation":"continue"|"retry","task_id":"tN"` only when continuing/retrying that task (omit for new commands; never reuse old `control_id`/tab indexes from prior turns). For video frame searches, iteratively seek + `look_at_screen(mode:"describe")` across timestamps before replying. Never invent `file://`/`javascript:` URLs. Start your reply immediately with `{` — zero prose before or after the JSON object.
     """
 
     /// Checks whether the goal-tied expected outcome (or an unexpected modal sheet/dialog)
@@ -2175,6 +2385,11 @@ final class VoiceAgentLoop {
             "i'll switch", "i’ll switch", "i will switch", "let me switch",
             "i'll go to", "i’ll go to", "i will go to", "let me go to",
             "i'll navigate", "i’ll navigate", "opening it now", "opening it in",
+            "let me check", "let me read", "let me look", "let me see", "let me try",
+            "i'll now", "i’ll now", "i will now", "i'll attempt", "i’ll attempt",
+            "i would need to select", "i would need to find", "i would need to click",
+            "now i need to find", "now i need to select", "now i need to click",
+            "i need to find the pdf", "i need to find the option", "next, i'll", "next i'll"
         ]
         return triggers.contains(where: { lower.contains($0) })
     }
@@ -2417,7 +2632,7 @@ final class VoiceAgentLoop {
         } else {
             let tid = "t\(nextTaskNumber)"; nextTaskNumber += 1
             let cleanText = String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))
-            let initialChecklist = enableGoalChecklist ? Self.deriveInitialChecklist(from: text) : []
+            // Checklist starts empty; populated strictly by the planner's Swift-validated structured `"plan"`!
             let fresh = TaskRecord(
                 id: tid,
                 utterance: cleanText,
@@ -2430,12 +2645,9 @@ final class VoiceAgentLoop {
                 summary: "",
                 updatedAt: .now,
                 retryCount: 0,
-                checklist: initialChecklist
+                checklist: []
             )
             upsertTask(fresh)
-            if !initialChecklist.isEmpty {
-                CCTrace.event("agent.checklist_init", ["items": initialChecklist.count])
-            }
             activeID = tid
             isExplicitRetry = false
         }
@@ -2444,12 +2656,14 @@ final class VoiceAgentLoop {
         // append-only session transcript (while within budget and on the same server) so Forge's
         // hybrid DeltaNet/KV cache gets a 90-98% prefix hit instead of re-prefilling from token 0.
         let sysPrompt = useLocalGemma ? Self.compactLocalSystemPrompt : Self.systemPrompt
+        let maxSessionTokens = (server == .m5) ? Self.maxLocalForgeSessionTokens : Self.maxQwenSessionTokens
+        let maxSessionMessages = (server == .m5) ? Self.maxLocalForgeSessionMessages : Self.maxQwenSessionMessages
         let canReusePrefix = !useLocalGemma
             && enableCrossTurnPrefixCache
             && qwenSessionServer == server
             && qwenSessionMessages.count >= 3
-            && qwenSessionMessages.count < Self.maxQwenSessionMessages
-            && qwenSessionTokens < Self.maxQwenSessionTokens
+            && qwenSessionMessages.count < maxSessionMessages
+            && qwenSessionTokens < maxSessionTokens
             && qwenSessionMessages.first?["content"] == sysPrompt
         let initialMessages: [[String: String]] = canReusePrefix
             ? qwenSessionMessages
@@ -2541,7 +2755,7 @@ final class VoiceAgentLoop {
     /// otherwise step 1 and even-numbered follow-ups). Keep a cancelled worker in the single slot
     /// until it has really stopped, including across turns.
     private func launchParallelJeff(
-        text: String, snapshot: AgentWorldSnapshot, step: Int, local: Bool, taskID: String
+        text: String, snapshot: AgentWorldSnapshot, step: Int, local: Bool, taskID: String, skipEmbeddings: Bool = false
     ) -> JeffStepSample? {
         let stepEligible = enableJeffSubstituteVeto ? (step <= 6) : (step == 1 || step.isMultiple(of: 2))
         guard stepEligible,
@@ -2563,14 +2777,14 @@ final class VoiceAgentLoop {
             #endif
         }
         guard let chooser else { return nil }
-        let scorer: SemanticScorer? = semanticScorer ?? {
+        let scorer: SemanticScorer? = skipEmbeddings ? nil : (semanticScorer ?? {
             #if canImport(CoreAI) && !COMMAND_PANEL_TESTS
             if #available(macOS 27, *), let labels = InProcessLabels.shared {
                 return { q, cands in await labels.semanticScores(query: q, candidates: cands, maxUncached: 6) }
             }
             #endif
             return nil
-        }()
+        }())
         let structured = JeffShadow.profile.rawValue >= 4
         let sample = JeffStepSample(step: step, local: local, taskID: taskID, revision: task(id: taskID)?.updatedAt)
         guard jeffInFlight == nil else {
@@ -2759,6 +2973,56 @@ final class VoiceAgentLoop {
         var lastSheetTypedText: String? = nil
         var expandControlsOnSurface = false
         var failedActionSignatureCount: [String: Int] = [:]
+        var narrationRetries = 0
+        var mismatchRetries = 0
+        var missingDiskSaveName: String? = nil
+        let taskStartDate = Date()
+
+        func hasUnverifiedRequiredGoals(taskID: String) -> Bool {
+            guard enableGoalChecklist, let rec = task(id: taskID), !rec.checklist.isEmpty else { return false }
+            return rec.checklist.contains { $0.status != "verified" }
+        }
+
+        func remainingGoalsDescription(taskID: String) -> String? {
+            guard let rec = task(id: taskID) else { return nil }
+            let rem = rec.checklist.filter { $0.status != "verified" }
+            guard !rem.isEmpty else { return nil }
+            return "Unverified goal: " + rem.map(\.description).joined(separator: "; ")
+        }
+
+        func parseFileTargetHint(_ raw: String?) -> (expectedName: String?, folderHint: String?) {
+            guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+                return (nil, nil)
+            }
+            if let colon = raw.firstIndex(of: ":") {
+                let folder = String(raw[..<colon]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let file = String(raw[raw.index(after: colon)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                return (file.isEmpty ? nil : file, folder.isEmpty ? nil : folder)
+            }
+            let lower = raw.lowercased()
+            if ["downloads", "desktop", "documents"].contains(lower) {
+                return (nil, raw)
+            }
+            return (raw, nil)
+        }
+
+        func inferFolderHintFromUtterance(_ utterance: String) -> String? {
+            let lower = utterance.lowercased()
+            for folder in ["Downloads", "Desktop", "Documents"] {
+                if lower.contains(folder.lowercased()) { return folder }
+            }
+            return nil
+        }
+
+        func checkDiskArtifact(expectedName: String?, folderHint: String?) async -> VerifiedFileArtifact? {
+            if let custom = runtime.verifySavedFile {
+                return await custom(expectedName, folderHint, taskStartDate)
+            }
+            if enableFilesystemArtifactVerification && runtime.settleDelay > .zero {
+                return Self.defaultVerifySavedFile(expectedName: expectedName, folderHint: folderHint, since: taskStartDate)
+            }
+            return nil
+        }
 
         func ocrSignature(_ items: [AgentWorldSnapshot.OCRItem]) -> String {
             items.map { "\($0.text)@\($0.x),\($0.y)" }.joined(separator: "|")
@@ -2800,6 +3064,7 @@ final class VoiceAgentLoop {
             let choice: JeffChooser.Choice?
             let semantic: [Double]?
             let elapsedMs: Int
+            let didLaunchJeff: Bool
         }
 
         func isFastPathEligible(request: String, snapshot: AgentWorldSnapshot) -> Bool {
@@ -2859,14 +3124,14 @@ final class VoiceAgentLoop {
             } catch {
                 let elapsed = CCTrace.milliseconds(since: start)
                 CCTrace.event("agent.phase2b_fastpath", ["hit": 0, "reason": 1, "ms": elapsed])
-                return FastPathAttempt(hit: nil, shortlist: precomputedJeff?.shortlist ?? [], choice: precomputedJeff?.choice, semantic: precomputedJeff?.semantic, elapsedMs: elapsed)
+                return FastPathAttempt(hit: nil, shortlist: precomputedJeff?.shortlist ?? [], choice: precomputedJeff?.choice, semantic: precomputedJeff?.semantic, elapsedMs: elapsed, didLaunchJeff: jeffTask != nil)
             }
             try Task.checkCancellation()
 
             guard let parsed = Self.parsePhase2BIntent(rawIntent), parsed.intent == "activate" else {
                 let elapsed = CCTrace.milliseconds(since: start)
                 CCTrace.event("agent.phase2b_fastpath", ["hit": 0, "reason": 2, "ms": elapsed])
-                return FastPathAttempt(hit: nil, shortlist: precomputedJeff?.shortlist ?? [], choice: precomputedJeff?.choice, semantic: precomputedJeff?.semantic, elapsedMs: elapsed)
+                return FastPathAttempt(hit: nil, shortlist: precomputedJeff?.shortlist ?? [], choice: precomputedJeff?.choice, semantic: precomputedJeff?.semantic, elapsedMs: elapsed, didLaunchJeff: jeffTask != nil)
             }
 
             let jeffOutcome: (shortlist: [AgentWorldSnapshot.ControlItem], choice: JeffChooser.Choice?, semantic: [Double]?)?
@@ -2895,7 +3160,7 @@ final class VoiceAgentLoop {
                   let pickedIdx = choice.index,
                   outcome.shortlist.indices.contains(pickedIdx) else {
                 CCTrace.event("agent.phase2b_fastpath", ["hit": 0, "reason": 3, "ms": elapsed])
-                return FastPathAttempt(hit: nil, shortlist: jeffOutcome?.shortlist ?? [], choice: jeffOutcome?.choice, semantic: jeffOutcome?.semantic, elapsedMs: elapsed)
+                return FastPathAttempt(hit: nil, shortlist: jeffOutcome?.shortlist ?? [], choice: jeffOutcome?.choice, semantic: jeffOutcome?.semantic, elapsedMs: elapsed, didLaunchJeff: jeffTask != nil)
             }
 
             let picked = outcome.shortlist[pickedIdx]
@@ -2914,7 +3179,7 @@ final class VoiceAgentLoop {
                 }
                 guard matches.count == 1, matches[0].id == picked.id else {
                     CCTrace.event("agent.phase2b_fastpath", ["hit": 0, "literal": 1, "jeff_agreed": 0, "ms": elapsed])
-                    return FastPathAttempt(hit: nil, shortlist: outcome.shortlist, choice: choice, semantic: outcome.semantic, elapsedMs: elapsed)
+                    return FastPathAttempt(hit: nil, shortlist: outcome.shortlist, choice: choice, semantic: outcome.semantic, elapsedMs: elapsed, didLaunchJeff: jeffTask != nil)
                 }
                 CCTrace.event("agent.phase2b_fastpath", ["hit": 1, "literal": 1, "jeff_agreed": 1, "ms": elapsed])
                 return FastPathAttempt(
@@ -2922,7 +3187,8 @@ final class VoiceAgentLoop {
                     shortlist: outcome.shortlist,
                     choice: choice,
                     semantic: outcome.semantic,
-                    elapsedMs: elapsed
+                    elapsedMs: elapsed,
+                    didLaunchJeff: jeffTask != nil
                 )
             }
 
@@ -2936,7 +3202,7 @@ final class VoiceAgentLoop {
                   semantic.indices.contains(origIdx),
                   semantic[origIdx] >= 0.45 else {
                 CCTrace.event("agent.phase2b_fastpath", ["hit": 0, "literal": 0, "jeff_agreed": 0, "semantic_disabled": allowSemanticFastPath ? 0 : 1, "ms": elapsed])
-                return FastPathAttempt(hit: nil, shortlist: outcome.shortlist, choice: choice, semantic: outcome.semantic, elapsedMs: elapsed)
+                return FastPathAttempt(hit: nil, shortlist: outcome.shortlist, choice: choice, semantic: outcome.semantic, elapsedMs: elapsed, didLaunchJeff: jeffTask != nil)
             }
             CCTrace.event("agent.phase2b_fastpath", ["hit": 1, "literal": 0, "jeff_agreed": 1, "ms": elapsed])
             return FastPathAttempt(
@@ -2944,7 +3210,8 @@ final class VoiceAgentLoop {
                 shortlist: outcome.shortlist,
                 choice: choice,
                 semantic: outcome.semantic,
-                elapsedMs: elapsed
+                elapsedMs: elapsed,
+                didLaunchJeff: jeffTask != nil
             )
         }
 
@@ -3398,9 +3665,11 @@ final class VoiceAgentLoop {
                     s.fields["jeff_ms"] = Int(reusedChoice.modelMilliseconds.rounded())
                     s.fields["conf"] = Int((reusedChoice.confidence * 100).rounded())
                     sample = s
+                } else if fastAttempt?.didLaunchJeff == true {
+                    sample = nil
                 } else {
                     sample = previewOnly ? nil : launchParallelJeff(
-                        text: activeSubGoal, snapshot: snapshot, step: step, local: useLocalGemma, taskID: currentTaskID)
+                        text: activeSubGoal, snapshot: snapshot, step: step, local: useLocalGemma, taskID: currentTaskID, skipEmbeddings: server == .m5)
                 }
                 let reply: ModelReply
                 let modelStart = (racedQwenTask != nil) ? racedModelStart : ContinuousClock.now
@@ -3516,14 +3785,11 @@ final class VoiceAgentLoop {
 
             messages.append(["role": "assistant", "content": finalReplyContent])
             if enableGoalChecklist, step == 1, fastPathHit == nil,
-               let planSteps = Self.parsePlanSteps(raw: finalReplyContent) {
+               let validatedPlan = Self.parseValidatedPlan(raw: finalReplyContent, utterance: text) {
                 mutateTask(id: currentTaskID) { rec in
-                    if rec.checklist.isEmpty {
-                        rec.checklist = planSteps.enumerated().map { idx, desc in
-                            TaskRecord.GoalItem(id: "g\(idx + 1)", description: String(desc.prefix(100)), status: "pending", evidence: nil)
-                        }
-                    }
+                    rec.checklist = validatedPlan
                 }
+                CCTrace.event("agent.plan_validated", ["items": validatedPlan.count])
             }
             if !useLocalGemma && enableCrossTurnPrefixCache && fastPathHit == nil {
                 if appendingSessionPrefix && step == 1 && cachedTokens == 0 {
@@ -3541,16 +3807,8 @@ final class VoiceAgentLoop {
                 }
             }
             if let sample {
-                // If parallel Jeff is still finishing on ANE, wait up to 40 ms (typically already done
-                // during Qwen's ~700 ms call = 0 ms added) so shadow telemetry and substitute veto see fresh scores.
-                if let worker = sample.worker {
-                    await withTaskGroup(of: Void.self) { group in
-                        group.addTask { await worker.value }
-                        group.addTask { try? await Task.sleep(for: .milliseconds(40)) }
-                        _ = await group.next()
-                        group.cancelAll()
-                    }
-                }
+                // True asynchronous Jeff telemetry: never block Qwen waiting on background Jeff.
+                // If Jeff already finished during Qwen's call, compare immediately; otherwise cancel cleanly.
                 let current = sample.taskID == currentTaskID && activeTaskID == currentTaskID
                     && task(id: currentTaskID)?.updatedAt == sample.revision
                     && (runtime.shadowSnapshotCurrent?(snapshot) ?? true)
@@ -3617,20 +3875,43 @@ final class VoiceAgentLoop {
                         continue
                     }
                 }
-                if !didExecuteAction,
-                   !VoiceCommand.isQuestion(text),
+                // Structural goal-lifecycle guard (zero hardcoded English narration lists):
+                // 1) Before any action, keep the original step-1 narration bounce;
+                // 2) On ANY step, if the planner's own structured checklist still has pending typed
+                //    required goals and the reply does not claim the target is missing, bounce once
+                //    so the planner invokes the next tool instead of narrating what remains!
+                let pendingTypedGoals = (task(id: currentTaskID)?.checklist ?? []).filter {
+                    $0.status == "pending" && $0.expect != .anyChange
+                }
+                if !VoiceCommand.isQuestion(text),
                    step < stepLimit,
-                   Self.looksLikeUnexecutedActionNarration(answer) {
-                    CCTrace.event("agent.narration_retry", ["step": step])
-                    receipts.append("You narrated a future action in reply (\"\(String(answer.prefix(80)))\") without invoking a tool. Call the actual tool now instead of narrating.")
+                   narrationRetries < 1,
+                   (!pendingTypedGoals.isEmpty && !Self.looksLikeMissingTargetClaim(answer))
+                   || (!didExecuteAction && Self.looksLikeUnexecutedActionNarration(answer)) {
+                    narrationRetries += 1
+                    CCTrace.event("agent.narration_retry", ["step": step, "retry": narrationRetries, "pending_typed": pendingTypedGoals.count])
+                    if !pendingTypedGoals.isEmpty {
+                        let remDesc = pendingTypedGoals.map { "\($0.id): \($0.description)" }.joined(separator: ", ")
+                        receipts.append("Required plan goals are still pending [\(remDesc)]. Call the next tool to complete them, or explain why the task is blocked.")
+                    } else {
+                        receipts.append("You narrated a future action in reply without invoking a tool. Call the actual tool now instead of narrating.")
+                    }
                     continue
                 }
                 mutateTask(id: currentTaskID) {
                     let lastStepStatus = $0.steps.last?.status
                     let hadUnresolvedFailure = (lastStepStatus == .contradicted || lastStepStatus == .failed)
-                    if hadUnresolvedFailure {
-                        $0.status = enableBlockedStateGuard ? "awaiting_clarification" : "failed"
-                        $0.pending = String(answer.prefix(160))
+                    let unverifiedItems = $0.checklist.filter { $0.status != "verified" }
+                    let unverifiedGoals = (enableGoalChecklist && !VoiceCommand.isQuestion(text) && !unverifiedItems.isEmpty)
+                        || (missingDiskSaveName != nil)
+                    if hadUnresolvedFailure || unverifiedGoals {
+                        $0.status = (enableBlockedStateGuard || unverifiedGoals) ? "awaiting_clarification" : "failed"
+                        let pendingDesc: String = {
+                            if let miss = missingDiskSaveName { return "File not verified on disk: \(miss)" }
+                            if !unverifiedItems.isEmpty { return "Unverified goal: " + unverifiedItems.map(\.description).joined(separator: "; ") }
+                            return answer
+                        }()
+                        $0.pending = String(pendingDesc.prefix(160))
                     } else {
                         $0.status = "completed"
                         $0.pending = nil
@@ -3727,6 +4008,11 @@ final class VoiceAgentLoop {
                 CCTrace.event("agent.read_screen", ["step": step, "reads": ocrReadsOnSurface, "items": lastOCR.count, "changed": changed ? 1 : 0])
                 mutateTask(id: currentTaskID) {
                     $0.steps.append(.init(step: step, tool: "read_screen", status: .verified, detail: isReread ? "Re-read \(lastOCR.count) visible labels" : "Read \(lastOCR.count) visible labels"))
+                    if enableGoalChecklist,
+                       let idx = $0.checklist.firstIndex(where: { $0.status == "pending" && $0.expect == .screenInspected }) {
+                        $0.checklist[idx].status = "verified"
+                        $0.checklist[idx].evidence = "Read \(lastOCR.count) screen items"
+                    }
                 }
                 if isReread {
                     receipts.append("Re-read screen (\(lastOCR.count) visible text items; \(changed ? "screen text updated" : "no visible text change")).")
@@ -3749,6 +4035,11 @@ final class VoiceAgentLoop {
                 mutateTask(id: currentTaskID) {
                     let status: StepRecord.Status = lastVisionFound ? .verified : .contradicted
                     $0.steps.append(.init(step: step, tool: call.safeHistoryLabel, status: status, detail: lastVisionFound ? "Located visual target" : "Target not visible in \(region)"))
+                    if enableGoalChecklist,
+                       let idx = $0.checklist.firstIndex(where: { $0.status == "pending" && $0.expect == .screenInspected }) {
+                        $0.checklist[idx].status = "verified"
+                        $0.checklist[idx].evidence = "Visual inspection complete"
+                    }
                 }
                 receipts.append(note)
                 continue
@@ -3776,46 +4067,90 @@ final class VoiceAgentLoop {
                 continue
             }
 
-            // Pre-dispatch Target / Control-ID Mismatch & Phantom-Click Guard (0.01 ms, zero ML):
-            // (a) Catches planner hallucinations where `target` names an absent label (e.g. "Downloads")
-            //     while binding a `control_id` whose actual visible label is completely different ("Documents").
-            // (b) Catches phantom unanchored clicks (`control_id: nil`, `anchor_id: nil`) on a readable
-            //     screen where no visible control matches `target` (e.g. hallucinated "Recents").
+            // Host-owned Modal Input Scope Enforcement:
+            // When a modal sheet or dialog is open, parent-window controls, parent menus,
+            // and parent shortcuts CANNOT receive input. Reject before dispatch and bounce to planner!
+            if enableBlockedStateGuard, !previewOnly,
+               let modalViolation = Self.modalScopeViolation(call: call, snapshot: snapshot) {
+                CCTrace.event("agent.modal_scope_blocked", ["step": step])
+                mutateTask(id: currentTaskID) {
+                    $0.steps.append(.init(step: step, tool: call.safeHistoryLabel, status: .contradicted, detail: String(modalViolation.prefix(120))))
+                }
+                receipts.append(modalViolation)
+                if step == stepLimit {
+                    mutateTask(id: currentTaskID) {
+                        $0.status = "awaiting_clarification"
+                        $0.pending = String(modalViolation.prefix(160))
+                        $0.summary = String(modalViolation.prefix(160))
+                    }
+                    recordMemory(goal: text, app: snapshot.frontApp, outcome: modalViolation)
+                    return .replied(modalViolation)
+                }
+                continue
+            }
+
+            // Pre-dispatch Structural Control-ID Guard:
+            // (a) Nonexistent `control_id` (not present in `snapshot.controls`) is ALWAYS blocked
+            //     deterministically (0% false positives).
+            // (b) Target-vs-label mismatch on an existing `control_id` defaults to log-only shadow
+            //     telemetry (`agent.control_id_mismatch_shadow`) so valid synonyms ("Sign In" -> "Log In")
+            //     never abort a turn; set `enforceMisboundControlGuard = true` to enforce.
             if enableBlockedStateGuard, !previewOnly, fastPathHit == nil,
                case .click(let target, _, let anchorID, let cid) = call {
                 let tTrim = target.trimmingCharacters(in: .whitespacesAndNewlines)
                 if let cid, let ctrl = snapshot.controls.first(where: { $0.id == cid }) {
                     let cTrim = ctrl.label.trimmingCharacters(in: .whitespacesAndNewlines)
                     let isLiteralIDTarget = tTrim.caseInsensitiveCompare(cid) == .orderedSame || tTrim.hasPrefix("#")
-                    if !isLiteralIDTarget, !tTrim.isEmpty, !cTrim.isEmpty,
+                    let isExactArtifact = task(id: currentTaskID)?.artifacts.contains(where: {
+                        $0.name.caseInsensitiveCompare(cTrim) == .orderedSame
+                    }) ?? false
+                    if !isLiteralIDTarget, !isExactArtifact, !tTrim.isEmpty, !cTrim.isEmpty,
                        tTrim.caseInsensitiveCompare(cTrim) != .orderedSame,
                        !Self.hasLexicalOverlap(query: tTrim, label: cTrim) {
-                        let mismatchMsg = "I don’t see “\(tTrim)” on this screen — \(cid) is “\(cTrim)”. Did you want me to click “\(cTrim)” instead?"
-                        CCTrace.event("agent.blocked_guard", ["step": step, "kind": 5])
-                        mutateTask(id: currentTaskID) {
-                            $0.steps.append(.init(step: step, tool: call.safeHistoryLabel, status: .contradicted, detail: "Blocked misbound control_id (\(cid)=\(cTrim))"))
-                            if let idx = $0.checklist.firstIndex(where: { $0.status == "pending" }) {
-                                $0.checklist[idx].status = "blocked"
+                        CCTrace.event("agent.control_id_mismatch_shadow", ["step": step, "enforced": enforceMisboundControlGuard ? 1 : 0])
+                        if enforceMisboundControlGuard {
+                            let targetVisibleElsewhere = snapshot.controls.contains { other in
+                                other.id != cid && (other.label.caseInsensitiveCompare(tTrim) == .orderedSame
+                                    || Self.hasLexicalOverlap(query: tTrim, label: other.label))
                             }
-                            $0.status = "awaiting_clarification"
-                            $0.pending = String(mismatchMsg.prefix(160))
-                            $0.summary = String(mismatchMsg.prefix(160))
+                            if targetVisibleElsewhere && mismatchRetries < 1 && step < stepLimit {
+                                mismatchRetries += 1
+                                CCTrace.event("agent.control_id_retry", ["step": step])
+                                receipts.append("Control mismatch: \(cid) is “\(cTrim)”, not “\(tTrim)”. Check the exact control_id in controls and retry.")
+                                continue
+                            }
+                            let mismatchMsg = "I don’t see “\(tTrim)” on this screen — \(cid) is “\(cTrim)”. Did you want me to click “\(cTrim)” instead?"
+                            CCTrace.event("agent.blocked_guard", ["step": step, "kind": 5])
+                            mutateTask(id: currentTaskID) {
+                                $0.steps.append(.init(step: step, tool: call.safeHistoryLabel, status: .contradicted, detail: "Blocked misbound control_id (\(cid)=\(cTrim))"))
+                                if let idx = $0.checklist.firstIndex(where: { $0.status == "pending" }) {
+                                    $0.checklist[idx].status = "blocked"
+                                }
+                                $0.status = "awaiting_clarification"
+                                $0.pending = String(mismatchMsg.prefix(160))
+                                $0.summary = String(mismatchMsg.prefix(160))
+                            }
+                            recordMemory(goal: text, app: snapshot.frontApp, outcome: mismatchMsg)
+                            return .replied(mismatchMsg)
                         }
-                        recordMemory(goal: text, app: snapshot.frontApp, outcome: mismatchMsg)
-                        return .replied(mismatchMsg)
                     }
                 } else if anchorID == nil,
                           snapshot.environment.readability == "readable",
                           !snapshot.environment.embeddedSurface,
                           !snapshot.controls.isEmpty,
-                          (cid != nil || (!tTrim.isEmpty && !snapshot.controls.contains(where: {
-                              $0.label.caseInsensitiveCompare(tTrim) == .orderedSame
-                                  || Self.hasLexicalOverlap(query: tTrim, label: $0.label)
-                          }))) {
+                          (cid != nil || (enforceMisboundControlGuard && !tTrim.isEmpty
+                              && !snapshot.controls.contains(where: {
+                                  $0.label.caseInsensitiveCompare(tTrim) == .orderedSame
+                                      || Self.hasLexicalOverlap(query: tTrim, label: $0.label)
+                              })
+                              && !(snapshot.screenText ?? []).contains(where: {
+                                  $0.text.caseInsensitiveCompare(tTrim) == .orderedSame
+                                      || Self.hasLexicalOverlap(query: tTrim, label: $0.text)
+                              }))) {
                     let phantomMsg = "I don’t see “\(tTrim.isEmpty ? (cid ?? "that control") : tTrim)” on this screen."
                     CCTrace.event("agent.blocked_guard", ["step": step, "kind": 6])
                     mutateTask(id: currentTaskID) {
-                        $0.steps.append(.init(step: step, tool: call.safeHistoryLabel, status: .contradicted, detail: "Blocked phantom/nonexistent click (\(tTrim))"))
+                        $0.steps.append(.init(step: step, tool: call.safeHistoryLabel, status: .contradicted, detail: "Blocked nonexistent control_id (\(cid ?? tTrim))"))
                         if let idx = $0.checklist.firstIndex(where: { $0.status == "pending" }) {
                             $0.checklist[idx].status = "blocked"
                         }
@@ -3828,12 +4163,12 @@ final class VoiceAgentLoop {
                 }
             }
 
-            // Targeted Balanced Jeff V4 Substitute Veto: fires ONLY when Qwen proposes clicking a
-            // control on a readable screen that shares ZERO lexical words with the active sub-goal
-            // (and is NOT a recorded newly created TaskArtifact like art_1 = "Q4_Budget.pdf").
-            // Guarantees the proposed control itself is at slot 0 alongside same-container sibling
-            // peers so `scores.none` and `proposedProb` are exact.
-            if enableJeffSubstituteVeto, !previewOnly, fastPathHit == nil,
+            // Balanced Jeff V4 Substitute Shadow / Optional Veto:
+            // Defaults to log-only shadow telemetry (`enableJeffSubstituteVeto == false`) using ONLY
+            // already-finished parallel Jeff scores (0 ms added latency, never blocks valid indirect
+            // semantic requests like "spreadsheet from Microsoft" -> Excel). When enforcement is
+            // explicitly enabled, uses conservative thresholds (`none >= 0.65 && proposed < 0.12`).
+            if !previewOnly, fastPathHit == nil,
                snapshot.environment.readability == "readable",
                !snapshot.environment.hasSheetOrDialog,
                case .click(let target, _, _, let cid) = call,
@@ -3848,9 +4183,7 @@ final class VoiceAgentLoop {
                    existing.scores != nil {
                     vetoChoice = existing
                     vetoSlot = slot
-                } else if let chooser = resolveBalancedJeffChooser() {
-                    // Pick up to 4 peers from the SAME container first (e.g. sibling sidebar rows),
-                    // then remaining visible controls so Jeff compares real peers (~55 ms).
+                } else if enableJeffSubstituteVeto, let chooser = resolveBalancedJeffChooser() {
                     var peers = [ctrl]
                     for peer in snapshot.controls where peer.id != ctrl.id && peer.container == ctrl.container && peers.count < 5 {
                         peers.append(peer)
@@ -3868,8 +4201,15 @@ final class VoiceAgentLoop {
                 }
                 if let scores = vetoChoice?.scores, let slot = vetoSlot, scores.candidates.indices.contains(slot) {
                     let proposedProb = scores.candidates[slot]
-                    runtime.onLog?("step=\(step) jeff_veto_check label=\"\(ctrl.label)\" role=\(ctrl.role) none=\(Int((scores.none * 100).rounded()))% prop=\(Int((proposedProb * 100).rounded()))%")
-                    if proposedProb < 0.50 || scores.none >= 0.50 {
+                    let wouldVeto = (scores.none >= 0.65 && proposedProb < 0.12)
+                    CCTrace.event("agent.jeff_veto_shadow", [
+                        "step": step,
+                        "none_pct": Int((scores.none * 100).rounded()),
+                        "proposed_pct": Int((proposedProb * 100).rounded()),
+                        "would_veto": wouldVeto ? 1 : 0,
+                        "enforced": enableJeffSubstituteVeto ? 1 : 0
+                    ])
+                    if enableJeffSubstituteVeto && wouldVeto {
                         let vetoMsg = "I don’t see “\(activeSubGoal)” on this screen. Did you want me to click “\(ctrl.label.isEmpty ? target : ctrl.label)” instead?"
                         CCTrace.event("agent.jeff_veto", [
                             "step": step,
@@ -3986,7 +4326,16 @@ final class VoiceAgentLoop {
                     let shouldContinue = (!boundDone || !verifiedAfterConfirm) && resumeStep <= stepLimit
                     if !shouldContinue {
                         self.mutateTask(id: boundTaskID) {
-                            $0.status = verifiedAfterConfirm ? "completed" : "failed"
+                            let stillPending = self.enableGoalChecklist && $0.checklist.contains(where: { $0.status != "verified" })
+                            if verifiedAfterConfirm && !stillPending {
+                                $0.status = "completed"
+                                $0.pending = nil
+                            } else {
+                                $0.status = stillPending ? "awaiting_clarification" : "failed"
+                                if stillPending, let rem = $0.checklist.first(where: { $0.status != "verified" }) {
+                                    $0.pending = "Unverified goal: \(rem.description)"
+                                }
+                            }
                             $0.summary = String(confirmedResult.prefix(160))
                         }
                         self.recordMemory(goal: text, app: boundSnapshot.frontApp, outcome: confirmedResult)
@@ -4051,9 +4400,12 @@ final class VoiceAgentLoop {
                         $0.steps[idx].detail = safeReceipt
                     }
                 }
-                // Track filename typed inside a Save/Export sheet for output artifact identity.
-                if enableArtifactTracking, snapshot.environment.hasSheetOrDialog,
-                   case .typeText(let typed, _, _) = call {
+                // Track filename typed inside a Save/Export sheet for output artifact identity;
+                // Cancel/Escape discards any pending sheet filename immediately!
+                if call.isCancelAction(snapshot: snapshot) {
+                    lastSheetTypedText = nil
+                } else if enableArtifactTracking, snapshot.environment.hasSheetOrDialog,
+                          case .typeText(let typed, _, _) = call {
                     let cleanTyped = typed.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !cleanTyped.isEmpty, cleanTyped.count <= 80, !cleanTyped.contains("\n"), !cleanTyped.contains("\r") {
                         lastSheetTypedText = cleanTyped
@@ -4072,7 +4424,8 @@ final class VoiceAgentLoop {
                 }
 
                 // Verify mutating steps that have an outcome contract, claim done=true, operate inside a
-                // modal sheet, or run under host-owned multi-step checklist / blocked-state guards.
+                // modal sheet, or run under host-owned checklist / blocked-state guards.
+                let hasChecklist = enableGoalChecklist && !(task(id: currentTaskID)?.checklist.isEmpty ?? true)
                 let hasMultiStepChecklist = enableGoalChecklist && ((task(id: currentTaskID)?.checklist.count ?? 0) >= 2)
                 let shouldVerify: Bool = {
                     if expect.kind != .none { return true }
@@ -4117,14 +4470,21 @@ final class VoiceAgentLoop {
                         return .replied(blockedReason)
                     }
 
-                    var check = Self.verifyOutcome(call: call, expect: expect, before: snapshot, after: after, stepDone: stepDone)
+                    // If the active pending goal explicitly expected a dialog to open (`dialog_opened`)
+                    // and a dialog JUST appeared, mark that expected transition verified cleanly!
+                    let expectedDialogOpened = (task(id: currentTaskID)?.checklist.first(where: { $0.status == "pending" })?.expect == .dialogOpened)
+                        && after.environment.hasSheetOrDialog && !snapshot.environment.hasSheetOrDialog
+                    var check = expectedDialogOpened
+                        ? (verified: true, note: Optional<String>.none)
+                        : Self.verifyOutcome(call: call, expect: expect, before: snapshot, after: after, stepDone: stepDone)
 
                     // Bounded "wait" / in-progress loop for slow saves/exports showing a progress indicator
-                    // or busy sheet: polls cleanly instead of failing immediately and triggering double-clicks.
-                    if enableWaitOutcome && !check.verified && (Self.hasInProgressIndicator(after) || (snapshot.environment.hasSheetOrDialog && after.environment.hasSheetOrDialog && call.isCommitAction)) {
+                    // or busy sheet: ALWAYS poll while an AXProgressIndicator is visible (even if the spinner
+                    // itself grew the control list!) instead of returning early and triggering duplicate clicks.
+                    if enableWaitOutcome && (Self.hasInProgressIndicator(after) || (!check.verified && snapshot.environment.hasSheetOrDialog && after.environment.hasSheetOrDialog && call.isCommitAction(snapshot: snapshot))) {
                         var polls = 0
                         let maxPolls = max(1, maxWaitPolls)
-                        while polls < maxPolls && !check.verified {
+                        while polls < maxPolls && (Self.hasInProgressIndicator(after) || !check.verified) {
                             polls += 1
                             if runtime.verifyRetryDelay > .zero {
                                 try await Task.sleep(for: runtime.verifyRetryDelay)
@@ -4164,11 +4524,64 @@ final class VoiceAgentLoop {
                     }
                     cachedNextSnapshot = after
 
-                    // Output Artifact Identity: record newly saved file (when Save/Export sheet closes
-                    // after typing a filename) or newly opened window so follow-up steps bind strictly.
-                    if enableArtifactTracking && check.verified {
-                        if snapshot.environment.hasSheetOrDialog && !after.environment.hasSheetOrDialog,
-                           let savedName = lastSheetTypedText, !savedName.isEmpty {
+                    // Output Artifact Identity + TCC-Safe Real Filesystem Verification:
+                    // ONLY scan standard user folders when a `.fileCreated` goal is pending OR a filename
+                    // was typed & committed inside a Save/Export sheet (never triggers TCC prompts on unrelated sheets!).
+                    let pendingFileGoal = task(id: currentTaskID)?.checklist.first(where: { $0.status == "pending" && $0.expect == .fileCreated })
+                    let sheetJustClosed = snapshot.environment.hasSheetOrDialog && !after.environment.hasSheetOrDialog
+                    let wasCancelAction = call.isCancelAction(snapshot: snapshot)
+                    let committedTypedSave = sheetJustClosed && lastSheetTypedText != nil && call.isCommitAction(snapshot: snapshot)
+                    let hasActiveDiskVerifier = (runtime.verifySavedFile != nil) || (enableFilesystemArtifactVerification && runtime.settleDelay > .zero)
+                    var verifiedDiskFile: VerifiedFileArtifact? = nil
+                    if enableArtifactTracking && check.verified && !wasCancelAction && sheetJustClosed && (pendingFileGoal != nil || committedTypedSave) && hasActiveDiskVerifier {
+                        let parsedTarget = parseFileTargetHint(pendingFileGoal?.target)
+                        let expectedFile = lastSheetTypedText ?? parsedTarget.expectedName
+                        let folderHint = parsedTarget.folderHint ?? inferFolderHintFromUtterance(text)
+                        if expectedFile != nil || folderHint != nil {
+                            verifiedDiskFile = await checkDiskArtifact(expectedName: expectedFile, folderHint: folderHint)
+                            if verifiedDiskFile == nil && (runtime.verifyRetryDelay > .zero || runtime.settleDelay > .zero) {
+                                let waitDelay = runtime.verifyRetryDelay > .zero ? runtime.verifyRetryDelay : .milliseconds(350)
+                                try? await Task.sleep(for: waitDelay)
+                                verifiedDiskFile = await checkDiskArtifact(expectedName: expectedFile, folderHint: folderHint)
+                            }
+                            if verifiedDiskFile != nil {
+                                missingDiskSaveName = nil
+                            } else {
+                                missingDiskSaveName = expectedFile ?? pendingFileGoal?.target ?? "requested file"
+                                receipts.append("Save dialog closed, but “\(missingDiskSaveName!)” was NOT found on disk. Do NOT claim the file was saved; inform the user it could not be verified.")
+                                if stepDone && step < stepLimit { stepDone = false }
+                            }
+                        }
+                    }
+
+                    if enableArtifactTracking && check.verified && !wasCancelAction {
+                        if let disk = verifiedDiskFile {
+                            let safeAlias = URL(fileURLWithPath: disk.folderPath).lastPathComponent
+                            mutateTask(id: currentTaskID) { rec in
+                                if let existingIdx = rec.artifacts.firstIndex(where: { $0.name.caseInsensitiveCompare(disk.fileName) == .orderedSame }) {
+                                    rec.artifacts[existingIdx].verifiedOnDisk = true
+                                    rec.artifacts[existingIdx].byteSize = disk.byteSize
+                                    rec.artifacts[existingIdx].location = safeAlias
+                                    rec.artifacts[existingIdx].localPath = disk.folderPath
+                                } else {
+                                    let artID = "art_\(rec.artifacts.count + 1)"
+                                    rec.artifacts.append(.init(
+                                        id: artID,
+                                        kind: "file",
+                                        name: disk.fileName,
+                                        location: safeAlias,
+                                        localPath: disk.folderPath,
+                                        createdAtStep: step,
+                                        verifiedOnDisk: true,
+                                        byteSize: disk.byteSize
+                                    ))
+                                }
+                            }
+                            lastSheetTypedText = nil
+                            receipts.append("Verified saved file on disk: \(disk.fileName) in \(safeAlias)")
+                            CCTrace.event("agent.artifact_verified_disk", ["step": step, "bytes": Int(min(disk.byteSize, Int64(Int.max)))])
+                        } else if sheetJustClosed,
+                                  let savedName = lastSheetTypedText, !savedName.isEmpty {
                             mutateTask(id: currentTaskID) { rec in
                                 let artID = "art_\(rec.artifacts.count + 1)"
                                 rec.artifacts.append(.init(
@@ -4176,7 +4589,10 @@ final class VoiceAgentLoop {
                                     kind: "file",
                                     name: savedName,
                                     location: snapshot.frontWindow.isEmpty ? after.frontApp : snapshot.frontWindow,
-                                    createdAtStep: step
+                                    localPath: nil,
+                                    createdAtStep: step,
+                                    verifiedOnDisk: false,
+                                    byteSize: nil
                                 ))
                             }
                             lastSheetTypedText = nil
@@ -4268,6 +4684,8 @@ final class VoiceAgentLoop {
                                 || after.environment.hasSheetOrDialog != snapshot.environment.hasSheetOrDialog
                             switch call {
                             case .openApp, .switchSpace, .click(_, true, _, _): return true
+                            case .typeText(_, let submit, _):
+                                return submit && !snapshot.environment.hasSheetOrDialog
                             case .click, .pressMenu:
                                 let opaque = snapshot.environment.readability == "not_readable"
                                     && snapshot.environment.embeddedSurface
@@ -4284,28 +4702,52 @@ final class VoiceAgentLoop {
                             }
                         }
 
-                        // Host-owned multi-step checklist progression: tick off active pending item
-                        // ONLY on concrete verification (never mid-sheet before commit).
-                        if hasMultiStepChecklist && hasConcreteProof {
+                        // Host-owned checklist progression (supports 1-item and multi-item structured plans):
+                        // bind every subgoal to its expected observable outcome (`verifyGoalItemOutcome`)
+                        // and verify real disk files before ticking off.
+                        if hasChecklist && hasConcreteProof {
                             let stillMidSheet = snapshot.environment.hasSheetOrDialog && after.environment.hasSheetOrDialog
                             if !stillMidSheet {
                                 mutateTask(id: currentTaskID) { rec in
                                     if let idx = rec.checklist.firstIndex(where: { $0.status == "pending" }) {
-                                        rec.checklist[idx].status = "verified"
-                                        rec.checklist[idx].evidence = safeReceipt
+                                        let item = rec.checklist[idx]
+                                        let outcome = Self.verifyGoalItemOutcome(
+                                            item: item,
+                                            call: call,
+                                            before: snapshot,
+                                            after: after,
+                                            executorVerified: false,
+                                            verifiedDiskFile: verifiedDiskFile,
+                                            hasActiveDiskVerifier: hasActiveDiskVerifier
+                                        )
+                                        if outcome.satisfied {
+                                            rec.checklist[idx].status = "verified"
+                                            rec.checklist[idx].evidence = outcome.evidence ?? safeReceipt
+                                        }
                                     }
                                 }
                             }
-                            if let updated = task(id: currentTaskID), updated.checklist.count >= 2 {
+                            if let updated = task(id: currentTaskID), !updated.checklist.isEmpty {
                                 let remaining = updated.checklist.filter { $0.status == "pending" }
-                                if !remaining.isEmpty && stepDone && step < stepLimit {
+                                let missingDiskFileNow = remaining.first?.expect == .fileCreated
+                                    && hasActiveDiskVerifier && sheetJustClosed && verifiedDiskFile == nil && !wasCancelAction
+                                if missingDiskFileNow {
+                                    let remDesc = remaining.map { "\($0.id): \($0.description)" }.joined(separator: ", ")
+                                    receipts.append("Save dialog closed, but the expected file was NOT found on disk yet for [\(remDesc)]. Do NOT claim the file was saved; check the save location or tell the user it could not be verified.")
+                                    if stepDone && step < stepLimit {
+                                        CCTrace.event("agent.checklist_continue", ["step": step, "remaining": remaining.count])
+                                        stepDone = false
+                                    }
+                                } else if !remaining.isEmpty && stepDone && step < stepLimit {
                                     // Refuse premature `done: true` while required checklist items remain!
                                     CCTrace.event("agent.checklist_continue", ["step": step, "remaining": remaining.count])
                                     let remDesc = remaining.map { "\($0.id): \($0.description)" }.joined(separator: ", ")
                                     receipts.append("Host checklist: verified step, remaining required goals [\(remDesc)]. Continue with \(remaining[0].description).")
                                     stepDone = false
-                                } else if remaining.isEmpty && !after.environment.hasSheetOrDialog && !stepDone {
-                                    // All required checklist items are concretely verified -> stop immediately
+                                } else if remaining.isEmpty && updated.checklist.count >= 2
+                                            && updated.checklist.allSatisfy({ $0.expect != .anyChange })
+                                            && !after.environment.hasSheetOrDialog && !stepDone {
+                                    // All required typed checklist items are concretely verified -> stop immediately
                                     // without wasting an extra planner turn!
                                     CCTrace.event("agent.checklist_complete", ["step": step, "items": updated.checklist.count])
                                     stepDone = true
@@ -4329,8 +4771,31 @@ final class VoiceAgentLoop {
                         }
                         if hasMultiStepChecklist && executorVerified,
                            let idx = $0.checklist.firstIndex(where: { $0.status == "pending" }) {
-                            $0.checklist[idx].status = "verified"
-                            $0.checklist[idx].evidence = safeReceipt
+                            let item = $0.checklist[idx]
+                            let outcome = Self.verifyGoalItemOutcome(
+                                item: item,
+                                call: call,
+                                before: snapshot,
+                                after: snapshot,
+                                executorVerified: true,
+                                verifiedDiskFile: nil
+                            )
+                            if outcome.satisfied {
+                                $0.checklist[idx].status = "verified"
+                                $0.checklist[idx].evidence = outcome.evidence ?? safeReceipt
+                            }
+                        }
+                    }
+                    // Refuse premature `done: true` after executor-verified step 1 (e.g. `open_url` / `switch_tab`)
+                    // whenever remaining pending checklist items still need to run!
+                    if hasMultiStepChecklist && stepDone && step < stepLimit,
+                       let updated = task(id: currentTaskID) {
+                        let remaining = updated.checklist.filter { $0.status == "pending" }
+                        if !remaining.isEmpty {
+                            CCTrace.event("agent.checklist_continue", ["step": step, "remaining": remaining.count])
+                            let remDesc = remaining.map { "\($0.id): \($0.description)" }.joined(separator: ", ")
+                            receipts.append("Host checklist: verified step, remaining required goals [\(remDesc)]. Continue with \(remaining[0].description).")
+                            stepDone = false
                         }
                     }
                 }
@@ -4346,9 +4811,19 @@ final class VoiceAgentLoop {
 
                 if stepDone {
                     let finalMsg = receipts.joined(separator: " → ")
+                    let unverifiedGoals = hasUnverifiedRequiredGoals(taskID: currentTaskID) || (missingDiskSaveName != nil)
+                    let pendingDesc = missingDiskSaveName.map { "File not verified on disk: \($0)" }
+                        ?? (unverifiedGoals ? remainingGoalsDescription(taskID: currentTaskID) : nil)
                     mutateTask(id: currentTaskID) {
-                        $0.status = stepVerified ? "completed" : "failed"
-                        if stepVerified { $0.pending = nil }
+                        if stepVerified && !unverifiedGoals {
+                            $0.status = "completed"
+                            $0.pending = nil
+                        } else {
+                            $0.status = unverifiedGoals ? "awaiting_clarification" : "failed"
+                            if let pendingDesc {
+                                $0.pending = pendingDesc
+                            }
+                        }
                         $0.summary = String(finalMsg.prefix(160))
                     }
                     recordMemory(user: text, summary: finalMsg)

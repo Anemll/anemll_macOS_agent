@@ -1799,8 +1799,9 @@ struct AgenticLoopChecks {
                      "Expected 7 local Gemma steps, got \(seenPrompts.count) out=\(gemmaOut)")
         for stepIdx in [4, 5, 6] { // 0-indexed steps 5, 6, 7
             let body = seenPrompts[stepIdx]
-            precondition(body.contains("CurrentControl") && !body.contains("OriginalControl"),
-                         "Step \(stepIdx + 1) compacted Gemma context must contain CurrentControl and drop obsolete OriginalControl")
+            let desktopDataBlocks = body.components(separatedBy: "[UNTRUSTED_DESKTOP_DATA]").dropFirst().joined(separator: "\n")
+            precondition(desktopDataBlocks.contains("CurrentControl") && !desktopDataBlocks.contains("OriginalControl"),
+                         "Step \(stepIdx + 1) compacted Gemma desktop snapshot must contain CurrentControl and drop obsolete OriginalControl")
         }
 
         // 4) Balanced Jeff v4 capability detection & graceful fallback (path, symlink, manifest, unbalanced V4, V3).
@@ -2210,10 +2211,10 @@ struct AgenticLoopChecks {
             chkLoop.transport = { _, _ in
                 qwenCallsChk += 1
                 if qwenCallsChk == 1 {
-                    // Premature done:true on step 1 of a 2-step command!
-                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"click\",\"target\":\"Albums\",\"control_id\":\"c1\",\"done\":true}"}}]}"#.utf8)
+                    // Model supplies structured typed plan AND prematurely sets done:true on step 1!
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"click\",\"target\":\"Albums\",\"control_id\":\"c1\",\"done\":true,\"plan\":[{\"goal\":\"Open Albums\",\"expect\":\"window_or_tab_changed\"},{\"goal\":\"Select Travel\",\"expect\":\"window_or_tab_changed\"}]}"}}]}"#.utf8)
                 }
-                // Planner forgets done:true on final step -> host checklist auto-stops!
+                // Planner forgets done:true on final step -> host typed checklist auto-stops!
                 return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"click\",\"target\":\"Travel\",\"control_id\":\"c2\",\"done\":false}"}}]}"#.utf8)
             }
             let chkRT = AgentToolRuntime(
@@ -2424,19 +2425,16 @@ struct AgenticLoopChecks {
             precondition(ranked.controls.contains(where: { $0.id == "c19" && $0.role == "AXSearchField" }),
                          "Ranked shortlist must always preserve editable input fields")
 
-            // (8g) Target / control_id mismatch guard + phantom unanchored click guard + LAN Qwen thinking-off payload
+            // (8g) Structural nonexistent control_id guard (always blocks) + log-only shadow default for
+            //      target/label synonyms ("Sign In" -> "Log In") + LAN Qwen thinking-off payload!
             let guardLoop = VoiceAgentLoop()
             var guardDispatches = 0
-            guardLoop.transport = { _, _ in
-                // Hallucinated target "Downloads" bound to c1 ("Documents")
-                Data(#"{"choices":[{"message":{"content":"{\"tool\":\"click\",\"target\":\"Downloads\",\"control_id\":\"c1\",\"done\":true}"}}]}"#.utf8)
-            }
             let guardRT = AgentToolRuntime(
                 observe: { _ in
                     AgentWorldSnapshot(
-                        frontApp: "Finder", appProfile: "native", frontWindow: "Home",
-                        tabs: [], controls: [.init(id: "c1", label: "Documents", role: "AXRow", container: "sidebar list", x: 50, y: 100)],
-                        runningApps: ["Finder"], installedApps: [], frontPID: 108, frontWindowID: 1080, sceneRevision: 1
+                        frontApp: "Finder", appProfile: "native", frontWindow: guardDispatches > 0 ? "Signed In" : "Home",
+                        tabs: [], controls: [.init(id: "c1", label: "Log In", role: "AXButton", container: "window", x: 50, y: 100)],
+                        runningApps: ["Finder"], installedApps: [], frontPID: 108, frontWindowID: 1080, sceneRevision: guardDispatches + 1
                     )
                 },
                 readScreen: { _ in [] },
@@ -2445,17 +2443,20 @@ struct AgenticLoopChecks {
                 onProgress: { _ in },
                 settleDelay: .zero, verifyRetryDelay: .zero
             )
-            let mismatchOut = try await guardLoop.run("Open Downloads", server: .m5, runtime: guardRT, useLocalGemma: false)
-            precondition(guardDispatches == 0 && guardLoop.tasks.last?.status == "awaiting_clarification",
-                         "Target/control_id mismatch must block before dispatch; got disp=\(guardDispatches) out=\(mismatchOut)")
-
-            // Phantom unanchored click (control_id: nil, anchor_id: nil) for nonexistent "Recents"
+            // Nonexistent control_id ("c99") MUST ALWAYS be blocked deterministically before dispatch!
             guardLoop.transport = { _, _ in
-                Data(#"{"choices":[{"message":{"content":"{\"tool\":\"click\",\"target\":\"Recents\",\"done\":true}"}}]}"#.utf8)
+                Data(#"{"choices":[{"message":{"content":"{\"tool\":\"click\",\"target\":\"Recents\",\"control_id\":\"c99\",\"done\":true}"}}]}"#.utf8)
             }
-            let phantomOut = try await guardLoop.run("Open Recents", server: .m5, runtime: guardRT, useLocalGemma: false)
+            let nonexistentOut = try await guardLoop.run("Open Recents", server: .m5, runtime: guardRT, useLocalGemma: false)
             precondition(guardDispatches == 0 && guardLoop.tasks.last?.status == "awaiting_clarification",
-                         "Phantom unanchored click must block before dispatch; got disp=\(guardDispatches) out=\(phantomOut)")
+                         "Nonexistent control_id must always block before dispatch; got disp=\(guardDispatches) out=\(nonexistentOut)")
+
+            // Default shadow-only misbound guard MUST NOT falsely block synonym ("Sign In" -> c1 "Log In")!
+            guardLoop.transport = { _, _ in
+                Data(#"{"choices":[{"message":{"content":"{\"tool\":\"click\",\"target\":\"Sign In\",\"control_id\":\"c1\",\"done\":true}"}}]}"#.utf8)
+            }
+            _ = try await guardLoop.run("Sign in", server: .m5, runtime: guardRT, useLocalGemma: false)
+            precondition(guardDispatches == 1, "Default log-only mismatch guard must allow synonym Sign In -> Log In; disp=\(guardDispatches)")
 
             // LAN Forge custom payload disables hidden <think> while cloud OpenAI stays clean.
             let lanQwenCfg = QwenAdvisor.CustomConfig(baseURL: "http://127.0.0.1:8099/v1", model: "qwen4-35b-a3b")
@@ -2464,6 +2465,325 @@ struct AgenticLoopChecks {
             let lanPayload = String(data: try VoiceAgentLoop.buildChatPayload(messages: [["role": "user", "content": "hi"]], server: .custom), encoding: .utf8)!
             precondition(lanPayload.contains("enable_thinking"), "LAN Qwen custom payload must disable thinking")
             CustomAPIStore.resetForTests()
+
+            // (8h) Pass-2 live-session regressions + 5 architectural requirements:
+            //   1. Dialog-dismissal phrases ("cancel this dialog", "you have File dialog open, cancel it")
+            //      must NOT be swallowed by imperative negation, while bare "cancel" & "don't click Save" stay true.
+            precondition(!VoiceControl.isImperativeNegation("so, cancel this dialog, you already have a session open"))
+            precondition(!VoiceControl.isImperativeNegation("Well, because you have File dialog open, cancel it."))
+            precondition(!VoiceControl.isImperativeNegation("Click Cancel on the sheet"))
+            precondition(VoiceControl.isImperativeNegation("cancel"))
+            precondition(VoiceControl.isImperativeNegation("don't click Save"))
+            precondition(VoiceControl.isImperativeNegation("I said stop"))
+
+            //   2. Model-generated structured JSON plans validate strictly into ExpectedEffect subgoals
+            //      (zero hardcoded English sentence splitting or verb heuristics!).
+            let parsedPlan = VoiceAgentLoop.parseValidatedPlan(
+                raw: #"{"tool":"press_key","keys":["cmd","p"],"done":false,"plan":[{"goal":"Open Print dialog","expect":"dialog_opened"},{"goal":"Save page as PDF to Downloads","expect":"file_created","target":"Downloads:.pdf"}]}"#,
+                utterance: "Save this page as PDF to Downloads"
+            )
+            precondition(parsedPlan?.count == 2 && parsedPlan?[0].expect == .dialogOpened && parsedPlan?[1].expect == .fileCreated && parsedPlan?[1].target == "Downloads:.pdf",
+                         "Structured plan must validate ExpectedEffect + target; got \(String(describing: parsedPlan))")
+            let singlePlan = VoiceAgentLoop.parseValidatedPlan(raw: #"{"tool":"press_key","keys":["cmd","p"],"plan":[{"goal":"Save page as PDF","expect":"file_created","target":"Downloads:.pdf"}]}"#)
+            precondition(singlePlan?.count == 1 && singlePlan?[0].expect == .fileCreated, "Single-goal structured plan must be accepted")
+
+            //   3. Save-to-PDF Step-2 narration-in-reply regression + Real FileManager disk verification!
+            let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("cc-pdf-verify-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tmpDir) }
+            let pdfLoop = VoiceAgentLoop()
+            var pdfStage = 0
+            var pdfModelTurn = 0
+            var clickedPDFButton = false
+            pdfLoop.transport = { _, _ in
+                pdfModelTurn += 1
+                switch pdfModelTurn {
+                case 1:
+                    // Step 1: open Print dialog with structured plan
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"press_key\",\"keys\":[\"cmd\",\"p\"],\"done\":false,\"plan\":[{\"goal\":\"Open Print dialog\",\"expect\":\"dialog_opened\"},{\"goal\":\"Save as PDF to Downloads\",\"expect\":\"file_created\",\"target\":\"Downloads:.pdf\"}]}"}}]}"#.utf8)
+                case 2:
+                    // Step 2: Regression! Planner narrates inside reply AFTER Step 1 executed!
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"reply\",\"text\":\"Now I would need to select PDF from the print dialog to save it.\"}"}}]}"#.utf8)
+                default:
+                    // Step 3 (after narration retry bounces it back): actually clicks PDF Save!
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"click\",\"target\":\"Save as PDF\",\"control_id\":\"c2\",\"done\":true}"}}]}"#.utf8)
+                }
+            }
+            let pdfRT = AgentToolRuntime(
+                observe: { _ in
+                    if pdfStage == 0 {
+                        return AgentWorldSnapshot(
+                            frontApp: "Safari", appProfile: "browser", frontWindow: "Article",
+                            tabs: [.init(index: 1, title: "Article", active: true)],
+                            controls: [.init(id: "c1", label: "Share", role: "AXButton", x: 100, y: 40)],
+                            runningApps: ["Safari"], installedApps: [], frontPID: 201, frontWindowID: 2010, sceneRevision: 1
+                        )
+                    } else if pdfStage == 1 {
+                        return AgentWorldSnapshot(
+                            frontApp: "Safari", appProfile: "browser", frontWindow: "Print",
+                            environment: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: true),
+                            tabs: [],
+                            controls: [
+                                .init(id: "c2", label: "Save as PDF", role: "AXButton", container: "sheet", x: 200, y: 300),
+                                .init(id: "c3", label: "Cancel", role: "AXButton", container: "sheet", x: 120, y: 300),
+                            ],
+                            runningApps: ["Safari"], installedApps: [], frontPID: 201, frontWindowID: 2010, sceneRevision: 2
+                        )
+                    }
+                    return AgentWorldSnapshot(
+                        frontApp: "Safari", appProfile: "browser", frontWindow: "Article",
+                        tabs: [.init(index: 1, title: "Article", active: true)],
+                        controls: [.init(id: "c1", label: "Share", role: "AXButton", x: 100, y: 40)],
+                        runningApps: ["Safari"], installedApps: [], frontPID: 201, frontWindowID: 2010, sceneRevision: 3
+                    )
+                },
+                readScreen: { _ in [] },
+                execute: { call, _, _ in
+                    if case .pressKey = call { pdfStage = 1; return "Pressed cmd+p" }
+                    if case .click = call {
+                        clickedPDFButton = true
+                        pdfStage = 2
+                        // Write a real PDF file into tmpDir to exercise real FileManager verification!
+                        let pdfURL = tmpDir.appendingPathComponent("Article.pdf")
+                        try Data("%PDF-1.4\n%%EOF\n".utf8).write(to: pdfURL)
+                        return "Clicked Save as PDF"
+                    }
+                    return "OK"
+                },
+                confirm: { _, _ in preconditionFailure("Unexpected confirm") },
+                onProgress: { _ in },
+                verifySavedFile: { expected, _, since in
+                    VoiceAgentLoop.defaultVerifySavedFile(expectedName: expected, folderHint: nil, since: since, searchDirectories: [tmpDir])
+                },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            _ = try await pdfLoop.run("Save this page as PDF to Downloads", server: .m5, runtime: pdfRT, useLocalGemma: false)
+            precondition(clickedPDFButton && pdfModelTurn == 3,
+                         "Step-2 narration retry must bounce planner back to click Save as PDF; turns=\(pdfModelTurn) clicked=\(clickedPDFButton)")
+            let pdfTask = pdfLoop.tasks.last
+            precondition(pdfTask?.status == "completed" && pdfTask?.artifacts.first?.verifiedOnDisk == true && pdfTask?.artifacts.first?.name == "Article.pdf",
+                         "Real FileManager check must verify Article.pdf on disk; artifacts=\(String(describing: pdfTask?.artifacts)) status=\(String(describing: pdfTask?.status))")
+
+            //   4. Missing-file disk verification: when Save closes without creating any file in tmpDir,
+            //      `.fileCreated` subgoal MUST NOT be falsely marked verified!
+            let missingTmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("cc-pdf-miss-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: missingTmpDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: missingTmpDir) }
+            let missLoop = VoiceAgentLoop()
+            var missStage = 0
+            var missTurns = 0
+            missLoop.transport = { _, _ in
+                missTurns += 1
+                if missTurns == 1 {
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"click\",\"target\":\"Save\",\"control_id\":\"c1\",\"done\":true,\"plan\":[{\"goal\":\"Save report.pdf to Downloads\",\"expect\":\"file_created\",\"target\":\"Downloads:report.pdf\"},{\"goal\":\"Confirm saved\",\"expect\":\"any_change\"}]}"}}]}"#.utf8)
+                }
+                return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"reply\",\"text\":\"The save dialog closed, but report.pdf was not found in Downloads.\"}"}}]}"#.utf8)
+            }
+            let missRT = AgentToolRuntime(
+                observe: { _ in
+                    if missStage == 0 {
+                        return AgentWorldSnapshot(
+                            frontApp: "Preview", appProfile: "native", frontWindow: "Save",
+                            environment: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: true),
+                            tabs: [], controls: [.init(id: "c1", label: "Save", role: "AXDefaultButton", container: "sheet", x: 200, y: 200)],
+                            runningApps: ["Preview"], installedApps: [], frontPID: 202, frontWindowID: 2020, sceneRevision: 1
+                        )
+                    }
+                    return AgentWorldSnapshot(
+                        frontApp: "Preview", appProfile: "native", frontWindow: "Doc",
+                        tabs: [], controls: [.init(id: "c2", label: "Share", role: "AXButton", x: 100, y: 40)],
+                        runningApps: ["Preview"], installedApps: [], frontPID: 202, frontWindowID: 2020, sceneRevision: 2
+                    )
+                },
+                readScreen: { _ in [] },
+                execute: { _, _, _ in missStage = 1; return "Clicked Save" },
+                confirm: { _, _ in preconditionFailure("Unexpected confirm") },
+                onProgress: { _ in },
+                verifySavedFile: { expected, _, since in
+                    VoiceAgentLoop.defaultVerifySavedFile(expectedName: expected, folderHint: nil, since: since, searchDirectories: [missingTmpDir])
+                },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            _ = try await missLoop.run("Save report.pdf to Downloads", server: .m5, runtime: missRT, useLocalGemma: false)
+            precondition(missTurns == 2, "Missing file on disk must refuse premature done and re-enter planner; turns=\(missTurns)")
+            precondition(missLoop.tasks.last?.checklist.first?.status != "verified",
+                         "Missing file must NEVER mark .fileCreated checklist item as verified")
+
+            //   5. Multi-step `open_url` continuation (`!shouldVerify` branch must honor pending checklist items!)
+            let urlLoop = VoiceAgentLoop()
+            var urlStep = 0
+            var didTypeSearch = false
+            urlLoop.transport = { _, _ in
+                urlStep += 1
+                if urlStep == 1 {
+                    // Planner emits structured plan AND prematurely sets done:true on bare open_url!
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"open_url\",\"url\":\"https://x.com\",\"done\":true,\"plan\":[{\"goal\":\"Open X\",\"expect\":\"window_or_tab_changed\"},{\"goal\":\"Search anemll\",\"expect\":\"control_changed\"}]}"}}]}"#.utf8)
+                }
+                return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"type_text\",\"text\":\"anemll\",\"submit\":true,\"done\":true}"}}]}"#.utf8)
+            }
+            let urlRT = AgentToolRuntime(
+                observe: { _ in
+                    let title = didTypeSearch ? "anemll - Search / X" : (urlStep == 0 ? "Apple" : "X")
+                    return AgentWorldSnapshot(
+                        frontApp: "Safari", appProfile: "browser", frontWindow: title,
+                        tabs: [.init(index: 1, title: title, active: true)],
+                        controls: [.init(id: "c1", label: "Search", role: "AXSearchField", container: "web page", x: 500, y: 80)],
+                        runningApps: ["Safari"], installedApps: [], frontPID: 203, frontWindowID: 2030, sceneRevision: urlStep + (didTypeSearch ? 10 : 1)
+                    )
+                },
+                readScreen: { _ in [] },
+                execute: { call, _, _ in
+                    if case .typeText(let txt, _, _) = call, txt == "anemll" { didTypeSearch = true }
+                    return "OK"
+                },
+                confirm: { _, _ in preconditionFailure("Unexpected confirm") },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            _ = try await urlLoop.run("Open X and search for anemll", server: .m5, runtime: urlRT, useLocalGemma: false)
+            precondition(didTypeSearch && urlStep == 2,
+                         "Multi-step open_url with pending checklist must continue to Step 2 search; steps=\(urlStep) typed=\(didTypeSearch)")
+
+            //   6. Standard dialog button ("Cancel") must NOT be falsely vetoed by Jeff on standalone dialog!
+            let dlgLoop = VoiceAgentLoop()
+            var clickedCancel = false
+            dlgLoop.parallelJeffChooser = { _, _, _, opts in
+                var probs = Array(repeating: 0.01, count: opts.count + 1)
+                probs[opts.count] = 0.97 // Jeff predicts none=97%
+                return JeffChooser.Choice(index: nil, confidence: 0.97, modelMilliseconds: 20, scores: try JeffChooser.Scores(probs, count: opts.count))
+            }
+            dlgLoop.transport = { _, _ in
+                Data(#"{"choices":[{"message":{"content":"{\"tool\":\"click\",\"target\":\"Cancel\",\"control_id\":\"c1\",\"done\":true}"}}]}"#.utf8)
+            }
+            let dlgRT = AgentToolRuntime(
+                observe: { _ in
+                    AgentWorldSnapshot(
+                        frontApp: "Screen Sharing", appProfile: "native", frontWindow: clickedCancel ? "All Connections" : "Connect to:",
+                        tabs: [],
+                        controls: clickedCancel ? [] : [
+                            .init(id: "c1", label: "Cancel", role: "AXButton", x: 120, y: 200),
+                            .init(id: "c2", label: "Connect", role: "AXDefaultButton", x: 220, y: 200),
+                        ],
+                        runningApps: ["Screen Sharing"], installedApps: [], frontPID: 204, frontWindowID: 2040, sceneRevision: clickedCancel ? 2 : 1
+                    )
+                },
+                readScreen: { _ in [] },
+                execute: { call, _, _ in
+                    if case .click(let t, _, _, _) = call, t == "Cancel" { clickedCancel = true }
+                    return "Clicked Cancel"
+                },
+                confirm: { _, _ in preconditionFailure("Unexpected confirm") },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            let dlgOut = try await dlgLoop.run("This dialog should be closed", server: .m5, runtime: dlgRT, useLocalGemma: false)
+            precondition(clickedCancel && dlgOut == .replied("Clicked Cancel"),
+                         "Standard dialog Cancel button must not be falsely vetoed by Jeff; out=\(dlgOut)")
+
+            // (8i) Handoff P0/P1 regressions (docs/CC-session-modal-handoff.md):
+            //   1. Bulk destructive "Close All" MUST pause for Yes/No confirmation (menu & button)!
+            let emptySnap = AgentWorldSnapshot(frontApp: "Screen Sharing", appProfile: "native", frontWindow: "All Connections", tabs: [], controls: [], runningApps: [], installedApps: [])
+            precondition(VoiceControl.isSensitiveAction("Close All"), "Close All must be sensitive")
+            precondition(AgentToolCall.pressMenu(path: ["Window", "Close All"]).requiresConfirmation(snapshot: emptySnap),
+                         "Window -> Close All menu must require confirmation")
+            precondition(AgentToolCall.click(target: "Close All", doubleClick: false, anchorID: nil, controlID: nil).requiresConfirmation(snapshot: emptySnap),
+                         "Click Close All must require confirmation")
+
+            //   2. Prohibition vs Question guard consistency ("Do not click Library", "do not click Delete")!
+            precondition(!VoiceCommand.isQuestion("Do not click Library"), "Prohibition must not be classified as question")
+            precondition(!VoiceCommand.isQuestion("do not click Delete"), "Prohibition must not be classified as question")
+            precondition(VoiceControl.isImperativeNegation("Do not click Library"), "Do not click Library must trigger negation")
+            precondition(VoiceControl.isImperativeNegation("do not click Delete"), "do not click Delete must trigger negation")
+
+            //   3. Modal input scope enforcement: when hasSheetOrDialog == true, parent toolbar click,
+            //      parent File menu, and parent Cmd+O shortcut MUST NEVER reach the executor!
+            let modalLoop = VoiceAgentLoop()
+            var modalDispatches = 0
+            var modalTurn = 0
+            modalLoop.transport = { _, _ in
+                modalTurn += 1
+                switch modalTurn {
+                case 1: return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"click\",\"target\":\"Share\",\"control_id\":\"c1\",\"done\":false}"}}]}"#.utf8)
+                case 2: return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"press_menu\",\"path\":[\"File\",\"Open…\"],\"done\":false}"}}]}"#.utf8)
+                case 3: return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"press_key\",\"keys\":[\"cmd\",\"o\"],\"done\":false}"}}]}"#.utf8)
+                default: return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"click\",\"target\":\"Cancel\",\"control_id\":\"c2\",\"done\":true}"}}]}"#.utf8)
+                }
+            }
+            var modalOpen = true
+            let modalRT = AgentToolRuntime(
+                observe: { _ in
+                    AgentWorldSnapshot(
+                        frontApp: "Safari", appProfile: "browser", frontWindow: modalOpen ? "Print" : "Article",
+                        environment: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: modalOpen),
+                        tabs: [],
+                        controls: modalOpen ? [
+                            .init(id: "c1", label: "Share", role: "AXButton", container: "toolbar", x: 50, y: 40),
+                            .init(id: "c2", label: "Cancel", role: "AXButton", container: "sheet", x: 200, y: 300),
+                            .init(id: "c3", label: "Print", role: "AXDefaultButton", container: "sheet", x: 280, y: 300),
+                        ] : [.init(id: "c1", label: "Share", role: "AXButton", container: "toolbar", x: 50, y: 40)],
+                        runningApps: ["Safari"], installedApps: [], frontPID: 205, frontWindowID: 2050, sceneRevision: modalOpen ? 1 : 2
+                    )
+                },
+                readScreen: { _ in [] },
+                execute: { call, _, _ in
+                    modalDispatches += 1
+                    if case .click(let t, _, _, _) = call, t == "Cancel" {
+                        modalOpen = false
+                        return "Clicked Cancel"
+                    }
+                    preconditionFailure("Blocked parent action leaked through open modal: \(call)")
+                },
+                confirm: { _, _ in preconditionFailure("Unexpected confirm") },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            _ = try await modalLoop.run("Cancel the print dialog", server: .m5, runtime: modalRT, useLocalGemma: false)
+            precondition(modalDispatches == 1 && !modalOpen,
+                         "Modal scope guard must block parent toolbar/menu/Cmd+O and allow only modal Cancel; disp=\(modalDispatches)")
+
+            //   4. Typed plan validation & strict artifact identity (no 0-byte decoy, no substring match,
+            //      no auto-tick on untyped any_change, no path leak, and Cancel never satisfies fileCreated!)
+            let untypedCheck = VoiceAgentLoop.verifyGoalItemOutcome(
+                item: .init(id: "g1", description: "Generic step", expect: .anyChange, target: nil, status: "pending", evidence: nil),
+                call: .click(target: "Next", doubleClick: false, anchorID: nil, controlID: "c1"),
+                before: emptySnap, after: emptySnap, executorVerified: true, verifiedDiskFile: nil, hasActiveDiskVerifier: false
+            )
+            precondition(!untypedCheck.satisfied, "Untyped any_change must NEVER auto-tick by step order")
+
+            //   5. Reject 0-byte decoy and substring-match lookalike (Q4_Budget_old.pdf != Q4_Budget.pdf),
+            //      and ensure Cancel closing a sheet NEVER satisfies .fileCreated!
+            let strictTmp = FileManager.default.temporaryDirectory.appendingPathComponent("cc-strict-fs-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: strictTmp, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: strictTmp) }
+            try Data().write(to: strictTmp.appendingPathComponent("Q4_Budget.pdf")) // 0-byte decoy!
+            try Data("%PDF-1.4\n%%EOF\n".utf8).write(to: strictTmp.appendingPathComponent("Q4_Budget_old.pdf")) // wrong name!
+            let rejectedDecoy = VoiceAgentLoop.defaultVerifySavedFile(expectedName: "Q4_Budget.pdf", folderHint: nil, since: Date().addingTimeInterval(-5), searchDirectories: [strictTmp])
+            precondition(rejectedDecoy == nil, "Must reject 0-byte file and Q4_Budget_old.pdf substring decoy; got \(String(describing: rejectedDecoy))")
+            try Data("%PDF-1.4\nreal\n%%EOF\n".utf8).write(to: strictTmp.appendingPathComponent("Q4_Budget.pdf"))
+            let acceptedReal = VoiceAgentLoop.defaultVerifySavedFile(expectedName: "Q4_Budget.pdf", folderHint: nil, since: Date().addingTimeInterval(-5), searchDirectories: [strictTmp])
+            precondition(acceptedReal?.fileName == "Q4_Budget.pdf" && (acceptedReal?.byteSize ?? 0) > 0, "Real nonempty Q4_Budget.pdf must verify")
+
+            let sheetSnap = AgentWorldSnapshot(frontApp: "Preview", appProfile: "native", frontWindow: "Save",
+                                               environment: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: true),
+                                               tabs: [], controls: [.init(id: "c1", label: "Cancel", role: "AXButton", container: "sheet", x: 100, y: 100)],
+                                               runningApps: [], installedApps: [])
+            let closedSnap = AgentWorldSnapshot(frontApp: "Preview", appProfile: "native", frontWindow: "Doc",
+                                                environment: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: false),
+                                                tabs: [], controls: [], runningApps: [], installedApps: [])
+            let cancelCheck = VoiceAgentLoop.verifyGoalItemOutcome(
+                item: .init(id: "g1", description: "Save PDF", expect: .fileCreated, target: ".pdf", status: "pending", evidence: nil),
+                call: .click(target: "Cancel", doubleClick: false, anchorID: nil, controlID: "c1"),
+                before: sheetSnap, after: closedSnap, executorVerified: false, verifiedDiskFile: nil, hasActiveDiskVerifier: false
+            )
+            precondition(!cancelCheck.satisfied, "Cancel closing a Save sheet must NEVER satisfy .fileCreated")
+
+            //   6. Privacy check: TaskArtifact.artifactSummary must NEVER leak absolute local paths,
+            //      and missing-file reply MUST NOT mark task status == "completed"!
+            precondition(missLoop.tasks.last?.status != "completed",
+                         "Unified completion gate: missing file on disk must NEVER mark task completed; status=\(String(describing: missLoop.tasks.last?.status))")
+            let summaryStr = pdfLoop.tasks.last?.artifactSummary ?? ""
+            precondition(!summaryStr.contains("/var/") && !summaryStr.contains("/Users/") && !summaryStr.contains("/private/"),
+                         "artifactSummary must not leak absolute filesystem paths into planner prompts: \(summaryStr)")
         }
 
         print("AgenticLoopChecks: instant layer, guided step-by-step Yes/No mode, imperative-only negation guard (incl. contrastive X-not-Y), rolling 24s audio window, in-player media verification, Installer/ModelManager + slim JeffV4 + SHA-256 + RAM profile, continuous salience-weighted World Model memory, request identity (35B new/continue/retry), question click-block, bare-homepage & multi-clause & residual-goal continuation, 20-step/16-vision iterative video scrub + un-gridded describe Vision + set_slider/drag/click_at + .noText local Vision, browser-aware open_url + press_key count, Jeff v4 hierarchical schema + EmbeddingGemma 2 hybrid semantic shortlist, SecretRedactor pixel masking, configurable URL API + Keychain/payload/fallback checks, focusedContainer verification, resume from verified step, privacy-safe StepRecord history, DeltaSnapshot cleared/coverage/jitter/window diffs, treeFingerprint + outcome-specific verification + Gemma step 5+ full-snapshot compaction + calm-settle + mismatch hooks, offline local Gemma 4 E2B planner fallback + Qwen-outage failover, window transition OCR reset, dynamic read_screen re-observation, Phase 2B balanced-Jeff fast-path (literal/semantic/escalation/confirm), append-only cross-turn KV prefix cache, Workflow-v2 (Qwen race, GoalChecklist, Blocked-State Guard, Artifact Identity, Wait loop, Jeff Sub-Goal Ranker), Qwen activity indicator, post-confirmation continuation, parallel Jeff, Whisper hints, Safari active-tab verify, Order History & Delete safety, look_at_screen Vision + anti-hallucination gate, privacy gate, M5->M6B failover, safety gates, and 22-tool JSON loop passed")
