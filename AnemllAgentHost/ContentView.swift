@@ -623,15 +623,10 @@ private struct VoiceSection: View {
                         }
                         Divider()
                         ForEach(VoiceShortcut.presets, id: \.label) { preset in
-                            Button {
-                                hotkeyError = voice.updateHotkey(preset.shortcut)
-                            } label: {
-                                if voice.hotkey == preset.shortcut {
-                                    Label(preset.label, systemImage: "checkmark")
-                                } else {
-                                    Text(preset.label)
-                                }
-                            }
+                            Toggle(preset.label, isOn: Binding(
+                                get: { voice.hotkey == preset.shortcut },
+                                set: { if $0 { hotkeyError = voice.updateHotkey(preset.shortcut) } }
+                            ))
                         }
                     } label: {
                         Text(voice.hotkeyDisplay)
@@ -664,15 +659,10 @@ private struct VoiceSection: View {
                     }
                     Divider()
                     ForEach(VoiceShortcut.pushToTalkPresets, id: \.label) { preset in
-                        Button {
-                            hotkeyError = voice.updatePushToTalkHotkey(preset.shortcut)
-                        } label: {
-                            if voice.pushToTalkHotkey == preset.shortcut {
-                                Label(preset.label, systemImage: "checkmark")
-                            } else {
-                                Text(preset.label)
-                            }
-                        }
+                        Toggle(preset.label, isOn: Binding(
+                            get: { voice.pushToTalkHotkey == preset.shortcut },
+                            set: { if $0 { hotkeyError = voice.updatePushToTalkHotkey(preset.shortcut) } }
+                        ))
                     }
                 } label: {
                     Text(voice.pushToTalkDisplay)
@@ -756,22 +746,22 @@ private struct VoiceSection: View {
                         voice.openTranscriptLog()
                     }
                     Divider()
-                    Toggle("Planner (LLM) server",isOn:Binding(get:{ voice.qwenTest },set:{ voice.setQwenTest($0) }))
-                        .disabled(!voice.qwenTest && !voice.canChangeServer)
-                    ForEach(QwenAdvisor.Server.visibleCases,id:\.self) { server in
-                        Button {
-                            voice.selectQwenServer(server)
-                        } label: {
-                            if voice.qwenServer == server {
-                                Label(server.title, systemImage: "checkmark")
-                            } else {
-                                Text(server.title)
-                            }
+                    Section("Planner Model") {
+                        Toggle(voice.onDevicePlannerLabel, isOn: Binding(
+                            get: { !voice.qwenTest },
+                            set: { if $0 { voice.setQwenTest(false, userInitiated: true) } }
+                        ))
+                        .disabled(voice.qwenTest && !voice.canChangeServer)
+                        ForEach(QwenAdvisor.Server.visibleCases, id: \.self) { server in
+                            Toggle(voice.serverMenuLabel(server), isOn: Binding(
+                                get: { voice.qwenTest && voice.qwenServer == server },
+                                set: { if $0 { voice.activatePlannerServer(server) } }
+                            ))
+                            .disabled(!voice.canChangeServer)
                         }
-                        .disabled(!voice.canChangeServer)
+                        Button("Configure Remote / URL API…") { voice.openCustomAPISettings?() }
+                            .disabled(!voice.canChangeServer)
                     }
-                    Button("Configure Remote / URL API…") { voice.openCustomAPISettings?() }
-                        .disabled(!voice.canChangeServer)
                     Divider()
                     Toggle("Log transcripts locally (CC.log)",isOn:$voice.logTranscripts)
                     Toggle("Use app & window hints",isOn:Binding(
@@ -815,51 +805,64 @@ private struct VoiceSection: View {
                 Label("Microphone",systemImage:voice.microphone == .authorized ? "checkmark.circle.fill" : "mic")
                 Label("Whisper",systemImage:voice.hasWhisper ? "checkmark.circle.fill" : "exclamationmark.triangle")
                 Spacer()
-                if voice.qwenTest {
-                    if voice.qwenServer == .m5 && forge.isWarmingUp {
-                        HStack(spacing: 4) {
-                            ProgressView().controlSize(.mini).scaleEffect(0.65)
-                            Text("Warming up Forge…")
-                                .foregroundStyle(.orange)
-                        }
-                    } else if voice.qwenAvailability.unavailable {
-                        HStack(spacing: 4) {
-                            Circle().fill(.red).frame(width: 6, height: 6)
-                            Text("Disconnected · \(voice.qwenTitle)")
-                                .foregroundStyle(.red)
-                        }
-                    } else if voice.qwenAvailability == .online {
-                        HStack(spacing: 4) {
-                            Circle().fill(.green).frame(width: 6, height: 6)
-                            Text(voice.qwenTitle)
-                                .foregroundStyle(.green)
-                        }
-                    } else {
-                        Text("Connecting · \(voice.qwenTitle)")
-                            .foregroundStyle(.orange)
-                    }
-                } else if forge.isLocalServerActive {
-                    Button("Connect to Forge") {
-                        voice.connectLocalForge()
-                    }
-                    .buttonStyle(.borderless)
-                    .foregroundStyle(.orange)
-                    .help("Local Forge is running on :8081 — click to connect Planner (LLM)")
-                } else if forge.isWarmingUp {
-                    HStack(spacing: 4) {
-                        ProgressView().controlSize(.mini).scaleEffect(0.65)
-                        Text("Forge compiling cache…")
-                            .foregroundStyle(.orange)
-                    }
-                } else {
-                    HStack(spacing: 4) {
-                        Circle().fill(.red).frame(width: 6, height: 6)
-                        Text("Offline · disconnected")
-                            .foregroundStyle(.red)
-                    }
-                }
             }
             .font(.caption2).foregroundStyle(.secondary)
+            HStack(spacing: 6) {
+                let plannerStatus: (dot: Color, text: String, spinning: Bool) = {
+                    if voice.qwenTest {
+                        if voice.qwenServer == .m5 && forge.isWarmingUp {
+                            return (.orange, "Warming up Local Forge…", true)
+                        } else if voice.qwenAvailability.unavailable {
+                            return (.red, "Disconnected · \(voice.activeServerStatusTitle)", false)
+                        } else if voice.qwenAvailability == .online {
+                            return (.green, voice.activeServerStatusTitle, false)
+                        } else {
+                            return (.orange, "Connecting · \(voice.activeServerStatusTitle)", false)
+                        }
+                    } else if forge.isWarmingUp {
+                        return (.orange, "Forge compiling cache…", true)
+                    } else {
+                        return (voice.hasGemmaSpeech ? .green : .orange, voice.onDevicePlannerLabel, false)
+                    }
+                }()
+                if plannerStatus.spinning {
+                    ProgressView().controlSize(.mini).scaleEffect(0.65).frame(width: 10, height: 10)
+                } else {
+                    Circle().fill(plannerStatus.dot).frame(width: 7, height: 7)
+                }
+                Text("Planner:")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Menu {
+                    Section("Planner Model") {
+                        Toggle(voice.onDevicePlannerLabel, isOn: Binding(
+                            get: { !voice.qwenTest },
+                            set: { if $0 { voice.setQwenTest(false, userInitiated: true) } }
+                        ))
+                        .disabled(voice.qwenTest && !voice.canChangeServer)
+                        ForEach(QwenAdvisor.Server.visibleCases, id: \.self) { server in
+                            Toggle(voice.serverMenuLabel(server), isOn: Binding(
+                                get: { voice.qwenTest && voice.qwenServer == server },
+                                set: { if $0 { voice.activatePlannerServer(server) } }
+                            ))
+                            .disabled(!voice.canChangeServer)
+                        }
+                        Divider()
+                        Button("Configure Remote / URL API…") { voice.openCustomAPISettings?() }
+                            .disabled(!voice.canChangeServer)
+                    }
+                } label: {
+                    Text(plannerStatus.text)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(plannerStatus.dot)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                .menuStyle(.borderlessButton)
+                .controlSize(.small)
+                .help("Active planner model — click to switch between On-Device Gemma E2B, Local ANEMLL Forge, or Remote / URL API.")
+                Spacer(minLength: 0)
+            }
             if let compileLabel = coreAIWarmup.statusLabel {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {

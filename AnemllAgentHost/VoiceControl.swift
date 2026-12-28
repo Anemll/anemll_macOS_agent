@@ -424,17 +424,45 @@ final class VoiceControl: ObservableObject {
     var testProbe: (@MainActor (QwenAdvisor.Server) async -> QwenAdvisor.Availability)?
     #endif
     var qwenTest: Bool { qwenStatus != nil }
+    var onDevicePlannerLabel: String {
+        VoiceModelPaths.isBalancedJeffV4Installed()
+            ? "On-Device · Gemma E2B + Jeff V4"
+            : "On-Device · Gemma E2B"
+    }
+    func serverMenuLabel(_ server: QwenAdvisor.Server) -> String {
+        switch server {
+        case .m5:
+            if let detected = QwenAdvisor.LocalForgeModelCache.shortName {
+                return "Local · ANEMLL Forge (\(detected))"
+            }
+            return "Local · ANEMLL Forge (:8081)"
+        case .custom:
+            if customAPIConfig.isConfigured {
+                return "Remote · \(customAPIConfig.displayHost) (\(customAPIConfig.shortModelName))"
+            }
+            return "Remote · Custom URL…"
+        default:
+            return server.title
+        }
+    }
     var qwenTitle: String {
         if qwenServer == .custom {
             return customAPIConfig.isConfigured ? ("Remote · " + customAPIConfig.shortModelName) : "Remote · Custom URL"
         }
         if qwenServer == .m5 {
             if let detected = QwenAdvisor.LocalForgeModelCache.shortName {
-                return "Forge · " + detected
+                return "Local Forge · " + detected
             }
             return "Local Forge"
         }
         return "Forge · " + qwenServer.shortName
+    }
+    var activeServerStatusTitle: String {
+        if qwenServer == .custom {
+            guard customAPIConfig.isConfigured else { return "Remote · Custom URL" }
+            return "Remote (\(customAPIConfig.displayHost)) · \(customAPIConfig.shortModelName)"
+        }
+        return qwenTitle
     }
     var canChangeServer: Bool { (phase == .idle || phase == .listening) && transcript.isEmpty }
     let qwen = QwenSession()
@@ -795,7 +823,10 @@ final class VoiceControl: ObservableObject {
     // already being composed or for a microphone that is already open.
     func setQwenTest(_ enabled: Bool, userInitiated: Bool = true) {
         if userInitiated { userDisabledPlanner = !enabled }
-        guard enabled != qwenTest else { return }
+        guard enabled != qwenTest else {
+            if userInitiated { persistPlannerSelection() }
+            return
+        }
         if enabled {
             guard phase == .idle, transcript.isEmpty else { return }
             showQwenStrip = true
@@ -806,8 +837,21 @@ final class VoiceControl: ObservableObject {
             qwen.reset()
             qwenStatus = nil
         }
+        if userInitiated { persistPlannerSelection() }
         CCTrace.event("qwen.mode",["enabled":enabled ? 1:0,"server":qwenServer.number])
         monitorQwen()
+    }
+
+    private func persistPlannerSelection() {
+        #if !COMMAND_PANEL_TESTS
+        if !qwenTest {
+            ModelManager.shared.plannerMode = .coreAIOnly
+        } else if qwenServer == .custom {
+            ModelManager.shared.plannerMode = .customAPI
+        } else if qwenServer == .m5 {
+            ModelManager.shared.plannerMode = .externalForge
+        }
+        #endif
     }
 
     /// Connects immediately to local ANEMLL Forge (`127.0.0.1:8081`), cleanly pausing
@@ -822,16 +866,35 @@ final class VoiceControl: ObservableObject {
         setQwenTest(true, userInitiated: true)
     }
 
-    func selectQwenServer(_ server: QwenAdvisor.Server) {
-        guard canChangeServer, server != qwenServer else { return }
-        stopOpinion()
-        qwen.reset()
-        qwenServer = server
-        if qwenTest { qwenStatus = "Ready" }
-        CCTrace.event("qwen.server",["server":server.number])
-        monitorQwen()
-        if server == .custom && !customAPIConfig.isConfigured {
-            openCustomAPISettings?()
+    func selectQwenServer(_ server: QwenAdvisor.Server, persist: Bool = false) {
+        guard canChangeServer else { return }
+        if server != qwenServer {
+            stopOpinion()
+            qwen.reset()
+            qwenServer = server
+            if qwenTest { qwenStatus = "Ready" }
+            CCTrace.event("qwen.server",["server":server.number])
+            monitorQwen()
+            if server == .custom && !customAPIConfig.isConfigured {
+                openCustomAPISettings?()
+            }
+        }
+        if persist { persistPlannerSelection() }
+    }
+
+    /// Selects a planner server AND ensures Planner (LLM) mode is enabled so a single
+    /// menu click switches directly from On-Device Gemma or another server, and persists
+    /// the selection across app restarts and software updates.
+    func activatePlannerServer(_ server: QwenAdvisor.Server) {
+        guard canChangeServer else { return }
+        if !qwenTest && phase == .listening && transcript.isEmpty {
+            cancel()
+        }
+        selectQwenServer(server, persist: false)
+        if !qwenTest {
+            setQwenTest(true, userInitiated: true)
+        } else {
+            persistPlannerSelection()
         }
     }
 

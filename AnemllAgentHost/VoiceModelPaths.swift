@@ -2,6 +2,7 @@
 import AppKit
 #endif
 import Combine
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -173,6 +174,78 @@ enum VoiceModelPaths {
     /// (`Models/JeffV4` containing `coreai/manifest.json` + `tokenizer.json` +
     /// `decision_config.json` + `embed_tokens_fp16.npy`, omitting the unused 1.6 GB
     /// `model.safetensors`), as well as split dev paths (`~/Models/jeff-ane` + `~/Models/jeff-coreai`).
+    /// Verified Jeff adapter capability tier so host routing can distinguish
+    /// balanced V4 weights (`v4-balanced-e3-s0`, safe on widths 1..5) from legacy
+    /// unbalanced V4 / V3 weights and fall back cleanly when balanced weights are absent.
+    enum JeffAdapterCapability: String, Equatable, Sendable {
+        case v2
+        case v3
+        case v4Unbalanced = "v4_unbalanced"
+        case v4Balanced = "v4_balanced"
+
+        var isBalancedV4: Bool { self == .v4Balanced }
+    }
+
+    /// Known verified SHA-256 digests of balanced V4 `readout.safetensors` weights.
+    static let knownBalancedV4ReadoutSHA256: Set<String> = [
+        "f7e42ff239cc58520502281eb300c0bb8c4939756557f5c1343080badbd1eb57"
+    ]
+
+    /// Deterministically identifies whether a resolved Jeff Core AI package is balanced V4.
+    /// Checks (1) resolved symlink paths, (2) `manifest.json` convert source path / tier tag,
+    /// and (3) `readout.safetensors` SHA-256 against verified balanced digests.
+    static func jeffAdapterCapability(
+        modelDir: URL,
+        buildDir: URL,
+        adapterVersion: Int,
+        fm: FileManager = .default
+    ) -> JeffAdapterCapability {
+        if adapterVersion <= 2 { return .v2 }
+        if adapterVersion == 3 { return .v3 }
+        let resolvedBuild = buildDir.resolvingSymlinksInPath().path.lowercased()
+        let resolvedModel = modelDir.resolvingSymlinksInPath().path.lowercased()
+        if resolvedBuild.contains("balanced") || resolvedModel.contains("balanced") {
+            return .v4Balanced
+        }
+        let manifestURL = buildDir.appendingPathComponent("manifest.json")
+        if let data = try? Data(contentsOf: manifestURL),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if let tier = (obj["adapter_tier"] as? String)?.lowercased(), tier.contains("balanced") {
+                return .v4Balanced
+            }
+            if let convert = obj["convert"] as? [String: Any],
+               let src = (convert["model"] as? String)?.lowercased(),
+               src.contains("balanced") {
+                return .v4Balanced
+            }
+        }
+        let readoutCandidates = [
+            modelDir.appendingPathComponent("readout.safetensors"),
+            buildDir.deletingLastPathComponent().appendingPathComponent("model/readout.safetensors"),
+        ]
+        for url in readoutCandidates where fm.isReadableFile(atPath: url.path) {
+            if let data = try? Data(contentsOf: url) {
+                let hex = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+                if knownBalancedV4ReadoutSHA256.contains(hex) {
+                    return .v4Balanced
+                }
+            }
+        }
+        return .v4Unbalanced
+    }
+
+    static func isBalancedJeffV4Installed(
+        pinV3: Bool = CommandLine.arguments.contains("--jeff-v3"),
+        env: [String: String] = ProcessInfo.processInfo.environment,
+        fm: FileManager = .default,
+        customUnifiedRoot: URL? = nil
+    ) -> Bool {
+        guard let found = resolveJeffPaths(pinV3: pinV3, env: env, fm: fm, customUnifiedRoot: customUnifiedRoot) else {
+            return false
+        }
+        return jeffAdapterCapability(modelDir: found.modelDir, buildDir: found.buildDir, adapterVersion: found.adapterVersion, fm: fm).isBalancedV4
+    }
+
     static func resolveJeffPaths(
         pinV3: Bool = CommandLine.arguments.contains("--jeff-v3"),
         env: [String: String] = ProcessInfo.processInfo.environment,
@@ -195,6 +268,8 @@ enum VoiceModelPaths {
             env["JEFF_MODEL"].map { URL(fileURLWithPath: $0) },
             unified,
             appSupportRoot.appendingPathComponent("JeffModel", isDirectory: true),
+            home.appendingPathComponent("Models/jeff-coreai/adapters/macos-v4/model", isDirectory: true),
+            home.appendingPathComponent("Models/jeff-coreai/adapters/macos-v4-balanced-e3-s0/model", isDirectory: true),
             home.appendingPathComponent("Models/jeff-ane/base/model", isDirectory: true),
         ].compactMap { $0 }
         guard let modelDir = firstValid(modelCandidates, required: modelFiles, fm: fm) else { return nil }
@@ -208,6 +283,7 @@ enum VoiceModelPaths {
             buildCandidates.append((unifiedCoreAI, 4))
             buildCandidates.append((appSupportRoot.appendingPathComponent("JeffBuild", isDirectory: true), 4))
             buildCandidates.append((home.appendingPathComponent("Models/jeff-coreai/adapters/macos-v4/coreai", isDirectory: true), 4))
+            buildCandidates.append((home.appendingPathComponent("Models/jeff-coreai/adapters/macos-v4-balanced-e3-s0/coreai", isDirectory: true), 4))
             buildCandidates.append((home.appendingPathComponent("Models/jeff-coreai/adapters/macos-v4-e3-s0/coreai", isDirectory: true), 4))
         }
         buildCandidates.append((home.appendingPathComponent("Models/jeff-coreai/adapters/macos-v3/coreai", isDirectory: true), 3))

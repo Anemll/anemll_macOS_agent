@@ -236,8 +236,15 @@ struct QwenAdvisor {
     enum Server: String, CaseIterable {
         case m5 = "M5", m6 = "M6", m6b = "M6B", custom = "API"
 
+        #if COMMAND_PANEL_TESTS
+        nonisolated(unsafe) static var testAllowDevRemote = false
+        #endif
+
         static var devRemoteEnabled: Bool {
-            CommandLine.arguments.contains("--qwen-test") || CommandLine.arguments.contains("--qwen-m6b")
+            #if COMMAND_PANEL_TESTS
+            if testAllowDevRemote { return true }
+            #endif
+            return CommandLine.arguments.contains("--qwen-test") || CommandLine.arguments.contains("--qwen-m6b")
         }
 
         /// Public-facing server options shown in menus and pickers.

@@ -442,6 +442,8 @@ struct AgenticLoopChecks {
         precondition(verifyLog == ["dblclick:m6b", "click:Sign In"], "Expected dialog continuation, got \(verifyLog), outcome=\(verifyOutcome)")
 
         // Case L: Automatic failover (M5 -> M6B) when the primary server times out/errors!
+        QwenAdvisor.Server.testAllowDevRemote = true
+        defer { QwenAdvisor.Server.testAllowDevRemote = false }
         precondition(QwenAdvisor.Server.m6b.model == "qwen4-35b-a3b-m6b")
         executed.removeAll()
         final class ServerRecorder: @unchecked Sendable {
@@ -1238,7 +1240,7 @@ struct AgenticLoopChecks {
         // Configure custom URL API via VoiceControl, verify UI title & outage falls directly to local Gemma (NOT M6B/M6!).
         precondition(voice.configureCustomAPI(baseURL: "not-a-url", model: "gpt-4.1-mini") != nil)
         precondition(voice.configureCustomAPI(baseURL: "https://api.openai.com/v1", model: "gpt-4.1-mini", apiKey: "test-key", activate: true) == nil)
-        precondition(voice.qwenServer == .custom && voice.qwenTitle == "API · gpt-4.1-mini" && voice.hasCustomAPIKey)
+        precondition(voice.qwenServer == .custom && voice.qwenTitle == "Remote · gpt-4.1-mini" && voice.hasCustomAPIKey)
         let customSeenServers = ServerRecorder()
         let customLocalFallbacks = CounterBox()
         voice.testProbe = { _ in .online }
@@ -1381,7 +1383,7 @@ struct AgenticLoopChecks {
             in: whiteImg,
             imageBounds: CGRect(x: 0, y: 0, width: 100, height: 100),
             sensitiveScreenRects: [CGRect(x: 40, y: 40, width: 20, height: 20)]
-        )
+        )!
         let readCtx = CGContext(
             data: nil, width: testW, height: testH, bitsPerComponent: 8, bytesPerRow: testW * 4,
             space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
@@ -1611,6 +1613,542 @@ struct AgenticLoopChecks {
         precondition(guidedExecuted.count == 2 && pendingConfirmAction == nil && confirmPrompts.count == 2,
                      "Confirming step 2 in Guided Mode must finish cleanly")
 
-        print("AgenticLoopChecks: instant layer, guided step-by-step Yes/No mode, imperative-only negation guard (incl. contrastive X-not-Y), rolling 24s audio window, in-player media verification, Installer/ModelManager + slim JeffV4 + SHA-256 + RAM profile, continuous salience-weighted World Model memory, request identity (35B new/continue/retry), question click-block, bare-homepage & multi-clause & residual-goal continuation, 20-step/16-vision iterative video scrub + un-gridded describe Vision + set_slider/drag/click_at + .noText local Vision, browser-aware open_url + press_key count, Jeff v4 hierarchical schema + EmbeddingGemma 2 hybrid semantic shortlist, SecretRedactor pixel masking, configurable URL API + Keychain/payload/fallback checks, focusedContainer verification, resume from verified step, privacy-safe StepRecord history, DeltaSnapshot cleared/coverage diffs, offline local Gemma 4 E2B planner fallback + Qwen-outage failover, window transition OCR reset, Qwen activity indicator, post-confirmation continuation, parallel Jeff, Whisper hints, Safari active-tab verify, Order History & Delete safety, look_at_screen Vision + anti-hallucination gate, privacy gate, M5->M6B failover, safety gates, and 21-tool JSON loop passed")
+        // Case AI: World Model treeFingerprint, smart DeltaSnapshot diffing, calm settle & mismatch recording.
+        let fpBefore = AgentWorldSnapshot(
+            frontApp: "Safari", appProfile: "browser", frontWindow: "Dashboard",
+            tabs: [.init(index: 1, title: "Dashboard", active: true)],
+            controls: [.init(id: "c1", label: "Filter", role: "AXButton", container: "web page", pos: "top left", x: 120, y: 180)],
+            menus: ["File → New Tab"],
+            windows: [.init(app: "Mail", title: "Inbox", visibility: "another Space", freshness: "remembered", ageSeconds: 10, display: nil, rememberedTabs: nil)],
+            runningApps: ["Safari", "Mail"], installedApps: [],
+            frontPID: 99, frontWindowID: 500, sceneRevision: 42
+        )
+        // 1px coordinate jitter & ageSeconds tick MUST NOT trigger redundant control/window re-sends!
+        var fpJitter = fpBefore
+        fpJitter.controls = [.init(id: "c1", label: "Filter", role: "AXButton", container: "web page", pos: "top left", x: 121, y: 181)]
+        fpJitter.windows = [.init(app: "Mail", title: "Inbox", visibility: "another Space", freshness: "remembered", ageSeconds: 14, display: nil, rememberedTabs: nil)]
+        let jitterDelta = VoiceAgentLoop.encodeDeltaJSON(current: fpJitter, previous: fpBefore)
+        precondition(jitterDelta.contains("\"controls_unchanged\":true")
+                     && !jitterDelta.contains("\"controls\":[")
+                     && !jitterDelta.contains("\"windows\":["),
+                     "1px control jitter & age_s tick must stay compact in DeltaSnapshot: \(jitterDelta)")
+        // A same-Space background window appearing/changing visibility MUST be included in DeltaSnapshot!
+        var fpWinChange = fpBefore
+        fpWinChange.windows.append(.init(app: "Notes", title: "Draft", visibility: "visible", freshness: "live", ageSeconds: 0, display: nil, rememberedTabs: nil))
+        let winChangeDelta = VoiceAgentLoop.encodeDeltaJSON(current: fpWinChange, previous: fpBefore)
+        precondition(winChangeDelta.contains("\"windows\":[") && winChangeDelta.contains("Notes"),
+                     "Same-Space window topology changes must be emitted in DeltaSnapshot: \(winChangeDelta)")
+        // In-window control change (same frontWindow & same sceneRevision!) MUST verify via treeFingerprint!
+        var fpDropdown = fpBefore
+        fpDropdown.controls.append(.init(id: "c2", label: "Active Only", role: "AXMenuItem", container: "web page", pos: "top left", x: 120, y: 210))
+        precondition(fpDropdown.treeFingerprint != fpBefore.treeFingerprint)
+        let inWindowVerify = VoiceAgentLoop.verifyOutcome(
+            call: .click(target: "Filter", controlID: "c1"),
+            expect: .dialogOrChange,
+            before: fpBefore,
+            after: fpDropdown
+        )
+        precondition(inWindowVerify.verified, "In-window AX tree change must verify via treeFingerprint even with unchanged CGWindow title/revision")
+        // Identical snapshot still detects genuine no-op and triggers onWorldMismatch + waitForSettle!
+        let calmLoop = VoiceAgentLoop()
+        var calmWaitCalls = 0
+        var recordedMismatches = [DesktopWorldModel.Diagnosis]()
+        scripted.enqueue([
+            #"{"tool":"double_click","target":"Filter","control_id":"c1","done":true,"expect":"dialog_or_change"}"#,
+            #"{"tool":"reply","text":"No change observed."}"#,
+        ])
+        calmLoop.transport = { _, _ in scripted.next() }
+        let calmRuntime = AgentToolRuntime(
+            observe: { _ in fpBefore },
+            readScreen: { _ in [] },
+            execute: { _, _, _ in "Double-clicked Filter" },
+            confirm: { _, _ in preconditionFailure("Unexpected confirm") },
+            onProgress: { _ in },
+            waitForSettle: { calmWaitCalls += 1 },
+            onWorldMismatch: { _, diag, _ in recordedMismatches.append(diag) },
+            settleDelay: .zero,
+            verifyRetryDelay: .zero
+        )
+        let calmOut = try await calmLoop.run("open Filter", server: .m6, runtime: calmRuntime)
+        precondition(calmOut == .replied("No change observed.")
+                     && calmWaitCalls >= 1
+                     && recordedMismatches == [.stateUnchanged],
+                     "Expected calm waiter & stateUnchanged mismatch recording: wait=\(calmWaitCalls) mismatches=\(recordedMismatches) out=\(calmOut)")
+
+        // Case AJ: Audit regressions — Gemma step 5+ compaction, outcome-specific verification,
+        // adversarial false-positive rejection, and dispatched vs verified separation.
+        // 1) Adversarial false-positive rejections for verifyOutcome(.dialogOrChange) & single-click done:true:
+        let auditBase = AgentWorldSnapshot(
+            frontApp: "Safari", appProfile: "browser", frontWindow: "Dashboard",
+            tabs: [.init(index: 1, title: "Dashboard", active: true)],
+            controls: [
+                .init(id: "c1", label: "Filter", role: "AXButton", container: "web page", pos: "top left", x: 100, y: 150),
+                .init(id: "c2", label: "Clock 11:44", role: "AXStaticText", container: "toolbar", pos: "top right", x: 900, y: 40),
+                .init(id: "c3", label: "Export", role: "AXButton", container: "web page", pos: "top right", x: 800, y: 150),
+            ],
+            runningApps: ["Safari"], installedApps: [],
+            frontPID: 99, frontWindowID: 500, sceneRevision: 10
+        )
+        // 1a) Single click Filter with done:true on identical screen MUST fail verification (never falsely verified/completed!)
+        let singleNoop = VoiceAgentLoop.verifyOutcome(call: .click(target: "Filter", controlID: "c1"), expect: .none, before: auditBase, after: auditBase, stepDone: true)
+        precondition(!singleNoop.verified, "Single click done:true with identical screen must NOT verify")
+        // 1b) Unrelated background label change ("Clock 11:44" -> "Clock 11:45") must NOT verify Filter click
+        var unrelatedLabelSnap = auditBase
+        unrelatedLabelSnap.controls[1] = .init(id: "c2", label: "Clock 11:45", role: "AXStaticText", container: "toolbar", pos: "top right", x: 900, y: 40)
+        precondition(!VoiceAgentLoop.verifyOutcome(call: .click(target: "Filter", controlID: "c1"), expect: .dialogOrChange, before: auditBase, after: unrelatedLabelSnap).verified,
+                     "Unrelated background control label change must NOT verify Filter click")
+        // 1c) Pure control reordering must preserve treeFingerprint and NOT verify
+        var reorderedSnap = auditBase
+        reorderedSnap.controls = Array(auditBase.controls.reversed())
+        precondition(reorderedSnap.treeFingerprint == auditBase.treeFingerprint
+                     && !VoiceAgentLoop.verifyOutcome(call: .click(target: "Filter", controlID: "c1"), expect: .dialogOrChange, before: auditBase, after: reorderedSnap).verified,
+                     "Pure control reordering must NOT alter treeFingerprint or verify click")
+        // 1d) AX coverage deterioration (axPartial=true, dropped control, 0 new controls) must NOT verify
+        var degradedSnap = auditBase
+        degradedSnap.axPartial = true
+        degradedSnap.environment = .init(readability: "partial", embeddedSurface: false, hasSheetOrDialog: false)
+        degradedSnap.controls = [auditBase.controls[0]]
+        precondition(!VoiceAgentLoop.verifyOutcome(call: .click(target: "Filter", controlID: "c1"), expect: .dialogOrChange, before: auditBase, after: degradedSnap).verified,
+                     "AX coverage degradation must NOT verify click")
+        // 1e) Focus-only change must NOT verify .dialogOrChange (only .focusInRegion!)
+        var focusOnlySnap = auditBase
+        focusOnlySnap.focusedContainer = "sidebar list"
+        precondition(!VoiceAgentLoop.verifyOutcome(call: .click(target: "Filter", controlID: "c1"), expect: .dialogOrChange, before: auditBase, after: focusOnlySnap).verified
+                     && VoiceAgentLoop.verifyOutcome(call: .click(target: "Filter", controlID: "c1"), expect: .init(kind: .focusInRegion, target: "sidebar"), before: auditBase, after: focusOnlySnap).verified,
+                     "Focus-only change must reject .dialogOrChange and pass only .focusInRegion")
+        // 1f) Clicked target toggling itself ("Filter" -> "Filter (Active)") MUST verify!
+        var toggledSnap = auditBase
+        toggledSnap.controls[0] = .init(id: "c1", label: "Filter (Active)", role: "AXButton", container: "web page", pos: "top left", x: 100, y: 150)
+        precondition(VoiceAgentLoop.verifyOutcome(call: .click(target: "Filter", controlID: "c1"), expect: .none, before: auditBase, after: toggledSnap, stepDone: true).verified,
+                     "Target control mutating its own label must verify")
+
+        // 2) End-to-end single-click done:true on identical screen records contradicted (NEVER verified/completed!)
+        let noopSingleLoop = VoiceAgentLoop()
+        scripted.enqueue([
+            #"{"tool":"click","target":"Filter","control_id":"c1","done":true}"#,
+            #"{"tool":"reply","text":"Filter did not respond."}"#,
+        ])
+        noopSingleLoop.transport = { _, _ in scripted.next() }
+        let noopSingleRuntime = AgentToolRuntime(
+            observe: { _ in auditBase },
+            readScreen: { _ in [] },
+            execute: { _, _, _ in "Clicked Filter" },
+            confirm: { _, _ in preconditionFailure("Unexpected confirm") },
+            onProgress: { _ in },
+            settleDelay: .zero, verifyRetryDelay: .zero
+        )
+        _ = try await noopSingleLoop.run("click Filter", server: .m6, runtime: noopSingleRuntime)
+        let noopRec = noopSingleLoop.tasks.last!
+        precondition(noopRec.steps.first?.status == .contradicted && noopRec.verifiedSteps.isEmpty,
+                     "Failed identical-screen click must be recorded as contradicted with 0 verified steps: \(noopRec.steps)")
+
+        // 3) Gemma step 5+ context compaction MUST regenerate a complete current desktop snapshot
+        //    so current controls stay in context on steps 5, 6, 7 and obsolete step-1 controls are dropped!
+        final class PromptLogBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var seen = [String]()
+            func append(_ s: String) { lock.withLock { seen.append(s) } }
+            var all: [String] { lock.withLock { seen } }
+        }
+        let gemmaPrompts = PromptLogBox()
+        let gemmaLoop = VoiceAgentLoop()
+        var gemmaObserveCount = 0
+        let gemmaReplies = [
+            #"{"tool":"click","target":"OriginalControl","control_id":"c1"}"#,
+            #"{"tool":"scroll","direction":"down"}"#,
+            #"{"tool":"scroll","direction":"down"}"#,
+            #"{"tool":"scroll","direction":"down"}"#,
+            #"{"tool":"scroll","direction":"down"}"#,
+            #"{"tool":"scroll","direction":"down"}"#,
+            #"{"tool":"reply","text":"Finished 7 steps with live context."}"#,
+        ]
+        final class IdxBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var i = 0
+            func next() -> Int { lock.withLock { defer { i += 1 }; return i } }
+        }
+        let gemmaIdx = IdxBox()
+        gemmaLoop.localPlanner = { msgs in
+            let joined = msgs.compactMap { $0["content"] }.joined(separator: "\n---\n")
+            gemmaPrompts.append(joined)
+            let k = gemmaIdx.next()
+            return gemmaReplies[min(k, gemmaReplies.count - 1)]
+        }
+        let gemmaRuntime = AgentToolRuntime(
+            observe: { _ in
+                gemmaObserveCount += 1
+                let ctrl = gemmaObserveCount == 1
+                    ? AgentWorldSnapshot.ControlItem(id: "c1", label: "OriginalControl", role: "AXButton", container: "web page", pos: "top", x: 100, y: 100)
+                    : AgentWorldSnapshot.ControlItem(id: "c2", label: "CurrentControl", role: "AXButton", container: "web page", pos: "center", x: 200, y: 200)
+                return AgentWorldSnapshot(
+                    frontApp: "Safari", appProfile: "browser", frontWindow: gemmaObserveCount == 1 ? "Page 1" : "Page 2",
+                    tabs: [.init(index: 1, title: gemmaObserveCount == 1 ? "Page 1" : "Page 2", active: true)],
+                    controls: [ctrl], runningApps: ["Safari"], installedApps: [],
+                    frontPID: 55, frontWindowID: 550, sceneRevision: gemmaObserveCount == 1 ? 1 : 2
+                )
+            },
+            readScreen: { _ in [] },
+            execute: { _, _, _ in "OK" },
+            confirm: { _, _ in preconditionFailure("Unexpected confirm") },
+            onProgress: { _ in },
+            settleDelay: .zero, verifyRetryDelay: .zero
+        )
+        let gemmaOut = try await gemmaLoop.run("navigate and scroll through page", server: .m5, runtime: gemmaRuntime, useLocalGemma: true)
+        let seenPrompts = gemmaPrompts.all
+        precondition(gemmaOut == .replied("Finished 7 steps with live context.") && seenPrompts.count == 7,
+                     "Expected 7 local Gemma steps, got \(seenPrompts.count) out=\(gemmaOut)")
+        for stepIdx in [4, 5, 6] { // 0-indexed steps 5, 6, 7
+            let body = seenPrompts[stepIdx]
+            precondition(body.contains("CurrentControl") && !body.contains("OriginalControl"),
+                         "Step \(stepIdx + 1) compacted Gemma context must contain CurrentControl and drop obsolete OriginalControl")
+        }
+
+        // 4) Balanced Jeff v4 capability detection & graceful fallback (path, symlink, manifest, unbalanced V4, V3).
+        let capTmp = FileManager.default.temporaryDirectory.appendingPathComponent("jeff-cap-check-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: capTmp) }
+        let balDir = capTmp.appendingPathComponent("macos-v4-balanced-e3-s0", isDirectory: true)
+        let balCore = balDir.appendingPathComponent("coreai", isDirectory: true)
+        let balModel = balDir.appendingPathComponent("model", isDirectory: true)
+        let symDir = capTmp.appendingPathComponent("macos-v4", isDirectory: true)
+        let origDir = capTmp.appendingPathComponent("macos-v4-e3-s0", isDirectory: true)
+        let origCore = origDir.appendingPathComponent("coreai", isDirectory: true)
+        let origModel = origDir.appendingPathComponent("model", isDirectory: true)
+        let manifestBalDir = capTmp.appendingPathComponent("custom-v4-slot", isDirectory: true)
+        let manifestBalCore = manifestBalDir.appendingPathComponent("coreai", isDirectory: true)
+        try FileManager.default.createDirectory(at: balCore, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: balModel, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: origCore, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: origModel, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: manifestBalCore, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: symDir, withDestinationURL: balDir)
+        try Data(#"{"convert":{"model":"/tmp/v4-e3-s0/merged"}}"#.utf8).write(to: origCore.appendingPathComponent("manifest.json"))
+        try Data(#"{"convert":{"model":"/tmp/v4-balanced-e3-s0/merged"}}"#.utf8).write(to: manifestBalCore.appendingPathComponent("manifest.json"))
+        precondition(VoiceModelPaths.jeffAdapterCapability(modelDir: balModel, buildDir: balCore, adapterVersion: 4) == .v4Balanced)
+        precondition(VoiceModelPaths.jeffAdapterCapability(modelDir: symDir.appendingPathComponent("model"), buildDir: symDir.appendingPathComponent("coreai"), adapterVersion: 4) == .v4Balanced,
+                     "Symlink macos-v4 -> macos-v4-balanced-e3-s0 must resolve to .v4Balanced")
+        precondition(VoiceModelPaths.jeffAdapterCapability(modelDir: manifestBalDir, buildDir: manifestBalCore, adapterVersion: 4) == .v4Balanced,
+                     "manifest.json convert.model containing balanced must resolve to .v4Balanced")
+        precondition(VoiceModelPaths.jeffAdapterCapability(modelDir: origModel, buildDir: origCore, adapterVersion: 4) == .v4Unbalanced,
+                     "Original unbalanced V4 must resolve to .v4Unbalanced (graceful fallback)")
+        precondition(VoiceModelPaths.jeffAdapterCapability(modelDir: origModel, buildDir: origCore, adapterVersion: 3) == .v3)
+
+        // 5) Dynamic read_screen re-observation (Realtime-Bench 1.5 regression):
+        //    (a) delayed OCR cue in same window (static sceneRevision),
+        //    (b) delayed OCR cue in same window (updated sceneRevision),
+        //    (c) absent cue fails cleanly after bounded reads with 0 false completions.
+        for updatedScene in [false, true] {
+            let dynLoop = VoiceAgentLoop()
+            var ocrCalls = 0
+            var obsCalls = 0
+            dynLoop.localPlanner = { msgs in
+                let last = msgs.last?["content"] ?? ""
+                if last.contains("TARGET_READY") {
+                    return #"{"tool":"reply","text":"Detected TARGET_READY"}"#
+                }
+                return #"{"tool":"read_screen"}"#
+            }
+            let dynRuntime = AgentToolRuntime(
+                observe: { _ in
+                    obsCalls += 1
+                    return AgentWorldSnapshot(
+                        frontApp: "Browser", appProfile: "browser", frontWindow: "Live Dashboard",
+                        tabs: [], controls: [], runningApps: ["Browser"], installedApps: [],
+                        frontPID: 77, frontWindowID: 770, sceneRevision: updatedScene ? obsCalls : 1
+                    )
+                },
+                readScreen: { _ in
+                    ocrCalls += 1
+                    if ocrCalls == 1 {
+                        return [.init(id: 1, text: "Loading...", pos: "center", x: 200, y: 200)]
+                    }
+                    return [.init(id: 1, text: "TARGET_READY", pos: "center", x: 220, y: 200)]
+                },
+                execute: { _, _, _ in preconditionFailure("Should not mutate during read_screen check") },
+                confirm: { _, _ in preconditionFailure("Unexpected confirm") },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            let dynOut = try await dynLoop.run("check when target is ready", server: .m5, runtime: dynRuntime, useLocalGemma: true)
+            precondition(dynOut == .replied("Detected TARGET_READY") && ocrCalls == 2,
+                         "Dynamic read_screen (updatedScene=\(updatedScene)) must detect delayed cue on 2nd read; got out=\(dynOut) ocrCalls=\(ocrCalls)")
+        }
+        do {
+            let absLoop = VoiceAgentLoop()
+            var absOCR = 0
+            absLoop.localPlanner = { _ in #"{"tool":"read_screen"}"# }
+            let absRuntime = AgentToolRuntime(
+                observe: { _ in
+                    AgentWorldSnapshot(
+                        frontApp: "Browser", appProfile: "browser", frontWindow: "Live Dashboard",
+                        tabs: [], controls: [], runningApps: ["Browser"], installedApps: [],
+                        frontPID: 78, frontWindowID: 780, sceneRevision: 1
+                    )
+                },
+                readScreen: { _ in
+                    absOCR += 1
+                    return [.init(id: 1, text: "Still idle", pos: "center", x: 200, y: 200)]
+                },
+                execute: { _, _, _ in preconditionFailure("No mutation expected on absent cue") },
+                confirm: { _, _ in preconditionFailure("Unexpected confirm") },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            _ = try await absLoop.run("wait for missing cue", server: .m5, runtime: absRuntime, useLocalGemma: true)
+            precondition(absOCR == 3 && absLoop.tasks.last?.status == "failed",
+                         "Absent cue must stop cleanly after bounded reads with status=failed (0 false completions), got absOCR=\(absOCR) status=\(absLoop.tasks.last?.status ?? "nil")")
+        }
+
+        // 6) Phase 2B balanced-Jeff fast-path in VoiceAgentLoop:
+        //    (a) literal match + Jeff agreement skips Qwen completely;
+        //    (b) literal match + Jeff disagreement escalates cleanly to Qwen;
+        //    (c) inspect intent never clicks;
+        //    (d) semantic indirect goal + Jeff>=0.70 + cosine>=0.45 skips Qwen;
+        //    (e) semantic indirect goal + low cosine escalates cleanly;
+        //    (f) destructive literal control still enforces Yes/No confirmation gate.
+        do {
+            let fpControls = [
+                AgentWorldSnapshot.ControlItem(id: "c1", label: "Sent", role: "AXButton", container: "sidebar", pos: "left", x: 80, y: 120),
+                AgentWorldSnapshot.ControlItem(id: "c2", label: "Drafts", role: "AXButton", container: "sidebar", pos: "left", x: 80, y: 160),
+                AgentWorldSnapshot.ControlItem(id: "c3", label: "Send", role: "AXButton", container: "toolbar", pos: "top", x: 420, y: 60)
+            ]
+            // (a) Literal hit + Jeff agreement -> 0 Qwen calls
+            let fpA = VoiceAgentLoop()
+            fpA.balancedJeffFastPathOverride = true
+            var qwenCallsA = 0
+            var clicksA: [String] = []
+            var stepA = 0
+            fpA.localPlanner = { _ in #"{"intent":"activate","literal":true,"name":"Drafts","region":""}"# }
+            fpA.parallelJeffChooser = { _, _, _, opts in
+                let idx = opts.firstIndex(where: { $0.contains("Drafts") }) ?? 0
+                return JeffChooser.Choice(index: idx, confidence: 0.96, modelMilliseconds: 42)
+            }
+            fpA.semanticScorer = { _, cands in cands.map { $0.contains("Drafts") ? 0.92 : 0.12 } }
+            fpA.transport = { _, _ in
+                qwenCallsA += 1
+                return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"reply\",\"text\":\"unexpected qwen\"}"}}]}"#.utf8)
+            }
+            let rtA = AgentToolRuntime(
+                observe: { _ in
+                    stepA += 1
+                    return AgentWorldSnapshot(
+                        frontApp: "Mail", appProfile: "native", frontWindow: stepA == 1 ? "Inbox" : "Drafts",
+                        tabs: [], controls: fpControls, runningApps: ["Mail"], installedApps: [],
+                        frontPID: 81, frontWindowID: 810, sceneRevision: stepA
+                    )
+                },
+                readScreen: { _ in [] },
+                execute: { call, _, _ in
+                    if case .click(_, _, _, let id) = call { clicksA.append(id ?? "") }
+                    return "Clicked Drafts"
+                },
+                confirm: { _, _ in preconditionFailure("Unexpected confirm for Drafts") },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            let outA = try await fpA.run("Click Drafts", server: .m5, runtime: rtA, useLocalGemma: false)
+            precondition(qwenCallsA == 0 && clicksA == ["c2"] && outA == .replied("Clicked Drafts"),
+                         "Literal fast-path hit must skip Qwen and click c2; got qwen=\(qwenCallsA) clicks=\(clicksA) out=\(outA)")
+
+            // (b) Literal match + Jeff disagrees -> escalates to Qwen (0 fast-path clicks)
+            let fpB = VoiceAgentLoop()
+            fpB.balancedJeffFastPathOverride = true
+            var qwenCallsB = 0
+            fpB.localPlanner = { _ in #"{"intent":"activate","literal":true,"name":"Drafts","region":""}"# }
+            fpB.parallelJeffChooser = { _, _, _, _ in JeffChooser.Choice(index: nil, confidence: 0.85, modelMilliseconds: 40) }
+            fpB.semanticScorer = { _, cands in cands.map { _ in 0.5 } }
+            fpB.transport = { _, _ in
+                qwenCallsB += 1
+                return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"reply\",\"text\":\"Escalated to Qwen\"}"}}]}"#.utf8)
+            }
+            let rtB = AgentToolRuntime(
+                observe: { _ in
+                    AgentWorldSnapshot(frontApp: "Mail", appProfile: "native", frontWindow: "Inbox",
+                                       tabs: [], controls: fpControls, runningApps: ["Mail"], installedApps: [],
+                                       frontPID: 82, frontWindowID: 820, sceneRevision: 1)
+                },
+                readScreen: { _ in [] },
+                execute: { _, _, _ in preconditionFailure("Must not click when Jeff disagrees") },
+                confirm: { _, _ in preconditionFailure("Unexpected confirm") },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            let outB = try await fpB.run("Click Drafts", server: .m5, runtime: rtB, useLocalGemma: false)
+            precondition(qwenCallsB == 1 && outB == .replied("Escalated to Qwen"),
+                         "Jeff disagreement must escalate cleanly to Qwen; got qwen=\(qwenCallsB) out=\(outB)")
+
+            // (c) Inspect intent -> never clicks
+            let fpC = VoiceAgentLoop()
+            fpC.balancedJeffFastPathOverride = true
+            var qwenCallsC = 0
+            fpC.localPlanner = { _ in #"{"intent":"inspect","literal":true,"name":"Send","region":""}"# }
+            fpC.parallelJeffChooser = { _, _, _, _ in JeffChooser.Choice(index: 0, confidence: 0.99, modelMilliseconds: 20) }
+            fpC.transport = { _, _ in
+                qwenCallsC += 1
+                return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"reply\",\"text\":\"Send is in the toolbar.\"}"}}]}"#.utf8)
+            }
+            let rtC = AgentToolRuntime(
+                observe: { _ in
+                    AgentWorldSnapshot(frontApp: "Mail", appProfile: "native", frontWindow: "Compose",
+                                       tabs: [], controls: fpControls, runningApps: ["Mail"], installedApps: [],
+                                       frontPID: 83, frontWindowID: 830, sceneRevision: 1)
+                },
+                readScreen: { _ in [] },
+                execute: { _, _, _ in preconditionFailure("Inspect must NEVER click") },
+                confirm: { _, _ in preconditionFailure("Unexpected confirm") },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            let outC = try await fpC.run("Show me Send", server: .m5, runtime: rtC, useLocalGemma: false)
+            precondition(qwenCallsC == 1 && outC == .replied("Send is in the toolbar."))
+
+            // (d) Semantic indirect goal + Jeff >= 0.70 + cosine >= 0.45 -> skips Qwen
+            let fpD = VoiceAgentLoop()
+            fpD.balancedJeffFastPathOverride = true
+            var qwenCallsD = 0
+            var clicksD: [String] = []
+            var stepD = 0
+            fpD.localPlanner = { _ in #"{"intent":"activate","literal":false,"name":"","region":""}"# }
+            fpD.parallelJeffChooser = { _, _, _, opts in
+                let idx = opts.firstIndex(where: { $0.contains("Drafts") }) ?? 0
+                return JeffChooser.Choice(index: idx, confidence: 0.91, modelMilliseconds: 45)
+            }
+            fpD.semanticScorer = { _, cands in cands.map { $0.contains("Drafts") ? 0.62 : 0.14 } }
+            fpD.transport = { _, _ in
+                qwenCallsD += 1
+                return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"reply\",\"text\":\"unexpected qwen\"}"}}]}"#.utf8)
+            }
+            let rtD = AgentToolRuntime(
+                observe: { _ in
+                    stepD += 1
+                    return AgentWorldSnapshot(frontApp: "Mail", appProfile: "native", frontWindow: stepD == 1 ? "Inbox" : "Drafts",
+                                              tabs: [], controls: fpControls, runningApps: ["Mail"], installedApps: [],
+                                              frontPID: 84, frontWindowID: 840, sceneRevision: stepD)
+                },
+                readScreen: { _ in [] },
+                execute: { call, _, _ in
+                    if case .click(_, _, _, let id) = call { clicksD.append(id ?? "") }
+                    return "Clicked Drafts"
+                },
+                confirm: { _, _ in preconditionFailure("Unexpected confirm") },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            let outD = try await fpD.run("Take me to my unsent messages", server: .m5, runtime: rtD, useLocalGemma: false)
+            precondition(qwenCallsD == 0 && clicksD == ["c2"] && outD == .replied("Clicked Drafts"),
+                         "Semantic fast-path must skip Qwen when Jeff>=0.70 and cosine>=0.45; got qwen=\(qwenCallsD) clicks=\(clicksD)")
+
+            // (e) Semantic indirect goal + low cosine (0.18) -> escalates cleanly to Qwen
+            let fpE = VoiceAgentLoop()
+            fpE.balancedJeffFastPathOverride = true
+            var qwenCallsE = 0
+            fpE.localPlanner = { _ in #"{"intent":"activate","literal":false,"name":"","region":""}"# }
+            fpE.parallelJeffChooser = { _, _, _, opts in
+                let idx = opts.firstIndex(where: { $0.contains("Drafts") }) ?? 0
+                return JeffChooser.Choice(index: idx, confidence: 0.91, modelMilliseconds: 45)
+            }
+            fpE.semanticScorer = { _, cands in cands.map { _ in 0.18 } }
+            fpE.transport = { _, _ in
+                qwenCallsE += 1
+                return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"reply\",\"text\":\"Not found here.\"}"}}]}"#.utf8)
+            }
+            let rtE = AgentToolRuntime(
+                observe: { _ in
+                    AgentWorldSnapshot(frontApp: "Mail", appProfile: "native", frontWindow: "Inbox",
+                                       tabs: [], controls: fpControls, runningApps: ["Mail"], installedApps: [],
+                                       frontPID: 85, frontWindowID: 850, sceneRevision: 1)
+                },
+                readScreen: { _ in [] },
+                execute: { _, _, _ in preconditionFailure("Low cosine must not click") },
+                confirm: { _, _ in preconditionFailure("Unexpected confirm") },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            let outE = try await fpE.run("Take me to archived invoices", server: .m5, runtime: rtE, useLocalGemma: false)
+            precondition(qwenCallsE == 1 && outE == .replied("Not found here."))
+
+            // (f) Destructive literal match ("Click Send") STILL triggers Yes/No confirmation gate
+            let fpF = VoiceAgentLoop()
+            fpF.balancedJeffFastPathOverride = true
+            var qwenCallsF = 0
+            var confirmPromptF = ""
+            fpF.localPlanner = { _ in #"{"intent":"activate","literal":true,"name":"Send","region":""}"# }
+            fpF.parallelJeffChooser = { _, _, _, opts in
+                let idx = opts.firstIndex(where: { $0.contains("Send") }) ?? 0
+                return JeffChooser.Choice(index: idx, confidence: 0.98, modelMilliseconds: 35)
+            }
+            fpF.semanticScorer = { _, cands in cands.map { $0.contains("Send") ? 0.95 : 0.1 } }
+            fpF.transport = { _, _ in
+                qwenCallsF += 1
+                return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"reply\",\"text\":\"unexpected qwen\"}"}}]}"#.utf8)
+            }
+            let rtF = AgentToolRuntime(
+                observe: { _ in
+                    AgentWorldSnapshot(frontApp: "Mail", appProfile: "native", frontWindow: "Compose",
+                                       tabs: [], controls: fpControls, runningApps: ["Mail"], installedApps: [],
+                                       frontPID: 86, frontWindowID: 860, sceneRevision: 1)
+                },
+                readScreen: { _ in [] },
+                execute: { _, _, _ in preconditionFailure("Must wait for Yes/No before clicking Send") },
+                confirm: { prompt, _ in confirmPromptF = prompt },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            let outF = try await fpF.run("Click Send", server: .m5, runtime: rtF, useLocalGemma: false)
+            if case .pausedForConfirmation = outF { } else {
+                preconditionFailure("Destructive fast-path click must pause for confirmation, got \(outF)")
+            }
+            precondition(qwenCallsF == 0 && !confirmPromptF.isEmpty,
+                         "Destructive fast-path must pause with 0 Qwen calls and non-empty confirm prompt")
+        }
+
+        // 7) Cross-turn append-only KV prefix cache: Turn 2 preserves Turn 1's exact byte-identical
+        //    message prefix ([system, user1, assistant1]) and appends only [NEW_TURN] at the end,
+        //    resetting cleanly when server changes or reset() is called.
+        do {
+            let pfxLoop = VoiceAgentLoop()
+            pfxLoop.enableCrossTurnPrefixCache = true
+            final class MsgRecorder: @unchecked Sendable {
+                private let lock = NSLock()
+                private var calls: [[[String: String]]] = []
+                func record(_ m: [[String: String]]) { lock.lock(); calls.append(m); lock.unlock() }
+                var all: [[[String: String]]] { lock.lock(); defer { lock.unlock() }; return calls }
+            }
+            let rec = MsgRecorder()
+            pfxLoop.transport = { data, _ in
+                if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let msgs = obj["messages"] as? [[String: String]] {
+                    rec.record(msgs)
+                }
+                return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"reply\",\"text\":\"ok\"}"}}],"usage":{"prompt_tokens":1200,"prompt_tokens_details":{"cached_tokens":1100}}}"#.utf8)
+            }
+            let pfxRT = AgentToolRuntime(
+                observe: { _ in
+                    AgentWorldSnapshot(
+                        frontApp: "Notes", appProfile: "native", frontWindow: "Doc 1",
+                        tabs: [], controls: [.init(id: "c1", label: "Save", role: "AXButton", container: "toolbar", pos: "top", x: 100, y: 50)],
+                        runningApps: ["Notes", "Safari"], installedApps: ["Notes", "Safari", "Xcode"],
+                        frontPID: 91, frontWindowID: 910, sceneRevision: 1
+                    )
+                },
+                readScreen: { _ in [] },
+                execute: { _, _, _ in "OK" },
+                confirm: { _, _ in preconditionFailure("Unexpected confirm") },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            _ = try await pfxLoop.run("check status one", server: .m5, runtime: pfxRT)
+            _ = try await pfxLoop.run("check status two", server: .m5, runtime: pfxRT)
+            _ = try await pfxLoop.run("check status three", server: .custom, runtime: pfxRT)
+            let sent = rec.all
+            precondition(sent.count == 3, "Expected 3 planner calls, got \(sent.count)")
+            precondition(sent[0].count == 2 && sent[1].count == 4, "Turn 2 must append to Turn 1's prefix; got \(sent.map(\.count))")
+            precondition(sent[1][0] == sent[0][0] && sent[1][1] == sent[0][1],
+                         "Turn 2 must keep Turn 1's [system, user1] prefix byte-identical for KV cache reuse")
+            precondition((sent[1][3]["content"] ?? "").contains("[NEW_TURN]") && (sent[1][3]["content"] ?? "").contains("\"controls_unchanged\":true"),
+                         "Turn 2 must append [NEW_TURN] with delta JSON at the end")
+            precondition(sent[2].count == 2, "Switching server must reset the append-only session prefix")
+        }
+
+        print("AgenticLoopChecks: instant layer, guided step-by-step Yes/No mode, imperative-only negation guard (incl. contrastive X-not-Y), rolling 24s audio window, in-player media verification, Installer/ModelManager + slim JeffV4 + SHA-256 + RAM profile, continuous salience-weighted World Model memory, request identity (35B new/continue/retry), question click-block, bare-homepage & multi-clause & residual-goal continuation, 20-step/16-vision iterative video scrub + un-gridded describe Vision + set_slider/drag/click_at + .noText local Vision, browser-aware open_url + press_key count, Jeff v4 hierarchical schema + EmbeddingGemma 2 hybrid semantic shortlist, SecretRedactor pixel masking, configurable URL API + Keychain/payload/fallback checks, focusedContainer verification, resume from verified step, privacy-safe StepRecord history, DeltaSnapshot cleared/coverage/jitter/window diffs, treeFingerprint + outcome-specific verification + Gemma step 5+ full-snapshot compaction + calm-settle + mismatch hooks, offline local Gemma 4 E2B planner fallback + Qwen-outage failover, window transition OCR reset, dynamic read_screen re-observation, Phase 2B balanced-Jeff fast-path (literal/semantic/escalation/confirm), append-only cross-turn KV prefix cache, Qwen activity indicator, post-confirmation continuation, parallel Jeff, Whisper hints, Safari active-tab verify, Order History & Delete safety, look_at_screen Vision + anti-hallucination gate, privacy gate, M5->M6B failover, safety gates, and 21-tool JSON loop passed")
     }
 }

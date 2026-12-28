@@ -22,8 +22,20 @@ final class PanelDesktopScene {
     private(set) var revision = 0
     private var signature: Int?
     private var watcher: Task<Void,Never>?
+    private var debounceTask: Task<Void,Never>?
     private var observers = [NSObjectProtocol]()
     var onReset: (() -> Void)?
+
+    /// Coalesces rapid AX / NSWorkspace notifications into a single lightweight refresh
+    /// (~60 ms) so Space/app/window changes reflect immediately without thrashing MainActor.
+    private func scheduleRefresh() {
+        debounceTask?.cancel()
+        debounceTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(60))
+            guard !Task.isCancelled else { return }
+            self?.refresh()
+        }
+    }
 
     func refresh() {
         world.refreshLayout()
@@ -68,8 +80,11 @@ final class PanelDesktopScene {
         if !enabled {
             watcher?.cancel()
             watcher = nil
+            debounceTask?.cancel()
+            debounceTask = nil
             for observer in observers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
             observers.removeAll()
+            world.onIncrementalChange = nil
             world.stopObserving()
             world.invalidate()
             signature = nil
@@ -78,20 +93,36 @@ final class PanelDesktopScene {
             return
         }
         guard watcher == nil else { return }
+        world.onIncrementalChange = { [weak self] in
+            self?.scheduleRefresh()
+        }
         world.startObserving()
         refresh()
-        for event in [NSWorkspace.didLaunchApplicationNotification,NSWorkspace.sessionDidResignActiveNotification,NSWorkspace.screensDidSleepNotification] {
+        let immediateRefreshEvents: [NSNotification.Name] = [
+            NSWorkspace.didLaunchApplicationNotification,
+            NSWorkspace.activeSpaceDidChangeNotification,
+            NSWorkspace.didActivateApplicationNotification,
+            NSWorkspace.didTerminateApplicationNotification,
+            NSWorkspace.didHideApplicationNotification,
+            NSWorkspace.didUnhideApplicationNotification,
+        ]
+        for event in immediateRefreshEvents {
             let observer = NSWorkspace.shared.notificationCenter.addObserver(forName:event,object:nil,queue:.main) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    if event == NSWorkspace.didLaunchApplicationNotification { self?.refresh() }
-                    else { self?.observe(false) }
-                }
+                MainActor.assumeIsolated { self?.scheduleRefresh() }
             }
             observers.append(observer)
         }
+        for event in [NSWorkspace.sessionDidResignActiveNotification, NSWorkspace.screensDidSleepNotification] {
+            let observer = NSWorkspace.shared.notificationCenter.addObserver(forName:event,object:nil,queue:.main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.observe(false) }
+            }
+            observers.append(observer)
+        }
+        // Event-driven updates handle Space/app/window changes immediately; keep a gentle 3s
+        // fallback poll for passive window moves/resizes (cuts idle MainActor CPU ~3x).
         watcher = Task { [weak self] in
             while !Task.isCancelled {
-                do { try await Task.sleep(for:.seconds(1)) } catch { return }
+                do { try await Task.sleep(for:.seconds(3)) } catch { return }
                 guard self != nil else { return }
                 self?.refresh()
             }
@@ -100,6 +131,7 @@ final class PanelDesktopScene {
 
     deinit {
         watcher?.cancel()
+        debounceTask?.cancel()
         for observer in observers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
     }
 

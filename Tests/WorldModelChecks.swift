@@ -245,6 +245,52 @@ struct WorldModelChecks {
         try await runTyped("Find the Pricing tab", expect: "Last I saw, tab “Pricing” was in Safari (on another Space)")
         try await runTyped("Click Run and Debug", expect: "via OCR. No action taken.")
 
-        print("WorldModel visibility-first 3-state freshness, Space/covered/minimized diff, displays, retained tabs, fresh OCR and VoiceControl Hop-3 passed")
+        // 7. Partly-covered visible window accepts recordTabs/recordControls, while covered/off-Space still rejects;
+        //    recordMenus persists app menus; applyMinimizedHints distinguishes minimized from otherSpace;
+        //    waitForAXCalm returns early once AX notifications settle.
+        let halfCoverWin = DesktopWorldModel.RawWindow(id: 6001, pid: 505, appName: "Notes",
+                                                       title: "Floating Note",
+                                                       bounds: CGRect(x: 1800, y: 40, width: 300, height: 300))
+        store.reconcile(
+            onScreen: [halfCoverWin, safariWin],
+            all: [halfCoverWin, safariWin, mailWin],
+            displays: displays,
+            runningApps: running,
+            frontPID: 101,
+            installedApps: installedApps,
+            terminalTools: []
+        )
+        precondition(store.model.apps[101]?.windows[1001]?.visibility == .partlyCovered)
+        store.recordTabs(pid: 101, windowID: 1001, titles: ["Docs", "Release Notes"], activeIndex: 1, partial: false)
+        precondition(store.model.apps[101]?.windows[1001]?.tabs?.titles == ["Docs", "Release Notes"],
+                     "Partly-covered visible window must record tabs for cross-Space retention")
+        // Covered / off-Space Mail must still refuse recordTabs (never fabricate visibility).
+        store.recordTabs(pid: 303, windowID: 3001, titles: ["Secret"], activeIndex: 0, partial: false)
+        precondition(store.model.apps[303]?.windows[3001]?.tabs == nil,
+                     "Off-Space window must never accept recordTabs")
+        // recordMenus updates active app menu cache.
+        store.recordMenus(pid: 101, menus: [.init(title: "New Tab", path: ["File", "New Tab"], enabled: true)])
+        precondition(store.model.apps[101]?.menus.count == 1)
+        // applyMinimizedHints reclassifies matching off-Space window as .minimized.
+        precondition(store.model.apps[303]?.windows[3001]?.visibility == .otherSpace)
+        store.applyMinimizedHints([303: [mailWin.bounds]])
+        precondition(store.model.apps[303]?.windows[3001]?.visibility == .minimized
+                     && store.model.apps[303]?.windows[3001]?.placement == .minimized,
+                     "AXMinimized hint must distinguish minimized from another Space")
+        // waitForAXCalm settles quickly after a burst of AX activity without waiting maxWaitMs.
+        let calmStart = ContinuousClock.now
+        let tickTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(25))
+            store.noteAXActivity()
+            try? await Task.sleep(for: .milliseconds(25))
+            store.noteAXActivity()
+        }
+        await store.waitForAXCalm(minQuietMs: 60, initialWaitMs: 120, maxWaitMs: 400)
+        tickTask.cancel()
+        let calmElapsed = calmStart.duration(to: .now)
+        precondition(calmElapsed >= .milliseconds(90) && calmElapsed < .milliseconds(350),
+                     "Expected notification-calm settle between 90ms and 350ms, got \(calmElapsed)")
+
+        print("WorldModel visibility-first 3-state freshness, Space/covered/minimized diff, partly-covered recording, minimized hints, AX calm-settle, displays, retained tabs, fresh OCR and VoiceControl Hop-3 passed")
     }
 }

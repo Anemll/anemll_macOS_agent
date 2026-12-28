@@ -346,7 +346,7 @@ private struct CommandEntry: View {
                 let callingQwen = voice.qwenCalling
                 let lostConnection = voice.qwenTest && connection.unavailable
                 let activeLabel = (voice.qwenActiveKind == "Qwen VL" || voice.qwenActiveKind == "API VL") ? "Vision…" : "Thinking…"
-                let message = callingQwen ? activeLabel : (!voice.qwenTest ? "Offline · limited mode" : connection == .online ?
+                let message = callingQwen ? activeLabel : (!voice.qwenTest ? "On-Device" : connection == .online ?
                     (voice.qwenStatus == "Ready" ? "Online" : voice.qwenStatus ?? "") : "Disconnected · \(connection.title)")
                 HStack(spacing:7) {
                     if callingQwen {
@@ -361,9 +361,19 @@ private struct CommandEntry: View {
                             .accessibilityIdentifier("ANEMLL.qwenDisconnectedDot")
                     }
                     Menu {
-                        ForEach(QwenAdvisor.Server.visibleCases,id:\.self) { server in
-                            Button(server.title) { voice.selectQwenServer(server) }
-                                .disabled(!voice.canChangeServer || server == voice.qwenServer)
+                        Section("Planner Model") {
+                            Toggle(voice.onDevicePlannerLabel, isOn: Binding(
+                                get: { !voice.qwenTest },
+                                set: { if $0 { voice.setQwenTest(false, userInitiated: true) } }
+                            ))
+                            .disabled(voice.qwenTest && !voice.canChangeServer)
+                            ForEach(QwenAdvisor.Server.visibleCases, id: \.self) { server in
+                                Toggle(voice.serverMenuLabel(server), isOn: Binding(
+                                    get: { voice.qwenTest && voice.qwenServer == server },
+                                    set: { if $0 { voice.activatePlannerServer(server) } }
+                                ))
+                                .disabled(!voice.canChangeServer)
+                            }
                         }
                         Divider()
                         if ModelManager.shared.forgeSupervisor.hasBundledForgeApp {
@@ -385,7 +395,9 @@ private struct CommandEntry: View {
                         Button("Configure Remote / URL API…") { voice.openCustomAPISettings?() }
                             .disabled(!voice.canChangeServer)
                         if !voice.canChangeServer { Text("Clear the field or wait for the current command to switch") }
-                        Text(voice.qwenServer == .m5
+                        Text(!voice.qwenTest
+                             ? "Running fully on-device with Core AI Gemma E2B"
+                             : voice.qwenServer == .m5
                              ? "Connects to local ANEMLL Forge on this Mac (127.0.0.1:8081)"
                              : voice.qwenServer == .custom
                              ? (voice.customAPIConfig.isConfigured
@@ -393,12 +405,14 @@ private struct CommandEntry: View {
                                 : "Configure a remote Forge server or any OpenAI-compatible URL API")
                              : "Connects to \(voice.qwenServer.title)")
                     } label: {
-                        Text(voice.qwenTitle).fontWeight(.semibold).foregroundStyle(callingQwen ? .green : (lostConnection ? .red : .cyan))
+                        Text(voice.qwenTest ? voice.qwenTitle : voice.onDevicePlannerLabel)
+                            .fontWeight(.semibold)
+                            .foregroundStyle(callingQwen ? .green : (lostConnection ? .red : .cyan))
                     }
                     .menuStyle(.borderlessButton).fixedSize()
                     .accessibilityIdentifier("ANEMLL.qwenServer")
                     Text(verbatim:message).lineLimit(1).truncationMode(.middle)
-                        .foregroundStyle(callingQwen ? Color.green : (lostConnection ? Color.red : (!voice.qwenTest ? Color.orange : Color.white)))
+                        .foregroundStyle(callingQwen ? Color.green : (lostConnection ? Color.red : (!voice.qwenTest ? Color.green : Color.white)))
                         .accessibilityIdentifier("ANEMLL.qwenStatus")
                     Spacer(minLength:0)
                     Button(voice.qwenTest ? "Off" : "Enable") { voice.setQwenTest(!voice.qwenTest) }

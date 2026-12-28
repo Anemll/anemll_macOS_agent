@@ -24,6 +24,8 @@ Analysis across builds 4–30 established two core truths for reliable macOS voi
 
 ## The Agentic Loop Workflow (`AnemllAgentHost/VoiceAgentLoop.swift`)
 
+The optional [Jeff verifier Phase 1](jeff-action-verifier.md#phase-1-jeff-v4-in-shadow-mode) measures target scores on eligible first and even-numbered steps. A late score is discarded. The planner never waits for a verdict.
+
 This diagram covers the Qwen path. The [architecture overview](CC-architecture.md#1-current-system-architecture) also covers local fallback. A host response can end a turn while a user goal is still open.
 
 ```mermaid
@@ -34,7 +36,10 @@ flowchart TD
     Guard -->|Allowed · incl. past-tense complaints| Instant{"Exact Instant Command?<br/>(<150 ms · zero LLM)"}
     Instant -->|Yes| FastResult["Execute instant action and return receipt"]
     Instant -->|No| Obs["1. Observe current desktop<br/>Full snapshot then incremental updates"]
-    Obs --> Plan["2. Qwen 35B plans<br/>Jeff compares a shortlist on eligible first steps"]
+    Obs --> Plan["2. Qwen 35B or local Gemma plans"]
+    Obs -.-> Shadow["Optional Jeff target comparison<br/>Step 1 and even steps"]
+    Plan -.-> Metrics["Numeric diagnostics"]
+    Shadow -.-> Metrics
     Plan --> Parse["Strict JSON Tool Parser (18 primitives)<br/>1-retry malformed recovery · Local/Remote failover"]
     Parse -->|ignore| Quiet["Silent return to listening"]
     Parse -->|reply / ask_user| Reply["Update ActiveTaskState · Reply bubble · Resume listening"]
@@ -65,10 +70,11 @@ The planner receives compact JSON in `[UNTRUSTED_DESKTOP_DATA]`. All observation
   - `menus`: up to 12 utterance-relevant enabled menu paths (filtering transient 3rd-level dynamic history/recent/bookmark noise unless requested)
   - `windows`: visible and remembered/off-Space windows with `visibility`, `freshness`, and `age_s`
   - `running_apps`, `installed_apps` (omitted inside opaque embedded surfaces so clicks don't misfire onto local apps)
-  - The first user message can also include `ActiveTaskState` and recent summaries. The active task is a single record with `goal`, `app`, `completed`, `pending`, `rejected`, `expected` and `status`. It has no history selection ID.
-- **Steps 2–8 (`DeltaSnapshot`):**
-  - The current delta marks unchanged controls, sends nonempty changed tab lists and includes menus and windows on app or Space change. It omits the app lists. The receiver cannot reliably distinguish some cleared fields from unchanged fields. A retry must begin with a new full observation.
-  - Window/app transitions (`frontPID` or `frontWindowID` change) immediately invalidate `lastOCR` and reset per-window `didReadScreen`/`visionCalls`.
+  - The first message offers up to three recent unfinished tasks. A planner can link a correction or retry only to an unchanged record offered in that request. Each linked task keeps the original goal, the three most recent clarifications, verified steps and pending work. Each stored user turn is limited to 120 characters. Retrying explicitly by task ID starts with a fresh observation.
+- **Later steps**
+  - The planner receives changes to controls, focus, tabs, menu paths, windows, app lists, fullscreen state and OCR text. Empty arrays, false values and explicit clearing flags distinguish cleared state from unchanged state. Opaque embedded views suppress local app names.
+  - A change of owner, window ID or Space invalidates OCR anchors and refreshes the control list, even if the title stays the same. Local Gemma receives a fresh compact snapshot, goal, corrections and progress when its history is compacted.
+  - The [multi-turn regression](../Tests/TaskContinuityChecks.swift) exercises two clarifications, an interruption, eight planner steps, a retry and a stale task ID. See the [retrieval experiment](editor-retrieval.md) for a proposed extension to media workflows.
 
 ---
 

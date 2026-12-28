@@ -964,8 +964,22 @@ private extension AgentPointer {
                     [kAXImageRole,kAXStaticTextRole,kAXDisclosureTriangleRole].contains(attribute($0,kAXRoleAttribute) as? String ?? "")
                 }) else { continue }
             }
-            if roles.contains(role), let visible, !visible.isEmpty, let rect,
-               viewport.contains(rect), view.contains(rect) {
+            let exposedRect: CGRect? = {
+                guard let visible, !visible.isEmpty, let rect, viewport.contains(rect) else { return nil }
+                if view.contains(rect) { return rect }
+                // For wide list/table rows (e.g. Screen Sharing / Finder / Mail AXCells), a floating
+                // HUD on the far right should not hide a row whose label on the left is 100% uncovered.
+                // Pick the leftmost exposed clickable region so clicks always land on visible pixels.
+                guard labelsOnly && role == kAXCellRole else { return nil }
+                let pieces = view.regions
+                    .map { $0.intersection(visible) }
+                    .filter { !$0.isEmpty && $0.width >= 24 && $0.height >= 12 }
+                return pieces.min { a, b in
+                    if abs(a.minX - b.minX) > 12 { return a.minX < b.minX }
+                    return (a.width * a.height) > (b.width * b.height)
+                }
+            }()
+            if roles.contains(role), let visible, !visible.isEmpty, let rect, let clickRect = exposedRect {
                 let title = labelsOnly
                     ? accessibleLabel(for: element, values: values, isField: field || role == kAXComboBoxRole)
                     : ([values[kAXTitleAttribute], values[kAXDescriptionAttribute]]
@@ -973,13 +987,13 @@ private extension AgentPointer {
                 if labelsOnly {
                     if !title.isEmpty, role != "AXHeading", values[kAXEnabledAttribute] as? Bool != false {
                         let kind = values[kAXSubroleAttribute] as? String == "AXTabButton" ? "AXTab" : role
-                        controlBounds.append(rect)
+                        controlBounds.append(clickRect)
                         controls.append([
                             "label": title,
                             "role": kind,
                             "container": container,
-                            "x": Int(rect.midX.rounded()),
-                            "y": Int(rect.midY.rounded())
+                            "x": Int(clickRect.midX.rounded()),
+                            "y": Int(clickRect.midY.rounded())
                         ])
                     }
                 } else {
@@ -1643,6 +1657,24 @@ extension AgentPointer {
             return StructuredControl(label: clean, role: role, container: container, x: x, y: y)
         }
         return (focus, items, window, bounds, snapshot.reasons)
+    }
+
+    /// Lightweight on-demand query returning bounds of minimized AX windows for a PID
+    /// (bounded 50 ms AX timeout, never blocks the hot path). Used by DesktopWorldStore
+    /// to distinguish "minimized" from "another Space" for off-screen windows.
+    static func minimizedWindowFrames(pid: pid_t) -> [CGRect] {
+        guard AXIsProcessTrusted(), pid > 0, pid != getpid() else { return [] }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.05)
+        guard let wins = attribute(app, kAXWindowsAttribute) as? [AXUIElement], !wins.isEmpty else { return [] }
+        var frames = [CGRect]()
+        for win in wins.prefix(16) {
+            AXUIElementSetMessagingTimeout(win, 0.05)
+            guard (attribute(win, kAXMinimizedAttribute) as? Bool) == true,
+                  let b = try? frame(of: win), !b.isEmpty else { continue }
+            frames.append(b)
+        }
+        return frames
     }
 
     static func focusedControlScan(pid: pid_t, includeTitle: Bool = false) throws ->

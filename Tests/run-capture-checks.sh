@@ -6,7 +6,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 work="$(mktemp -d)"
 trap 'rm -rf -- "$work"' EXIT
-xcrun swiftc -O -whole-module-optimization -target "$(uname -m)-apple-macos13.0" \
+xcrun swiftc -O -whole-module-optimization -target "$(uname -m)-apple-macos27.0" \
     -module-cache-path "$work/modules" \
     AnemllAgentHost/VoiceVisibility.swift AnemllAgentHost/{WindowBinding,AgentPointer,CaptureImage,ScreenAndInput,ScreenCaptureBackend}.swift \
     Tests/CaptureChecks.swift -o "$work/check"

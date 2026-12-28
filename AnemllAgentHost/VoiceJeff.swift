@@ -8,10 +8,25 @@ struct JeffChooser {
         let name: String
         let kind: String
     }
-    struct Choice: Equatable {
+    /// The native model may trim a suffix before scoring. Only the prefix below was
+    /// actually shown. A missing distribution (legacy client) cannot score a runner-up.
+    struct Scores: Equatable, Sendable {
+        let candidates: [Double]
+        let none: Double
+
+        init(_ probabilities: [Double], count: Int) throws {
+            guard (1...JeffChooser.limit).contains(count), probabilities.count == count + 1,
+                  probabilities.allSatisfy({ $0.isFinite && (0...1).contains($0) }),
+                  abs(probabilities.reduce(0, +) - 1) < 0.001 else { throw Failure.malformedReply }
+            candidates = Array(probabilities.prefix(count))
+            none = probabilities[count]
+        }
+    }
+    struct Choice: Equatable, Sendable {
         let index: Int?            // nil: Jeff chose "none" or was not confident
         let confidence: Double     // top probability, 0...1
         let modelMilliseconds: Double
+        var scores: Scores? = nil
     }
     enum Failure: Error { case invalidInput, offline, malformedReply }
 
@@ -160,7 +175,8 @@ struct JeffShadow: Sendable {
     static let profile = JeffChooser.Profile.selected
     init() {
         #if canImport(CoreAI) && !COMMAND_PANEL_TESTS
-        if #available(macOS 27, *), Self.enabled && Self.profile.isNative {
+        if #available(macOS 27, *),
+           (Self.enabled || VoiceModelPaths.isBalancedJeffV4Installed()) && Self.profile.isNative {
             Task.detached(priority: .utility) {
                 await InProcessJeff.shared.warm()
             }

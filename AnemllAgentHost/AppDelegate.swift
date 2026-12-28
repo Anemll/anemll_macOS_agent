@@ -159,6 +159,20 @@ import Combine
             if mode == .customAPI && CustomAPIStore.current.isConfigured {
                 viewModel.voice.selectQwenServer(.custom)
                 viewModel.voice.setQwenTest(true, userInitiated: false)
+                // If the saved remote server is unreachable on boot (e.g. sleeping Mac after
+                // an update) while Local Forge (:8081) is ALREADY running locally, switch
+                // cleanly to Local Forge instead of stranding the user disconnected.
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let localUp = await ModelManager.shared.forgeSupervisor.probeLocalPort()
+                    guard localUp else { return }
+                    let remoteState = await QwenAdvisor.Availability.check(.custom)
+                    guard remoteState.unavailable,
+                          self.viewModel.voice.qwenServer == .custom,
+                          self.viewModel.voice.qwenTest,
+                          self.viewModel.voice.canChangeServer else { return }
+                    self.viewModel.voice.activatePlannerServer(.m5)
+                }
             } else if mode == .managedForge,
                       let subpath = ModelManager.shared.selectedForgePackage?.installSubpath,
                       VoiceModelPaths.resolveManagedForge(preferredSubpath: subpath) != nil {

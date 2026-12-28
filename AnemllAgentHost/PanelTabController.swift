@@ -72,6 +72,7 @@ final class PanelTabController {
     /// `c1..cN` identity across steps even when sibling elements appear or reorder.
     private var stableControlIDs = [CGWindowID: [String: String]]()
     private var nextControlIndex = [CGWindowID: Int]()
+    private var stableControlSurface = [CGWindowID: String]()
     private struct FrontWindowScan: @unchecked Sendable {
         let local: (focus: AgentPointer.AXIdentity, controls: [AgentPointer.StructuredControl], window: String, bounds: CGRect, reasons: [AgentPointer.ScanReason])?
         let tabs: AgentPointer.TabObservation?
@@ -89,6 +90,22 @@ final class PanelTabController {
     }
     private var preObserved: PreObservedSnapshot?
 
+    /// Resets a window's control ID table when its document/page surface changed and
+    /// fewer than 20% of prior control keys remain, keeping IDs compact (`c1..cN`) while
+    /// preserving exact identity for controls that stay visible across steps.
+    private func prepareStableControlScope(windowID: CGWindowID, surfaceKey: String, keys: Set<String>) {
+        guard !surfaceKey.isEmpty else { return }
+        if let prevSurface = stableControlSurface[windowID], prevSurface != surfaceKey,
+           let existing = stableControlIDs[windowID], !existing.isEmpty {
+            let surviving = existing.keys.filter { keys.contains($0) }.count
+            if surviving * 5 < existing.count {
+                stableControlIDs[windowID] = nil
+                nextControlIndex[windowID] = nil
+            }
+        }
+        stableControlSurface[windowID] = surfaceKey
+    }
+
     private func stableID(for windowID: CGWindowID, container: String, role: String, normLabel: String, occurrence: Int) -> String {
         let key = "\(container)|\(role)|\(normLabel)|\(occurrence)"
         if let existing = stableControlIDs[windowID]?[key] {
@@ -104,6 +121,7 @@ final class PanelTabController {
             let keep = Set(stableControlIDs.keys.sorted().suffix(16))
             stableControlIDs = stableControlIDs.filter { keep.contains($0.key) }
             nextControlIndex = nextControlIndex.filter { keep.contains($0.key) }
+            stableControlSurface = stableControlSurface.filter { keep.contains($0.key) }
         }
         return assigned
     }
@@ -157,6 +175,17 @@ final class PanelTabController {
                 },
                 onLog: { entry in
                     self?.voice.logText("agent.tool", entry)
+                },
+                waitForSettle: { [weak self] in
+                    await self?.world.waitForAXCalm()
+                },
+                onWorldMismatch: { [weak self] expected, diag, rebuilt in
+                    self?.world.recordMismatch(expected: expected, diagnosis: diag, rebuilt: rebuilt)
+                },
+                shadowSnapshotCurrent: { [weak self] snapshot in
+                    guard let self else { return false }
+                    return snapshot.matchesShadowScene(self.world.model, activePID: self.runtime.active(),
+                                                       revision: self.pages.scene.revision)
                 }
             )
         }
@@ -576,6 +605,9 @@ final class PanelTabController {
         voice.forgetQuestion()
         qwenFocus = nil
         preObserved = nil
+        stableControlIDs.removeAll()
+        nextControlIndex.removeAll()
+        stableControlSurface.removeAll()
         selecting?.cancel()
         tabCache.invalidate()
         remember(nil)
@@ -1068,6 +1100,30 @@ final class PanelTabController {
         }.value
         guard !Task.isCancelled else { return }
         preObserved = PreObservedSnapshot(pid: pid, windowID: frontWindowID, sceneRevision: rev, at: .now, scan: scan)
+        // Feed speculative front-window observations into DesktopWorldStore immediately
+        // so remembered tabs/controls/menus survive Space & app switches.
+        if let frontWindowID {
+            if let tabs = scan.tabs, !tabs.partial, !tabs.tabs.isEmpty {
+                world.recordTabs(
+                    pid: pid,
+                    windowID: frontWindowID,
+                    titles: tabs.tabs.map(\.title),
+                    activeIndex: tabs.tabs.firstIndex(where: \.selected),
+                    partial: false
+                )
+            }
+            if let local = scan.local {
+                world.recordControls(
+                    pid: pid,
+                    windowID: frontWindowID,
+                    count: local.controls.count,
+                    reasons: local.reasons.map(\.rawValue)
+                )
+            }
+        }
+        if !scan.menus.isEmpty {
+            world.recordMenus(pid: pid, menus: scan.menus)
+        }
         let ms = CCTrace.milliseconds(since: started)
         CCTrace.event("speculative.observe", [
             "controls": scan.local?.controls.count ?? 0,
@@ -1162,6 +1218,23 @@ final class PanelTabController {
         #endif
         let installedNames = Array(shortlisted.prefix(16))
 
+        // Enrich off-screen windows with AXMinimized (bounded <=30 ms) so minimized windows
+        // are accurately reported as "minimized" instead of "another Space".
+        let offScreenPIDs = Array(Set(world.model.offSpaceWindows.filter { $0.visibility != .minimized }.map(\.pid)).prefix(6))
+        if !offScreenPIDs.isEmpty {
+            let minMap = await Task.detached(priority: .userInitiated) { () -> [pid_t: [CGRect]] in
+                let deadline = ContinuousClock.now + .milliseconds(30)
+                var result = [pid_t: [CGRect]]()
+                for opid in offScreenPIDs {
+                    if ContinuousClock.now >= deadline { break }
+                    let frames = AgentPointer.minimizedWindowFrames(pid: opid)
+                    if !frames.isEmpty { result[opid] = frames }
+                }
+                return result
+            }.value
+            world.applyMinimizedHints(minMap)
+        }
+
         // Build visibility-first world model window list (live + remembered/off-Space).
         let model = world.model
         let epoch = model.currentSpaceEpoch
@@ -1242,16 +1315,63 @@ final class PanelTabController {
             if scan.axFS { frontFullscreen = true }
             hasSheetOrDialog = scan.sheet
             focusedContainer = scan.focusC
+            // Feed live agentic-loop observations back into DesktopWorldStore so
+            // remembered_tabs, controls, and menus persist across Space & app switches.
+            if let frontWindowID {
+                if let tabs = scan.tabs, !tabs.partial, !tabs.tabs.isEmpty {
+                    world.recordTabs(
+                        pid: pid,
+                        windowID: frontWindowID,
+                        titles: tabs.tabs.map(\.title),
+                        activeIndex: tabs.tabs.firstIndex(where: \.selected),
+                        partial: false
+                    )
+                }
+                if let local = scan.local {
+                    world.recordControls(
+                        pid: pid,
+                        windowID: frontWindowID,
+                        count: local.controls.count,
+                        reasons: local.reasons.map(\.rawValue)
+                    )
+                }
+            }
+            if !scan.menus.isEmpty {
+                world.recordMenus(pid: pid, menus: scan.menus)
+            }
             if let local = scan.local {
                 frontWindowTitle = QwenPrivacy.name(local.window) ?? String(local.window.prefix(80))
                 axPartial = !local.reasons.isEmpty
+                // Visibility-first occlusion check: exclude controls whose screen center lies
+                // behind an overlapping higher window (mirrors what the user actually sees).
+                let frontExposure = AgentPointer.exposure(pid: pid, bounds: local.bounds, id: frontWindowID)
+                var occludedCount = 0
                 // Keep EVERY distinct visible exposed control (never merge duplicate labels!).
                 // Filter through QwenPrivacy, compute repeat ordinals ("2 of 3"), neighbor labels
                 // for list/row items, geometric positions, and unique host-owned IDs ("c1".."cN").
                 let safeControls: [(raw: AgentPointer.StructuredControl, safe: String, norm: String)] = local.controls.compactMap { ctrl in
                     guard ctrl.label.count <= 80, let safe = QwenPrivacy.name(ctrl.label) else { return nil }
+                    if let exp = frontExposure, !exp.regions.isEmpty, (ctrl.x != 0 || ctrl.y != 0) {
+                        let ptRect = CGRect(x: CGFloat(ctrl.x - 1), y: CGFloat(ctrl.y - 1), width: 2, height: 2)
+                        if !exp.contains(ptRect) {
+                            occludedCount += 1
+                            return nil
+                        }
+                    }
                     return (ctrl, safe, safe.lowercased())
                 }
+                if occludedCount > 0 {
+                    CCTrace.event("world.occluded_controls", ["hidden": occludedCount, "kept": safeControls.count])
+                }
+                let stableWinKey = frontWindowID ?? CGWindowID(truncatingIfNeeded: pid)
+                let surfaceKey = VoiceEndpoint.words(frontWindowTitle.isEmpty ? (scan.tabs?.tabs.first(where: \.selected)?.title ?? "") : frontWindowTitle)
+                var prepSeen = [String: Int]()
+                var currentKeys = Set<String>()
+                for item in safeControls {
+                    prepSeen[item.norm, default: 0] += 1
+                    currentKeys.insert("\(item.raw.container)|\(item.raw.role)|\(item.norm)|\(prepSeen[item.norm]!)")
+                }
+                self.prepareStableControlScope(windowID: stableWinKey, surfaceKey: surfaceKey, keys: currentKeys)
                 for item in safeControls where item.raw.container != "window" {
                     regionCounts[item.raw.container, default: 0] += 1
                 }
@@ -1281,7 +1401,7 @@ final class PanelTabController {
                         if !neighbors.isEmpty { near = neighbors }
                     }
                     let persistentID = self.stableID(
-                        for: frontWindowID ?? CGWindowID(truncatingIfNeeded: pid),
+                        for: stableWinKey,
                         container: item.raw.container,
                         role: item.raw.role,
                         normLabel: item.norm,
@@ -1464,7 +1584,8 @@ final class PanelTabController {
             focusedContainer: focusedContainer,
             frontPID: pid,
             frontWindowID: frontWindowID,
-            sceneRevision: pages.scene.revision
+            sceneRevision: pages.scene.revision,
+            observationRevision: world.model.frontWindow?.observationRevision
         )
     }
 
@@ -2173,8 +2294,45 @@ final class PanelTabController {
                     if !confirmed && VoiceControl.isSensitiveAction(ctrl.label) {
                         throw VoiceFailure("Refused unconfirmed click on sensitive control “\(ctrl.label)”.")
                     }
-                    let pt = CGPoint(x: ctrl.x, y: ctrl.y)
-                    if let win = self.world.model.frontWindow, win.pid == pid {
+                    // Pre-act fresh AX re-find (Skyfall/Freefall/DeskDive rule): never blindly click
+                    // stale snapshot coordinates. Re-locate the live control in AX first; if the live
+                    // AX tree shows the control disappeared or became ambiguous, abort and re-observe.
+                    var pt = CGPoint(x: ctrl.x, y: ctrl.y)
+                    let targetNorm = VoiceEndpoint.words(ctrl.label)
+                    if let freshScan = try? AgentPointer.focusedStructuredControls(pid: pid, includeTitle: false) {
+                        let matchingFresh = freshScan.controls.filter { cand in
+                            VoiceEndpoint.words(cand.label) == targetNorm
+                                && (cand.role == ctrl.role || ctrl.role.isEmpty)
+                        }
+                        if matchingFresh.count == 1 {
+                            pt = CGPoint(x: matchingFresh[0].x, y: matchingFresh[0].y)
+                        } else if matchingFresh.count > 1 {
+                            let sameContainer = matchingFresh.filter {
+                                ctrl.container == nil || $0.container == ctrl.container
+                            }
+                            let pool = sameContainer.isEmpty ? matchingFresh : sameContainer
+                            // Prefer the nearest live match within 36 pt of the observed position;
+                            // refuse if multiple controls match and none sits near the observed spot.
+                            let ranked = pool.map { cand -> (AgentPointer.StructuredControl, CGFloat) in
+                                let dx = CGFloat(cand.x - ctrl.x)
+                                let dy = CGFloat(cand.y - ctrl.y)
+                                return (cand, hypot(dx, dy))
+                            }.sorted { $0.1 < $1.1 }
+                            if let nearest = ranked.first, nearest.1 <= 36 {
+                                pt = CGPoint(x: nearest.0.x, y: nearest.0.y)
+                            } else {
+                                throw VoiceFailure("Control “\(ctrl.label)” (\(controlID)) shifted ambiguously in \(appName). Re-observing.")
+                            }
+                        } else {
+                            throw VoiceFailure("Control “\(ctrl.label)” (\(controlID)) is no longer visible in \(appName). Re-observing.")
+                        }
+                    } else if snapshot.sceneRevision > 0 && self.pages.scene.revision != snapshot.sceneRevision {
+                        throw VoiceFailure("Window layout changed before clicking “\(ctrl.label)” (\(controlID)). Re-observing.")
+                    }
+                    let preClickWin = self.world.model.frontWindow?.pid == pid ? self.world.model.frontWindow : nil
+                    let preClickWinID = preClickWin?.id ?? snapshot.frontWindowID
+                    let preClickBounds = preClickWin?.bounds
+                    if let win = preClickWin {
                         guard win.bounds.contains(pt),
                               AgentPointer.exposure(pid: pid, bounds: win.bounds, id: win.id)?.contains(CGRect(x: pt.x - 1, y: pt.y - 1, width: 2, height: 2)) == true else {
                             throw VoiceFailure("Control “\(ctrl.label)” (\(controlID)) is covered or outside \(appName).")
@@ -2182,12 +2340,32 @@ final class PanelTabController {
                         self.cursorOverlay?.indicateAction(to: .screen(pt, surface: .init(id: win.id, pid: pid)), activity: .press)
                         try? await Task.sleep(for: .milliseconds(160))
                     }
+                    // Final pre-dispatch validation after pointer animation: refuse if focus,
+                    // target window identity/bounds, or point exposure changed during the 160 ms glide
+                    // (scoped to the target window so unrelated background window updates never abort clicks).
+                    guard self.runtime.foreground()?.processIdentifier == pid else {
+                        throw VoiceFailure("Active app changed before clicking “\(ctrl.label)”. Re-observing.")
+                    }
+                    self.pages.scene.refresh()
+                    if let liveWin = self.world.model.frontWindow, liveWin.pid == pid {
+                        if let preClickWinID, liveWin.id != preClickWinID {
+                            throw VoiceFailure("Active window changed before clicking “\(ctrl.label)”. Re-observing.")
+                        }
+                        if let preClickBounds, liveWin.bounds != preClickBounds {
+                            throw VoiceFailure("Target window moved or resized during pointer motion before clicking “\(ctrl.label)”. Re-observing.")
+                        }
+                        guard liveWin.bounds.contains(pt),
+                              AgentPointer.exposure(pid: pid, bounds: liveWin.bounds, id: liveWin.id)?.contains(CGRect(x: pt.x - 1, y: pt.y - 1, width: 2, height: 2)) == true else {
+                            throw VoiceFailure("Control “\(ctrl.label)” (\(controlID)) became covered before click. Re-observing.")
+                        }
+                    }
                     let ok = doubleClick ? ScreenAndInput.doubleClick(at: pt) : ScreenAndInput.click(at: pt)
                     guard ok else {
                         throw VoiceFailure("Couldn’t \(doubleClick ? "double-click" : "click") “\(ctrl.label)” in \(appName).")
                     }
                     if let win = self.world.model.frontWindow, win.pid == pid {
                         self.world.invalidateWindow(pid: pid, windowID: win.id)
+                        self.world.recordMention(kind: "control", name: ctrl.label, appName: appName, windowID: win.id)
                     }
                     return "\(doubleClick ? "Double-clicked" : "Clicked") “\(ctrl.label)” in \(appName)."
                 }
@@ -2198,13 +2376,32 @@ final class PanelTabController {
                         throw VoiceFailure("Refused unconfirmed click on sensitive control “\(hit.text)”.")
                     }
                     let pt = CGPoint(x: hit.x, y: hit.y)
-                    if let win = self.world.model.frontWindow, win.pid == pid {
+                    let preClickWin = self.world.model.frontWindow?.pid == pid ? self.world.model.frontWindow : nil
+                    let preClickWinID = preClickWin?.id ?? snapshot.frontWindowID
+                    let preClickBounds = preClickWin?.bounds
+                    if let win = preClickWin {
                         guard win.bounds.contains(pt),
                               AgentPointer.exposure(pid: pid, bounds: win.bounds, id: win.id)?.contains(CGRect(x: pt.x - 1, y: pt.y - 1, width: 2, height: 2)) == true else {
                             throw VoiceFailure("Target “\(hit.text)” is covered or outside the active \(appName) window.")
                         }
                         self.cursorOverlay?.indicateAction(to: .screen(pt, surface: .init(id: win.id, pid: pid)), activity: .press)
                         try? await Task.sleep(for: .milliseconds(160))
+                    }
+                    guard self.runtime.foreground()?.processIdentifier == pid else {
+                        throw VoiceFailure("Active app changed before clicking “\(hit.text)”. Re-observing.")
+                    }
+                    self.pages.scene.refresh()
+                    if let liveWin = self.world.model.frontWindow, liveWin.pid == pid {
+                        if let preClickWinID, liveWin.id != preClickWinID {
+                            throw VoiceFailure("Active window changed before clicking “\(hit.text)”. Re-observing.")
+                        }
+                        if let preClickBounds, liveWin.bounds != preClickBounds {
+                            throw VoiceFailure("Target window moved or resized during pointer motion before clicking “\(hit.text)”. Re-observing.")
+                        }
+                        guard liveWin.bounds.contains(pt),
+                              AgentPointer.exposure(pid: pid, bounds: liveWin.bounds, id: liveWin.id)?.contains(CGRect(x: pt.x - 1, y: pt.y - 1, width: 2, height: 2)) == true else {
+                            throw VoiceFailure("Target “\(hit.text)” became covered before click. Re-observing.")
+                        }
                     }
                     let ok = doubleClick ? ScreenAndInput.doubleClick(at: pt) : ScreenAndInput.click(at: pt)
                     guard ok else {

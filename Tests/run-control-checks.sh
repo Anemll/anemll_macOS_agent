@@ -6,7 +6,7 @@ anemll_test_dir="$(mktemp -d)"
 trap 'rm -rf -- "$anemll_test_dir"' EXIT
 arch="$(uname -m)"
 
-xcrun swiftc -target "$arch-apple-macos13.0" \
+xcrun swiftc -target "$arch-apple-macos27.0" \
   -module-cache-path "$anemll_test_dir/module-cache" \
   AnemllAgentHost/ActionCoordinator.swift \
   AnemllAgentHost/WindowBinding.swift \

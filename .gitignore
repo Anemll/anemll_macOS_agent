@@ -24,6 +24,10 @@ output/
 **/__pycache__/
 *.pyc
 
+# Local maintainer agent rules (never committed)
+/AGENTS.local.md
+/CLAUDE.local.md
+
 # Local design reviews, handoffs, competitor analysis & session transcripts
 /docs/CC-*.md
 !/docs/CC-architecture.md

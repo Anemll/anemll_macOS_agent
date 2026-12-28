@@ -388,7 +388,19 @@ struct VoiceChecks {
         for _ in 0..<130 where probes < 2 { try await Task.sleep(for:.milliseconds(50)) }
         precondition(voice.qwenAvailability == .online && voice.qwenStatus == "Reconnected")
         voice.dismiss()
-        precondition(voice.qwenAvailability == .checking)
+        // Closing the panel pauses monitoring and preserves the last known state.
+        // Opening the popover must start a fresh probe, even after a successful one.
+        precondition(voice.qwenAvailability == .online)
+        let beforeReopen = probes
+        voice.testProbe = { server in
+            precondition(server == .m6)
+            probes += 1
+            return .offline
+        }
+        voice.setPopoverOpen(true)
+        for _ in 0..<100 where probes == beforeReopen { try await Task.sleep(for:.milliseconds(5)) }
+        precondition(probes > beforeReopen && voice.qwenAvailability == .offline)
+        voice.setPopoverOpen(false)
         voice.setQwenTest(false)
         print("Offline indicator, local fallback and automatic recovery passed")
         print("Qwen opt-in, private inputs, prefix reset, stale and malformed responses, local fallback and cancellation passed")

@@ -423,6 +423,8 @@ private final class JeffCoreAIEngine {
         }
         try await headFn.run(["x": hx], ["logits": logits])
         let raw = logits.readFloats()
+        guard nOptions > 0, raw.count >= nOptions, temperature.isFinite, temperature > 0,
+              raw.prefix(nOptions).allSatisfy({ $0.isFinite }) else { throw JeffChooser.Failure.malformedReply }
         let z = raw.prefix(nOptions).map { Double($0) / Double(temperature) }
         let m = z.max() ?? 0
         let e = z.map { exp($0 - m) }, s = e.reduce(0, +)
@@ -439,15 +441,23 @@ actor InProcessJeff {
         let modelDir: URL
         let buildDir: URL
         let adapterVersion: Int
+        let capability: VoiceModelPaths.JeffAdapterCapability
+        var isBalancedV4: Bool { capability.isBalancedV4 }
     }
 
     static let shared = InProcessJeff()
     private var engine: JeffCoreAIEngine?
     private var loading = false
+    private var scoring = false
 
     nonisolated static func resolvePaths() -> Paths? {
         guard let found = VoiceModelPaths.resolveJeffPaths() else { return nil }
-        return Paths(modelDir: found.modelDir, buildDir: found.buildDir, adapterVersion: found.adapterVersion)
+        let cap = VoiceModelPaths.jeffAdapterCapability(
+            modelDir: found.modelDir,
+            buildDir: found.buildDir,
+            adapterVersion: found.adapterVersion
+        )
+        return Paths(modelDir: found.modelDir, buildDir: found.buildDir, adapterVersion: found.adapterVersion, capability: cap)
     }
 
     func reload() async {
@@ -481,7 +491,12 @@ actor InProcessJeff {
         if engine == nil {
             await warm()
         }
-        guard let engine else { throw JeffChooser.Failure.offline }
+        // The actor can re-enter while a Core AI function is running. The engine
+        // has a single set of mutable buffers, shared with the suggestion path.
+        try Task.checkCancellation()
+        guard let engine, !scoring else { throw JeffChooser.Failure.offline }
+        scoring = true
+        defer { scoring = false }
         // Single 256-token ANE call budget: if structured v4 options with long neighbor lists
         // exceed TP, dynamically trim tail options (down to 1) before abstaining so top-ranked
         // candidates still fit cleanly inside one ANE prefill pass.
@@ -495,11 +510,10 @@ actor InProcessJeff {
             return JeffChooser.Choice(index: nil, confidence: 0, modelMilliseconds: 0)
         }
         let d = try await engine.decide(ids: ids, nOptions: activeOptions.count + 1)
+        let scores = try JeffChooser.Scores(d.probabilities.map(Double.init), count: activeOptions.count)
         let top = Double(d.probabilities[d.best])
-        if d.best == activeOptions.count || top < threshold {
-            return JeffChooser.Choice(index: nil, confidence: top, modelMilliseconds: d.totalMs)
-        }
-        return JeffChooser.Choice(index: d.best, confidence: top, modelMilliseconds: d.totalMs)
+        return JeffChooser.Choice(index: d.best == activeOptions.count || top < threshold ? nil : d.best,
+                                  confidence: top, modelMilliseconds: d.totalMs, scores: scores)
     }
 }
 #endif

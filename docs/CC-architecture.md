@@ -2,6 +2,8 @@
 
 **CC branch · 0.5.2 build 40 · Stage 6, Phase 3**
 
+**[Gemma and Jeff workflow · Phase 2 routing replay](jeff-action-verifier.md#phase-2-routing-replay).** The offline experiment tests extracting intent and the requested name separately from ranking visible controls. The live [Phase 1 observer](jeff-action-verifier.md#phase-1-jeff-v4-in-shadow-mode) remains opt-in. It compares planner choices with Jeff’s scores and has no execution authority.
+
 Build 33 shipped request identity (`t1`, `t2`, …), factual per-step `StepRecord` tracking, resume from last verified step, and the minimal 3-command **Recent** tray (`Retry` + `Why`). Build 34 added **in-process Core AI Gemma 4 E2B (`g4_stream`) automatic offline planner fallback**. Build 35 raised loop/vision budgets to **20 steps / 16 Vision calls** with dynamic post-action observation resets, LaunchServices browser-aware `open_url`, structural multi-clause compound continuation, `press_key` repeat counts, and safe non-terminal media seek keys. Build 36 integrated **hierarchical Jeff v4 (`macos-v4-e3-s0`)** directly on ANE (`~67 ms`). Build 37 added an optional Keychain-backed OpenAI-compatible URL API escape hatch. Build 38 added universal spatial/media tools (`set_slider`, `drag`, `click_at`), Chrome `switch_tab` fallback, and structural residual-goal continuation. Build 39 shipped the **EmbeddingGemma 2 shared semantic index** (`SemanticVectorCache` + Accelerate `vDSP_dotpr`), **speculative pre-observation while speaking** (`~28 ms`), and **local `SecretRedactor`** password-manager/secret pixel masking. Build 40 split `look_at_screen` into **`mode: "locate"` vs `mode: "describe"`** (un-gridded 2×-resolution local Gemma 4 E2B Vision, zero OCR snapping) and added iterative multi-frame video search, cutting live end-to-end YouTube video-scrub tasks from **40.9 s → 19.1 s** with **~97% Qwen KV prefix cache reuse**.
 
 ### Engineering constraints
@@ -32,9 +34,10 @@ flowchart TD
     Snapshot --> Planner{"Qwen 35B available?"}
     Planner -->|Yes| Qwen["Qwen 35B planner<br/>Up to 20 steps (Green)"]
     Planner -->|No / Outage| Gemma["Gemma 4 E2B in-process ANE<br/>Up to 8 steps (Blue)"]
-    Snapshot -.->|Step 1 hybrid shortlist| Jeff["Jeff v4 ANE shadow (~67 ms)"]
+    Snapshot -.->|Step 1 and even steps| Jeff["Jeff v4 ANE shadow"]
     Jeff -.-> Metrics["Selection metrics"]
     Qwen -.-> Metrics
+    Gemma -.-> Metrics
     Task["Per-request TaskRecords & StepRecords<br/>Retry + Why history"] <--> Qwen
     Task <--> Gemma
     Qwen -->|Read| Read["SecretRedactor → OCR or local Gemma Vision<br/>locate (grid+OCR) / describe (clean 2× res)"] --> Snapshot
@@ -86,7 +89,7 @@ Build 33 implemented request identity (`t1`, `t2`, …), factual per-step `StepR
 |---|---|
 | [Whisper](../AnemllAgentHost/VoiceWhisperCoreAI.swift) | Local ANE encoder and GPU decoder with batched prefill. [Speech hints](../AnemllAgentHost/VoiceFusion.swift) use current-Space context and user vocabulary. Triggers read-only speculative pre-observation on partial speech (`~28 ms`). |
 | [EmbeddingGemma 2](../AnemllAgentHost/VoiceLabelsCoreAI.swift) | Shared `InProcessLabels.shared` singleton + persistent 2,048-entry `SemanticVectorCache` + Accelerate `vDSP_dotpr`. Curates controls, menus, installed apps (`>= 0.78`), and hybrid Jeff v4 shortlists in `~23–33 ms` on ANE. |
-| [Jeff](../AnemllAgentHost/VoiceJeffCoreAI.swift) | Runs concurrently on eligible first steps (`~67 ms` on ANE). Up to five hybrid-ranked controls go to **v4 (`macos-v4-e3-s0`)** using hierarchical `jeffDescription` + exact `env` line (`--jeff-v3` pins flat v3). Compares by `control_id` and records shortlist recall separately. Shadow-only (zero execution authority). |
+| [Jeff](../AnemllAgentHost/VoiceJeffCoreAI.swift) | With `--jeff-shadow`, observes eligible first and even-numbered steps. Up to five ranked controls go to **v4 (`macos-v4-e3-s0`)** using hierarchical `jeffDescription` and `env` (`--jeff-v3` pins flat v3). Records the proposed ID’s score, best alternative and abstention score when available. A busy, stale or late comparison is skipped. |
 | [Gemma 4 E2B (Vision + Offline Planner)](../AnemllAgentHost/VoiceGemmaVisionCoreAI.swift) | Dual-mode local Vision on ANE: **`locate`** (140 visual tokens, cyan coordinate grid, OCR point-snapping) and **`describe`** (280 visual tokens, clean un-gridded pixels, zero OCR snapping, ~2.1–2.4 s), **plus** automatic offline JSON tool planner (`planJSON` via `g4_stream` on ANE, 0 MB extra RAM, ~320–490 ms/step) when Qwen is off or unavailable. Never calls remote Qwen Vision in offline mode. |
 | [Qwen 35B](../AnemllAgentHost/VoiceQwenAdvisor.swift) | Primary 20-step planner and recovery via local ANEMLL Forge (`127.0.0.1:8081`) or optional remote/custom OpenAI-compatible URL API. Green identifies in-flight planner or remote Vision calls. |
 
@@ -173,7 +176,7 @@ flowchart LR
 1. Record typed outcomes from all paths, including instant, offline, confirmation, cancellation and timeout. Test task switching and final-step verification before enabling a retry button.
 2. Add Recent, selection, **Why?** and **Edit** as local panel operations. Connect Retry to a fresh attempt with one active writer. Run the [acceptance checks](CC-command-history.md#acceptance-checks) with simulated writes first.
 3. Repair delta clearing, observation invalidation and the distinction between visible and focused controls. Benchmark request size, time to first action and verified completion on matched tasks with and without history.
-4. Evaluate hierarchical Jeff v4 in shadow mode after wiring the profile and matching the training schema. Measure target recall against independently labeled controls, wrong picks and abstentions. `shortlist_hit` only tells whether a planner pick was available to Jeff. Agreement offers no authority to act.
+4. Extend [Jeff v4 shadow replay](jeff-action-verifier.md#phase-1-jeff-v4-in-shadow-mode) to larger annotated scenes and goal completion. `shortlist_hit` only tells whether a planner pick was available to Jeff. Agreement offers no authority to act.
 
 ## 5. Open engineering risks
 

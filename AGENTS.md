@@ -22,5 +22,10 @@
    - Never log passwords, field values, tokens, or raw screen text in `CCTrace`.
    - Always confirm destructive/irreversible actions (`delete`, `quit`, `close other tabs`, `empty trash`, `reset`, `send`/`pay`) with a 1-word Yes/No prompt bound to the real executor.
 5. **Log all architectural and behavioral changes** in [docs/CC-dev-log.md](docs/CC-dev-log.md).
+6. **Follow local maintainer rules when present:** If `AGENTS.local.md` exists in the repository root (gitignored), read and follow its deployment and release-gating rules before publishing builds.
+
+## Computer-control quality checks
+
+For desktop QC, follow [SkyBench QC](docs/skybench-qc.md) alongside `Tests/run-cc-checks.sh`. Run live trials only in the dedicated test session. Report skipped trials separately and keep all results private unless publication is explicitly requested.
 
 See [docs/CC-agentic-loop.md](docs/CC-agentic-loop.md), [docs/CC-architecture.md](docs/CC-architecture.md), and [CLAUDE_INSTRUCTIONS.md](CLAUDE_INSTRUCTIONS.md).

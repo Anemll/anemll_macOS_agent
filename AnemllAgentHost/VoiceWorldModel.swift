@@ -317,6 +317,9 @@ final class DesktopWorldStore {
     private var axObservedPID: pid_t?
     private var axRunLoopSource: CFRunLoopSource?
     private(set) var incrementalAXEvents = 0
+    /// Monotonic counter incremented on every live AX notification (including focus/selection
+    /// changes) so post-action calm detection knows when the UI has finished updating.
+    private(set) var axActivitySeq: UInt64 = 0
     var onIncrementalChange: (() -> Void)?
     var ocrProvider: OCRProvider?
 
@@ -363,6 +366,8 @@ final class DesktopWorldStore {
             kAXSheetCreatedNotification,
             kAXWindowCreatedNotification,
             kAXUIElementDestroyedNotification,
+            kAXFocusedUIElementChangedNotification,
+            kAXSelectedChildrenChangedNotification,
         ]
         var registered = 0
         for name in notifications {
@@ -380,12 +385,54 @@ final class DesktopWorldStore {
 
     private func handleIncrementalAX(pid: pid_t, notification: String) {
         guard pid > 0, pid == axObservedPID else { return }
+        axActivitySeq &+= 1
+        // Focus/selection ticks signal live UI activity for calm-settle detection without
+        // forcing a full structural window invalidation on every keystroke or cursor move.
+        if notification == kAXFocusedUIElementChangedNotification || notification == kAXSelectedChildrenChangedNotification {
+            return
+        }
         incrementalAXEvents += 1
         model.revision += 1
         if let winID = model.memory.frontWindowID, model.memory.frontPID == pid {
             invalidateWindow(pid: pid, windowID: winID)
         }
         onIncrementalChange?()
+    }
+
+    /// Simulates an incremental AX activity tick (used by unit tests to verify calm-settle timing).
+    func noteAXActivity() {
+        axActivitySeq &+= 1
+    }
+
+    /// Notification-calm post-action settle wait (Skyfall pattern):
+    /// - If AX events start arriving on the front app, waits until they go quiet for `minQuietMs`,
+    ///   then returns immediately (often ~90–140 ms on native apps instead of a fixed 250–600 ms sleep).
+    /// - If no AX events arrive (e.g. opaque canvas or remote screen), returns after `initialWaitMs`.
+    /// - Never blocks longer than `maxWaitMs` even on noisy apps.
+    func waitForAXCalm(minQuietMs: Int = 90, initialWaitMs: Int = 150, maxWaitMs: Int = 500) async {
+        let start = ContinuousClock.now
+        let startSeq = axActivitySeq
+        var lastSeq = startSeq
+        var lastChange = start
+        let quiet = Duration.milliseconds(max(10, minQuietMs))
+        let initial = Duration.milliseconds(max(10, initialWaitMs))
+        let maxWait = Duration.milliseconds(max(initialWaitMs, maxWaitMs))
+
+        while !Task.isCancelled {
+            try? await Task.sleep(for: .milliseconds(20))
+            let now = ContinuousClock.now
+            let seq = axActivitySeq
+            if seq != lastSeq {
+                lastSeq = seq
+                lastChange = now
+            }
+            if now - start >= maxWait { return }
+            if seq != startSeq {
+                if now - lastChange >= quiet { return }
+            } else if now - start >= initial {
+                return
+            }
+        }
     }
 
     func startObserving() {
@@ -498,7 +545,7 @@ final class DesktopWorldStore {
 
     func recordTabs(pid: pid_t, windowID: CGWindowID, titles: [String], activeIndex: Int?, partial: Bool) {
         guard var app = model.apps[pid], var win = app.windows[windowID] else { return }
-        guard win.visibility == .fullyVisible, !app.isHidden, !partial, !titles.isEmpty else { return }
+        guard win.visibility.isVisibleToUser, !app.isHidden, !partial, !titles.isEmpty else { return }
         win.observed(epoch:model.currentSpaceEpoch,revision:model.revision+1)
         win.tabs = DesktopWorldModel.TabSummary(
             titles: titles, activeIndex: activeIndex, partial: partial, observedEpoch: model.currentSpaceEpoch
@@ -510,7 +557,7 @@ final class DesktopWorldStore {
 
     func recordControls(pid: pid_t, windowID: CGWindowID, count: Int, reasons: [String]) {
         guard var app = model.apps[pid], var win = app.windows[windowID] else { return }
-        guard win.visibility == .fullyVisible, !app.isHidden else { return }
+        guard win.visibility.isVisibleToUser, !app.isHidden else { return }
         if reasons.isEmpty && count > 0 { win.observed(epoch:model.currentSpaceEpoch,revision:model.revision+1) }
         win.controls = DesktopWorldModel.ControlSummary(
             count: count, reasons: reasons, observedEpoch: model.currentSpaceEpoch
@@ -518,6 +565,41 @@ final class DesktopWorldStore {
         app.windows[windowID] = win
         model.apps[pid] = app
         model.revision += 1
+    }
+
+    func recordMenus(pid: pid_t, menus: [DesktopDirectory.MenuEntry], coverage: DesktopDirectory.MenuCoverage = .complete) {
+        guard var app = model.apps[pid], !menus.isEmpty else { return }
+        app.menus = menus
+        app.menuCoverage = coverage
+        model.apps[pid] = app
+        model.revision += 1
+    }
+
+    /// Updates minimized vs other-Space placement for off-screen windows when AXMinimized
+    /// is queried on demand, keeping covered/visible windows untouched.
+    func applyMinimizedHints(_ minimizedBoundsByPID: [pid_t: [CGRect]]) {
+        guard !minimizedBoundsByPID.isEmpty else { return }
+        var changed = false
+        for (pid, minFrames) in minimizedBoundsByPID {
+            guard !minFrames.isEmpty, var app = model.apps[pid] else { continue }
+            for wid in app.windows.keys {
+                guard var win = app.windows[wid], !win.placement.isOnCurrentSpace else { continue }
+                let matchesMin = minFrames.contains { mf in
+                    abs(mf.origin.x - win.bounds.origin.x) <= 4 &&
+                    abs(mf.origin.y - win.bounds.origin.y) <= 4 &&
+                    abs(mf.size.width - win.bounds.size.width) <= 4 &&
+                    abs(mf.size.height - win.bounds.size.height) <= 4
+                }
+                if matchesMin && win.visibility != .minimized {
+                    win.placement = .minimized
+                    win.visibility = .minimized
+                    app.windows[wid] = win
+                    changed = true
+                }
+            }
+            model.apps[pid] = app
+        }
+        if changed { model.revision += 1 }
     }
 
     func recordMention(kind: String, name: String, appName: String, windowID: CGWindowID? = nil,

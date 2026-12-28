@@ -4,33 +4,30 @@
 [![Hugging Face Models](https://img.shields.io/badge/Hugging%20Face-Core%20AI%20Models-yellow)](https://huggingface.co/anemll/anemll-agent-coreai)
 [![License](https://img.shields.io/badge/License-Apache%202.0-green)](LICENSE)
 
-**Fast, private voice control for your Mac.**
+**Fast, private voice control for your Mac.** Open apps, switch tabs and work with documents by voice or keyboard. Speech recognition, screen analysis and planning can all run on your Mac without a cloud account or API key. You can also connect an [OpenAI-compatible API](#what-stays-on-your-mac).
 
-ANEMLL Agent Host is a macOS menu bar app that lets you control your Mac by voice or keyboard. Hold **⌥Z** (Option-Z), say **“Open Safari”** and release. While you read, try **“Scroll down”** or **“Zoom in.”** The app starts transcribing as you speak and can run these common commands without waiting for a language model to plan the next step.
+**[Download for Mac](https://huggingface.co/anemll/anemll-agent-coreai/resolve/main/releases/AnemllAgentHost-latest.dmg?download=true)** · [ANEMLL Agent Host website](https://www.anemll.com/agent/) · [Setup guide with screenshots](https://www.anemll.com/agent/#setup) · [Watch the demo (1:16)](https://www.anemll.com/agent/demo.mp4?v=4)
 
-**The entire task can run privately on your Mac.** Local models recognize your speech, interpret the screen and plan actions. Once installed, they work offline without a cloud account or API key. You can also connect an [OpenAI-compatible API](#what-stays-on-your-mac) of your choice.
-
-**[Download ANEMLL Agent Host for macOS](https://huggingface.co/anemll/anemll-agent-coreai/resolve/main/releases/AnemllAgentHost-latest.dmg?download=true)** · Apple silicon · macOS 27 or later
-
-Signed by Anemll LLC and notarized by Apple. The app includes ANEMLL Forge. Choose your models during [setup](#quick-start). 
-
-## From UI automation to voice control
-
-We built the original ANEMLL Agent Host to help us develop software. It let coding agents inspect a running app, operate its controls and check the result on screen. We added speech and a **macOS desktop world model** so you can use those same capabilities directly, by voice or keyboard.
-
-The project brings together several years of ANEMLL research on running models efficiently on Apple silicon. Consider a request like **“Make this a PDF.”**
-
-- **Speech and screen context.** [Whisper](Whisper.md) transcribes your request locally. The [desktop world model](docs/CC-world-model.md) helps the agent work out what “this” refers to by tracking visible windows, tabs and controls across displays and Spaces. If a window is hidden, the agent can remember where it was. It must see the window again before acting on its contents.
-- **Matching by meaning.** Our [embeddings work](https://github.com/Anemll/anemll-embeddings) uses EmbeddingGemma 2 to connect your words to controls such as **Export as PDF…**, even if you never said “export.” Gemma 4 E2B Vision can inspect the screen locally when labels alone leave gaps.
-- **Fast decisions.** Building on our [System 1 research](https://github.com/Anemll/system1-ane), we adapted Jeff, a small model that ranks likely controls in parallel with the planner. This optional second opinion cannot trigger a click on its own.
-- **Multi-step planning.** We optimized Qwen inference in [ANEMLL Forge](https://github.com/Anemll/anemll-forge) so Qwen 35B can plan tasks on your Mac. For example, the planner can choose **Export as PDF…**, then inspect the dialog that opens before deciding what to do next.
+Requires an Apple silicon Mac running macOS 27 or later. The app is signed by Anemll LLC, notarized by Apple and includes ANEMLL Forge.
 
 ## Quick start
 
-1. Open the downloaded disk image, drag **AnemllAgentHost.app** into **Applications** and launch it. You can reopen **Setup & Models…** from the menu bar at any time.
-2. In **Permissions**, click **Grant Accessibility**. On macOS 27.3 or later, use **System & App Protection Override** to add Agent Host. Follow the [permission steps](#macos-permissions) for computer control, screen access and voice input.
-3. Review the model licenses and select **Download & Install**. The app downloads the Core AI pack from Hugging Face and verifies each file against its SHA-256 checksum.
-4. Choose a planner from the table below, set your shortcuts and select **Finish & Open Command Panel**.
+1. Open the disk image, drag **AnemllAgentHost.app** into **Applications**, then launch it. Open **Setup & Models…** from the menu bar.
+2. In **Permissions**, click **Grant Accessibility**. On macOS 27.3 or later, add Agent Host under **System & App Protection Override**. Follow the [permission guide](#macos-permissions) to enable screen recording and microphone access.
+3. Review the model licenses and select **Download & Install**. Choose **Core AI Only** for basic commands or **ANEMLL Forge (Local or LAN)** with Qwen 35B for multi-step tasks. Select **Finish & Open Command Panel**.
+4. Hold **⌥Z** (Option-Z), say **“Open Safari”** and release. For continuous listening, press **⌥A** (Option-A). Try **“Scroll down”** or **“Zoom in.”** Say **“mute”** to stop.
+
+### Watch the demo
+
+[<img src="docs/agent-demo.jpg" alt="Play the ANEMLL Agent Host voice control demo" width="640">](https://www.anemll.com/agent/demo.mp4?v=4)
+
+**[Watch the narrated demo (1:16)](https://www.anemll.com/agent/demo.mp4?v=4)** · [Jump to a chapter](https://www.anemll.com/agent/#demo)
+
+See three voice commands in action as the agent saves a document as a PDF, opens it in Preview and closes it.
+
+### Choosing a planner
+
+The app downloads the Core AI pack from Hugging Face and verifies each file against its SHA-256 checksum. For local multi-step planning, use **ANEMLL Forge 0.2.6 or later** on the Mac running Qwen.
 
 > **First launch on an M1 Mac**
 >
@@ -91,6 +88,8 @@ For a custom API, **Allow this API as remote Vision fallback** is on by default.
 
 ### Using the command panel
 
+Agent Host starts transcribing as you speak. Common commands like scrolling and zooming can run immediately without waiting for the planner.
+
 | Task | How |
 |---|---|
 | Give one command | Hold **⌥Z** (Option-Z), speak and release. The microphone returns to muted. |
@@ -125,6 +124,17 @@ tail -n 60 -F "$HOME/Library/Logs/AnemllAgentHost/CC.log"
 ```
 
 ---
+
+## From UI automation to voice control
+
+We built the original ANEMLL Agent Host to help us develop software. It let coding agents inspect a running app, operate its controls and check the result on screen. We added speech and a **macOS desktop world model** so you can use those same capabilities directly, by voice or keyboard.
+
+The project brings together several years of ANEMLL research on running models efficiently on Apple silicon. Consider a request like **“Make this a PDF.”**
+
+- **Speech and screen context.** [Whisper](Whisper.md) transcribes your request locally. The [desktop world model](docs/CC-world-model.md) helps the agent work out what “this” refers to by tracking visible windows, tabs and controls across displays and Spaces. If a window is hidden, the agent can remember where it was. It must see the window again before acting on its contents.
+- **Matching by meaning.** Our [embeddings work](https://github.com/Anemll/anemll-embeddings) uses EmbeddingGemma 2 to connect your words to controls such as **Export as PDF…**, even if you never said “export.” Gemma 4 E2B Vision can inspect the screen locally when labels alone leave gaps.
+- **Fast decisions.** Building on our [System 1 research](https://github.com/Anemll/system1-ane), we adapted Jeff, a small model that ranks likely controls in parallel with the planner. This optional second opinion cannot trigger a click on its own.
+- **Multi-step planning.** We optimized Qwen inference in [ANEMLL Forge](https://github.com/Anemll/anemll-forge) so Qwen 35B can plan tasks on your Mac. For example, the planner can choose **Export as PDF…**, then inspect the dialog that opens before deciding what to do next.
 
 ## Architecture & Documentation
 
