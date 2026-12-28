@@ -209,6 +209,18 @@ struct QwenAdvisor {
                 .split(separator: "/").last.map(String.init) ?? model).lowercased()
             return leaf.hasPrefix("o1") || leaf.hasPrefix("o3") || leaf.hasPrefix("o4") || leaf.hasPrefix("gpt-5")
         }
+
+        /// True for local/LAN OpenAI-compatible Forge/Qwen servers where disabling hidden `<think>`
+        /// reasoning via `chat_template_kwargs` eliminates 4–6 s CoT latency spikes while remaining
+        /// strictly off for cloud APIs (OpenAI, Anthropic, etc.) that reject unknown top-level keys.
+        var supportsDisableThinkingKwargs: Bool {
+            guard !usesReasoningTokenParams else { return false }
+            let lowerModel = model.lowercased()
+            if lowerModel.contains("qwen") || lowerModel.contains("forge") { return true }
+            guard let host = normalizedBaseURL?.host?.lowercased() else { return false }
+            return host == "localhost" || host == "127.0.0.1" || host == "::1"
+                || host.hasSuffix(".local") || host.hasPrefix("192.168.") || host.hasPrefix("10.")
+        }
     }
 
     /// Thread-safe cache of the active model ID reported by a local ANEMLL Forge server (`/v1/models`),

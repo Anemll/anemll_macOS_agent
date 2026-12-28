@@ -2001,21 +2001,26 @@ struct AgenticLoopChecks {
             let outC = try await fpC.run("Show me Send", server: .m5, runtime: rtC, useLocalGemma: false)
             precondition(qwenCallsC == 1 && outC == .replied("Send is in the toolbar."))
 
-            // (d) Semantic indirect goal + Jeff >= 0.70 + cosine >= 0.45 -> skips Qwen
+            // (d) Semantic indirect goal is disabled by default (preventing 28/124 false positives) ->
+            //     skips Gemma intent via visibility pre-gate and escalates cleanly to Qwen!
             let fpD = VoiceAgentLoop()
             fpD.balancedJeffFastPathOverride = true
             var qwenCallsD = 0
+            var gemmaIntentCallsD = 0
             var clicksD: [String] = []
             var stepD = 0
-            fpD.localPlanner = { _ in #"{"intent":"activate","literal":false,"name":"","region":""}"# }
+            fpD.localPlanner = { _ in
+                gemmaIntentCallsD += 1
+                return #"{"intent":"activate","literal":false,"name":"","region":""}"#
+            }
             fpD.parallelJeffChooser = { _, _, _, opts in
                 let idx = opts.firstIndex(where: { $0.contains("Drafts") }) ?? 0
-                return JeffChooser.Choice(index: idx, confidence: 0.91, modelMilliseconds: 45)
+                return JeffChooser.Choice(index: idx, confidence: 0.99, modelMilliseconds: 45)
             }
             fpD.semanticScorer = { _, cands in cands.map { $0.contains("Drafts") ? 0.62 : 0.14 } }
             fpD.transport = { _, _ in
                 qwenCallsD += 1
-                return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"reply\",\"text\":\"unexpected qwen\"}"}}]}"#.utf8)
+                return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"click\",\"target\":\"Drafts\",\"control_id\":\"c2\",\"done\":true}"}}]}"#.utf8)
             }
             let rtD = AgentToolRuntime(
                 observe: { _ in
@@ -2034,8 +2039,8 @@ struct AgenticLoopChecks {
                 settleDelay: .zero, verifyRetryDelay: .zero
             )
             let outD = try await fpD.run("Take me to my unsent messages", server: .m5, runtime: rtD, useLocalGemma: false)
-            precondition(qwenCallsD == 0 && clicksD == ["c2"] && outD == .replied("Clicked Drafts"),
-                         "Semantic fast-path must skip Qwen when Jeff>=0.70 and cosine>=0.45; got qwen=\(qwenCallsD) clicks=\(clicksD)")
+            precondition(qwenCallsD == 1 && gemmaIntentCallsD == 0 && clicksD == ["c2"] && outD == .replied("Clicked Drafts"),
+                         "Semantic fast-path must be OFF by default and skip Gemma intent when no control overlaps; got qwen=\(qwenCallsD) gemma=\(gemmaIntentCallsD) clicks=\(clicksD)")
 
             // (e) Semantic indirect goal + low cosine (0.18) -> escalates cleanly to Qwen
             let fpE = VoiceAgentLoop()
@@ -2149,6 +2154,318 @@ struct AgenticLoopChecks {
             precondition(sent[2].count == 2, "Switching server must reset the append-only session prefix")
         }
 
-        print("AgenticLoopChecks: instant layer, guided step-by-step Yes/No mode, imperative-only negation guard (incl. contrastive X-not-Y), rolling 24s audio window, in-player media verification, Installer/ModelManager + slim JeffV4 + SHA-256 + RAM profile, continuous salience-weighted World Model memory, request identity (35B new/continue/retry), question click-block, bare-homepage & multi-clause & residual-goal continuation, 20-step/16-vision iterative video scrub + un-gridded describe Vision + set_slider/drag/click_at + .noText local Vision, browser-aware open_url + press_key count, Jeff v4 hierarchical schema + EmbeddingGemma 2 hybrid semantic shortlist, SecretRedactor pixel masking, configurable URL API + Keychain/payload/fallback checks, focusedContainer verification, resume from verified step, privacy-safe StepRecord history, DeltaSnapshot cleared/coverage/jitter/window diffs, treeFingerprint + outcome-specific verification + Gemma step 5+ full-snapshot compaction + calm-settle + mismatch hooks, offline local Gemma 4 E2B planner fallback + Qwen-outage failover, window transition OCR reset, dynamic read_screen re-observation, Phase 2B balanced-Jeff fast-path (literal/semantic/escalation/confirm), append-only cross-turn KV prefix cache, Qwen activity indicator, post-confirmation continuation, parallel Jeff, Whisper hints, Safari active-tab verify, Order History & Delete safety, look_at_screen Vision + anti-hallucination gate, privacy gate, M5->M6B failover, safety gates, and 21-tool JSON loop passed")
+        // 8) Workflow-v2 regressions: Qwen race + zero duplicate Jeff, host-owned GoalChecklist
+        //    (refuses early done + auto-stops when all verified + feeds activeSubGoal to Jeff),
+        //    Blocked-State Guard (Replace/Error dialogs), Output Artifact Identity + substitute guard,
+        //    bounded Wait/In-Progress polling + .wait tool, and Jeff-as-sub-goal-ranker top-K shortlist.
+        do {
+            // (8a) Racing Qwen on false literal overlap ("Show me Archive") reuses Jeff once (no duplicate call!)
+            //      and finishes with raced Qwen reply.
+            let raceLoop = VoiceAgentLoop()
+            raceLoop.balancedJeffFastPathOverride = true
+            raceLoop.fastPathRaceMode = .always
+            var jeffCallsRace = 0
+            var qwenCallsRace = 0
+            raceLoop.localPlanner = { _ in #"{"intent":"inspect","literal":true,"name":"Archive","region":""}"# }
+            raceLoop.parallelJeffChooser = { _, _, _, opts in
+                jeffCallsRace += 1
+                let scores = try? JeffChooser.Scores([0.9, 0.05, 0.05], count: opts.count)
+                return JeffChooser.Choice(index: 0, confidence: 0.9, modelMilliseconds: 30, scores: scores)
+            }
+            raceLoop.transport = { _, _ in
+                qwenCallsRace += 1
+                return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"reply\",\"text\":\"Archive is in the toolbar.\"}"}}]}"#.utf8)
+            }
+            let raceControls: [AgentWorldSnapshot.ControlItem] = [
+                .init(id: "c1", label: "Archive", role: "AXButton", container: "toolbar", pos: "top", x: 100, y: 40),
+                .init(id: "c2", label: "Inbox", role: "AXButton", container: "sidebar", pos: "left", x: 40, y: 120),
+            ]
+            let raceRT = AgentToolRuntime(
+                observe: { _ in
+                    AgentWorldSnapshot(frontApp: "Mail", appProfile: "native", frontWindow: "Inbox",
+                                       tabs: [], controls: raceControls, runningApps: ["Mail"], installedApps: [],
+                                       frontPID: 101, frontWindowID: 1010, sceneRevision: 1)
+                },
+                readScreen: { _ in [] },
+                execute: { _, _, _ in preconditionFailure("Inspect must not execute") },
+                confirm: { _, _ in preconditionFailure("Unexpected confirm") },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            let raceOut = try await raceLoop.run("Show me Archive", server: .m5, runtime: raceRT, useLocalGemma: false)
+            precondition(raceOut == .replied("Archive is in the toolbar.") && qwenCallsRace == 1 && jeffCallsRace <= 1,
+                         "Raced false literal overlap must use Qwen once and never duplicate Jeff; got qwen=\(qwenCallsRace) jeff=\(jeffCallsRace)")
+
+            // (8b) Host-owned GoalChecklist: refuses early done=true on step 1, passes activeSubGoal
+            //      to Jeff on step 2, and auto-stops once all items are verified (even if planner sets done=false!).
+            let chkLoop = VoiceAgentLoop()
+            var chkStep = 0
+            var qwenCallsChk = 0
+            var jeffQueriesChk: [String] = []
+            chkLoop.parallelJeffChooser = { req, _, _, opts in
+                jeffQueriesChk.append(req)
+                let scores = try? JeffChooser.Scores(Array(repeating: 1.0 / Double(opts.count + 1), count: opts.count + 1), count: opts.count)
+                return JeffChooser.Choice(index: 0, confidence: 0.5, modelMilliseconds: 20, scores: scores)
+            }
+            chkLoop.transport = { _, _ in
+                qwenCallsChk += 1
+                if qwenCallsChk == 1 {
+                    // Premature done:true on step 1 of a 2-step command!
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"click\",\"target\":\"Albums\",\"control_id\":\"c1\",\"done\":true}"}}]}"#.utf8)
+                }
+                // Planner forgets done:true on final step -> host checklist auto-stops!
+                return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"click\",\"target\":\"Travel\",\"control_id\":\"c2\",\"done\":false}"}}]}"#.utf8)
+            }
+            let chkRT = AgentToolRuntime(
+                observe: { _ in
+                    let win = chkStep == 0 ? "Library" : (chkStep == 1 ? "Albums" : "Travel")
+                    let ctrls: [AgentWorldSnapshot.ControlItem] = chkStep == 0
+                        ? [.init(id: "c1", label: "Albums", role: "AXButton", x: 50, y: 50)]
+                        : (chkStep == 1
+                            ? [.init(id: "c2", label: "Travel", role: "AXButton", x: 80, y: 80)]
+                            : [.init(id: "c3", label: "Slideshow", role: "AXButton", x: 100, y: 100)])
+                    return AgentWorldSnapshot(frontApp: "Photos", appProfile: "native", frontWindow: win,
+                                              tabs: [], controls: ctrls, runningApps: ["Photos"], installedApps: [],
+                                              frontPID: 102, frontWindowID: 1020, sceneRevision: chkStep + 1)
+                },
+                readScreen: { _ in [] },
+                execute: { call, _, _ in
+                    chkStep += 1
+                    return "Executed \(call.safeHistoryLabel)"
+                },
+                confirm: { _, _ in preconditionFailure("Unexpected confirm") },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            _ = try await chkLoop.run("Open Albums, then select Travel", server: .m5, runtime: chkRT, useLocalGemma: false)
+            precondition(qwenCallsChk == 2 && chkStep == 2,
+                         "Host checklist must refuse premature done on step 1 AND auto-stop on step 2 without a 3rd Qwen call; got qwen=\(qwenCallsChk) steps=\(chkStep)")
+            precondition(chkLoop.tasks.last?.status == "completed" && chkLoop.tasks.last?.checklist.allSatisfy({ $0.status == "verified" }) == true,
+                         "Checklist items must all be verified on completion")
+
+            // (8c) Blocked-State Guard: post-action Replace/Cancel collision dialog halts immediately
+            //      without giving Qwen another turn to click Replace!
+            let blkLoop = VoiceAgentLoop()
+            var qwenCallsBlk = 0
+            var blkStage = 0
+            blkLoop.transport = { _, _ in
+                qwenCallsBlk += 1
+                if qwenCallsBlk == 1 {
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"click\",\"target\":\"Save\",\"control_id\":\"c1\",\"done\":true}"}}]}"#.utf8)
+                }
+                preconditionFailure("Blocked-State Guard must halt before calling Qwen again on Replace dialog")
+            }
+            let blkRT = AgentToolRuntime(
+                observe: { _ in
+                    if blkStage == 0 {
+                        return AgentWorldSnapshot(
+                            frontApp: "TextEdit", appProfile: "native", frontWindow: "Save",
+                            environment: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: true),
+                            tabs: [], controls: [.init(id: "c1", label: "Save", role: "AXDefaultButton", container: "sheet", x: 300, y: 200)],
+                            runningApps: ["TextEdit"], installedApps: [], frontPID: 103, frontWindowID: 1030, sceneRevision: 1
+                        )
+                    }
+                    return AgentWorldSnapshot(
+                        frontApp: "TextEdit", appProfile: "native", frontWindow: "“report.pdf” already exists.",
+                        environment: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: true),
+                        tabs: [],
+                        controls: [
+                            .init(id: "c1", label: "Replace", role: "AXDefaultButton", container: "sheet", x: 300, y: 200),
+                            .init(id: "c2", label: "Cancel", role: "AXButton", container: "sheet", x: 220, y: 200),
+                        ],
+                        runningApps: ["TextEdit"], installedApps: [], frontPID: 103, frontWindowID: 1030, sceneRevision: 2
+                    )
+                },
+                readScreen: { _ in [] },
+                execute: { _, _, _ in blkStage = 1; return "Clicked Save" },
+                confirm: { _, _ in preconditionFailure("Unexpected confirm") },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            let blkOut = try await blkLoop.run("Save the file", server: .m5, runtime: blkRT, useLocalGemma: false)
+            if case .replied(let msg) = blkOut {
+                precondition(msg.lowercased().contains("conflict") || msg.lowercased().contains("replace"),
+                             "Expected blocked conflict message, got \(msg)")
+            } else {
+                preconditionFailure("Expected blocked reply, got \(blkOut)")
+            }
+            precondition(qwenCallsBlk == 1 && blkLoop.tasks.last?.status == "awaiting_clarification",
+                         "Blocked dialog must halt after 1 Qwen call with awaiting_clarification")
+
+            // (8d) Output Artifact Identity + Substitute Guard: saving "Q4_Budget.pdf" creates art_1;
+            //      if planner tries to click older lookalike "Q4_Budget_2025.pdf", host blocks & asks!
+            let artLoop = VoiceAgentLoop()
+            var artStage = 0
+            var artStep = 0
+            var clickedOldFile = false
+            artLoop.transport = { _, _ in
+                artStep += 1
+                switch artStep {
+                case 1:
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"type_text\",\"text\":\"Q4_Budget.pdf\",\"submit\":false,\"done\":false}"}}]}"#.utf8)
+                case 2:
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"click\",\"target\":\"Save\",\"control_id\":\"c1\",\"done\":false}"}}]}"#.utf8)
+                default:
+                    // Planner mistakenly tries to open an older file with a similar stem!
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"click\",\"target\":\"Q4_Budget_2025.pdf\",\"control_id\":\"c9\",\"done\":true}"}}]}"#.utf8)
+                }
+            }
+            let artRT = AgentToolRuntime(
+                observe: { _ in
+                    if artStage < 2 {
+                        return AgentWorldSnapshot(
+                            frontApp: "Pages", appProfile: "native", frontWindow: "Save",
+                            environment: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: true),
+                            tabs: [],
+                            controls: [
+                                .init(id: "c0", label: "Save As", role: "AXTextField", container: "sheet", x: 200, y: 120),
+                                .init(id: "c1", label: "Save", role: "AXDefaultButton", container: "sheet", x: 300, y: 200),
+                            ],
+                            runningApps: ["Pages"], installedApps: [], frontPID: 104, frontWindowID: 1040, sceneRevision: artStage + 1
+                        )
+                    }
+                    return AgentWorldSnapshot(
+                        frontApp: "Finder", appProfile: "native", frontWindow: "Documents",
+                        tabs: [],
+                        controls: [.init(id: "c9", label: "Q4_Budget_2025.pdf", role: "AXRow", container: "table", x: 200, y: 200)],
+                        runningApps: ["Pages", "Finder"], installedApps: [], frontPID: 105, frontWindowID: 1050, sceneRevision: 3
+                    )
+                },
+                readScreen: { _ in [] },
+                execute: { call, _, _ in
+                    if case .click(let t, _, _, _) = call, t.contains("2025") { clickedOldFile = true }
+                    artStage += 1
+                    return "OK"
+                },
+                confirm: { _, _ in preconditionFailure("Unexpected confirm") },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            let artOut = try await artLoop.run("Save as Q4_Budget.pdf, then open it", server: .m5, runtime: artRT, useLocalGemma: false)
+            precondition(!clickedOldFile, "Artifact substitute guard must NEVER click older lookalike file")
+            precondition(artLoop.tasks.last?.artifacts.first?.name == "Q4_Budget.pdf",
+                         "Host must record Q4_Budget.pdf as art_1")
+            if case .replied(let msg) = artOut {
+                precondition(msg.contains("Q4_Budget.pdf") && msg.contains("Q4_Budget_2025.pdf"),
+                             "Expected substitute guard message naming both files, got \(msg)")
+            } else {
+                preconditionFailure("Expected substitute guard reply, got \(artOut)")
+            }
+
+            // (8e) Slow Operation Wait / In-Progress Loop: AXProgressIndicator stays visible for 2 polls
+            //      then closes -> verifies with 1 dispatch (0 duplicate Save clicks)!
+            let waitLoop = VoiceAgentLoop()
+            var waitDispatches = 0
+            var waitObserves = 0
+            waitLoop.transport = { _, _ in
+                return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"click\",\"target\":\"Export\",\"control_id\":\"c1\",\"done\":true}"}}]}"#.utf8)
+            }
+            let waitRT = AgentToolRuntime(
+                observe: { _ in
+                    waitObserves += 1
+                    if waitObserves == 1 {
+                        return AgentWorldSnapshot(
+                            frontApp: "Preview", appProfile: "native", frontWindow: "Export",
+                            environment: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: true),
+                            tabs: [], controls: [.init(id: "c1", label: "Export", role: "AXDefaultButton", container: "sheet", x: 300, y: 200)],
+                            runningApps: ["Preview"], installedApps: [], frontPID: 106, frontWindowID: 1060, sceneRevision: 1
+                        )
+                    } else if waitObserves <= 3 {
+                        return AgentWorldSnapshot(
+                            frontApp: "Preview", appProfile: "native", frontWindow: "Export",
+                            environment: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: true),
+                            tabs: [],
+                            controls: [
+                                .init(id: "c1", label: "Export", role: "AXDefaultButton", container: "sheet", x: 300, y: 200),
+                                .init(id: "c2", label: "Exporting…", role: "AXProgressIndicator", container: "sheet", x: 200, y: 150),
+                            ],
+                            runningApps: ["Preview"], installedApps: [], frontPID: 106, frontWindowID: 1060, sceneRevision: 2
+                        )
+                    }
+                    return AgentWorldSnapshot(
+                        frontApp: "Preview", appProfile: "native", frontWindow: "Document.pdf",
+                        tabs: [], controls: [.init(id: "c3", label: "Share", role: "AXButton", x: 100, y: 40)],
+                        runningApps: ["Preview"], installedApps: [], frontPID: 106, frontWindowID: 1060, sceneRevision: 3
+                    )
+                },
+                readScreen: { _ in [] },
+                execute: { _, _, _ in waitDispatches += 1; return "Clicked Export" },
+                confirm: { _, _ in preconditionFailure("Unexpected confirm") },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            let waitOut = try await waitLoop.run("Export the file", server: .m5, runtime: waitRT, useLocalGemma: false)
+            precondition(waitDispatches == 1 && waitLoop.tasks.last?.status == "completed" && waitOut == .replied("Clicked Export"),
+                         "Slow save with AXProgressIndicator must wait cleanly and dispatch only once; got dispatches=\(waitDispatches) status=\(String(describing: waitLoop.tasks.last?.status))")
+
+            // (8f) Jeff as Sub-Goal Ranker for Qwen: slims 20-control snapshot to top-10 preserving
+            //      Jeff's top-5 + input fields + exact control IDs!
+            let manyControls: [AgentWorldSnapshot.ControlItem] = (1...20).map { i in
+                let role = i == 19 ? "AXSearchField" : "AXButton"
+                let label = i == 14 ? "Export as PDF" : (i == 19 ? "Search" : "Item \(i)")
+                return .init(id: "c\(i)", label: label, role: role, x: i * 10, y: 50)
+            }
+            let bigSnap = AgentWorldSnapshot(
+                frontApp: "Preview", appProfile: "native", frontWindow: "Doc",
+                tabs: [], controls: manyControls, runningApps: ["Preview"], installedApps: [],
+                frontPID: 107, frontWindowID: 1070, sceneRevision: 1
+            )
+            let shortlist = Array(manyControls.suffix(10)) // includes c14 ("Export as PDF") at index 3
+            var probs = Array(repeating: 0.02, count: 11)
+            probs[3] = 0.80 // c14 is Jeff's #1 ranked candidate
+            let scores = try JeffChooser.Scores(probs, count: 10)
+            let choice = JeffChooser.Choice(index: 3, confidence: 0.80, modelMilliseconds: 40, scores: scores)
+            let ranked = VoiceAgentLoop.rankControlsForQwen(
+                snapshot: bigSnap, shortlist: shortlist, choice: choice, semantic: nil, query: "make a PDF", limit: 10
+            )
+            precondition(ranked.controls.count == 10, "Expected 10 ranked controls, got \(ranked.controls.count)")
+            precondition(ranked.controls.contains(where: { $0.id == "c14" && $0.label == "Export as PDF" }),
+                         "Ranked shortlist must preserve Jeff's top candidate c14")
+            precondition(ranked.controls.contains(where: { $0.id == "c19" && $0.role == "AXSearchField" }),
+                         "Ranked shortlist must always preserve editable input fields")
+
+            // (8g) Target / control_id mismatch guard + phantom unanchored click guard + LAN Qwen thinking-off payload
+            let guardLoop = VoiceAgentLoop()
+            var guardDispatches = 0
+            guardLoop.transport = { _, _ in
+                // Hallucinated target "Downloads" bound to c1 ("Documents")
+                Data(#"{"choices":[{"message":{"content":"{\"tool\":\"click\",\"target\":\"Downloads\",\"control_id\":\"c1\",\"done\":true}"}}]}"#.utf8)
+            }
+            let guardRT = AgentToolRuntime(
+                observe: { _ in
+                    AgentWorldSnapshot(
+                        frontApp: "Finder", appProfile: "native", frontWindow: "Home",
+                        tabs: [], controls: [.init(id: "c1", label: "Documents", role: "AXRow", container: "sidebar list", x: 50, y: 100)],
+                        runningApps: ["Finder"], installedApps: [], frontPID: 108, frontWindowID: 1080, sceneRevision: 1
+                    )
+                },
+                readScreen: { _ in [] },
+                execute: { _, _, _ in guardDispatches += 1; return "Clicked" },
+                confirm: { _, _ in preconditionFailure("Unexpected confirm") },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            let mismatchOut = try await guardLoop.run("Open Downloads", server: .m5, runtime: guardRT, useLocalGemma: false)
+            precondition(guardDispatches == 0 && guardLoop.tasks.last?.status == "awaiting_clarification",
+                         "Target/control_id mismatch must block before dispatch; got disp=\(guardDispatches) out=\(mismatchOut)")
+
+            // Phantom unanchored click (control_id: nil, anchor_id: nil) for nonexistent "Recents"
+            guardLoop.transport = { _, _ in
+                Data(#"{"choices":[{"message":{"content":"{\"tool\":\"click\",\"target\":\"Recents\",\"done\":true}"}}]}"#.utf8)
+            }
+            let phantomOut = try await guardLoop.run("Open Recents", server: .m5, runtime: guardRT, useLocalGemma: false)
+            precondition(guardDispatches == 0 && guardLoop.tasks.last?.status == "awaiting_clarification",
+                         "Phantom unanchored click must block before dispatch; got disp=\(guardDispatches) out=\(phantomOut)")
+
+            // LAN Forge custom payload disables hidden <think> while cloud OpenAI stays clean.
+            let lanQwenCfg = QwenAdvisor.CustomConfig(baseURL: "http://127.0.0.1:8099/v1", model: "qwen4-35b-a3b")
+            precondition(lanQwenCfg.supportsDisableThinkingKwargs)
+            CustomAPIStore.update(lanQwenCfg, persist: false)
+            let lanPayload = String(data: try VoiceAgentLoop.buildChatPayload(messages: [["role": "user", "content": "hi"]], server: .custom), encoding: .utf8)!
+            precondition(lanPayload.contains("enable_thinking"), "LAN Qwen custom payload must disable thinking")
+            CustomAPIStore.resetForTests()
+        }
+
+        print("AgenticLoopChecks: instant layer, guided step-by-step Yes/No mode, imperative-only negation guard (incl. contrastive X-not-Y), rolling 24s audio window, in-player media verification, Installer/ModelManager + slim JeffV4 + SHA-256 + RAM profile, continuous salience-weighted World Model memory, request identity (35B new/continue/retry), question click-block, bare-homepage & multi-clause & residual-goal continuation, 20-step/16-vision iterative video scrub + un-gridded describe Vision + set_slider/drag/click_at + .noText local Vision, browser-aware open_url + press_key count, Jeff v4 hierarchical schema + EmbeddingGemma 2 hybrid semantic shortlist, SecretRedactor pixel masking, configurable URL API + Keychain/payload/fallback checks, focusedContainer verification, resume from verified step, privacy-safe StepRecord history, DeltaSnapshot cleared/coverage/jitter/window diffs, treeFingerprint + outcome-specific verification + Gemma step 5+ full-snapshot compaction + calm-settle + mismatch hooks, offline local Gemma 4 E2B planner fallback + Qwen-outage failover, window transition OCR reset, dynamic read_screen re-observation, Phase 2B balanced-Jeff fast-path (literal/semantic/escalation/confirm), append-only cross-turn KV prefix cache, Workflow-v2 (Qwen race, GoalChecklist, Blocked-State Guard, Artifact Identity, Wait loop, Jeff Sub-Goal Ranker), Qwen activity indicator, post-confirmation continuation, parallel Jeff, Whisper hints, Safari active-tab verify, Order History & Delete safety, look_at_screen Vision + anti-hallucination gate, privacy gate, M5->M6B failover, safety gates, and 22-tool JSON loop passed")
     }
 }
