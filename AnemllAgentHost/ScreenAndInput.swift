@@ -322,9 +322,9 @@ enum ScreenAndInput {
     /// Performs OCR on a CGImage and returns detected text with bounding boxes
     /// Vision returns normalized boxes. Convert directly to the caller's
     /// top-left pixel grid, rounding only once even when we skipped a resize.
-    static func performOCR(on image: CGImage, reportingSize: CGSize? = nil) throws -> [OCRResult] {
+    static func performOCR(on image: CGImage, reportingSize: CGSize? = nil, accurate: Bool = false) throws -> [OCRResult] {
         let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .fast
+        request.recognitionLevel = accurate ? .accurate : .fast
         request.usesLanguageCorrection = false
         try VNImageRequestHandler(cgImage: image).perform([request])
         let width = reportingSize?.width ?? CGFloat(image.width)

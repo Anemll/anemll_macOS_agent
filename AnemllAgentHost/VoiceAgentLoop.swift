@@ -139,19 +139,23 @@ struct AgentWorldSnapshot: Codable, Equatable, Sendable {
         let hasSheetOrDialog: Bool  // detected by AX role/subrole (AXSheet / AXDialog)
         let hierarchy: [String]?    // e.g. ["Local Desktop", "Screen Sharing", "Remote Mac (opaque surface)"]
         let regions: [RegionSummary]?
+        /// Percentage (0..100) of the active display's exposed desktop visible outside all windows.
+        let desktopExposedPct: Int?
 
         init(
             readability: String,
             embeddedSurface: Bool,
             hasSheetOrDialog: Bool,
             hierarchy: [String]? = nil,
-            regions: [RegionSummary]? = nil
+            regions: [RegionSummary]? = nil,
+            desktopExposedPct: Int? = nil
         ) {
             self.readability = readability
             self.embeddedSurface = embeddedSurface
             self.hasSheetOrDialog = hasSheetOrDialog
             self.hierarchy = hierarchy
             self.regions = regions
+            self.desktopExposedPct = desktopExposedPct
         }
 
         enum CodingKeys: String, CodingKey {
@@ -160,6 +164,7 @@ struct AgentWorldSnapshot: Codable, Equatable, Sendable {
             case hasSheetOrDialog = "has_sheet_or_dialog"
             case hierarchy
             case regions
+            case desktopExposedPct = "desktop_exposed_pct"
         }
 
         static let standard = EnvironmentContext(readability: "readable", embeddedSurface: false, hasSheetOrDialog: false)
@@ -504,7 +509,8 @@ enum AgentToolCall: Equatable, Sendable {
     case clipboardSet(text: String)
     case wait(seconds: Double)
     case readScreen
-    case lookAtScreen(query: String, region: String = "full", mode: String = "locate")
+    case readDesktop
+    case lookAtScreen(query: String, region: String = "full", mode: String = "locate", scope: String = "window")
     case askUser(question: String)
     case reply(text: String)
     case ignore
@@ -700,7 +706,13 @@ enum AgentToolCall: Equatable, Sendable {
             let clamped = min(max(secs, 0.25), 5.0)
             return .wait(seconds: clamped)
         case "read_screen":
+            let rawScope = (str("scope") ?? "window").lowercased()
+            if rawScope == "desktop" || rawScope == "display" {
+                return .readDesktop
+            }
             return .readScreen
+        case "read_desktop":
+            return .readDesktop
         case "look_at_screen":
             let q = str("query") ?? str("target") ?? "Describe the visible UI and locate the requested element."
             let rawRegion = (str("region") ?? "full").lowercased()
@@ -712,7 +724,9 @@ enum AgentToolCall: Equatable, Sendable {
             } else {
                 mode = Self.infersDescribeVisionMode(q) ? "describe" : "locate"
             }
-            return .lookAtScreen(query: String(q.prefix(240)), region: region, mode: mode)
+            let rawScope = (str("scope") ?? "window").lowercased()
+            let scope = (rawScope == "desktop" || rawScope == "display") ? "desktop" : "window"
+            return .lookAtScreen(query: String(q.prefix(240)), region: region, mode: mode, scope: scope)
         case "ask_user":
             guard let q = str("question") else { return nil }
             return .askUser(question: q)
@@ -919,7 +933,8 @@ enum AgentToolCall: Equatable, Sendable {
         case .clipboardSet: return "Copying to clipboard…"
         case .wait: return "Waiting for operation…"
         case .readScreen: return "Reading screen…"
-        case .lookAtScreen: return "Looking at screen…"
+        case .readDesktop: return "Reading exposed desktop…"
+        case .lookAtScreen(_, _, _, let scope): return scope == "desktop" ? "Looking at desktop…" : "Looking at screen…"
         case .askUser: return "Asking…"
         case .reply: return "Done"
         case .ignore: return ""
@@ -929,7 +944,7 @@ enum AgentToolCall: Equatable, Sendable {
     /// True for tools that mutate desktop/app state (never dispatched on plain questions).
     var isMutating: Bool {
         switch self {
-        case .wait, .readScreen, .lookAtScreen, .askUser, .reply, .ignore:
+        case .wait, .readScreen, .readDesktop, .lookAtScreen, .askUser, .reply, .ignore:
             return false
         default:
             return true
@@ -996,7 +1011,10 @@ enum AgentToolCall: Equatable, Sendable {
         case .clipboardSet: return "clipboard_set"
         case .wait(let s): return "wait(\(String(format: "%.1fs", s)))"
         case .readScreen: return "read_screen"
-        case .lookAtScreen(_, let region, let mode): return mode == "describe" ? "look_at_screen(describe,\(region))" : "look_at_screen(\(region))"
+        case .readDesktop: return "read_screen(desktop)"
+        case .lookAtScreen(_, let region, let mode, let scope):
+            let scopeTag = scope == "desktop" ? "desktop," : ""
+            return mode == "describe" ? "look_at_screen(\(scopeTag)describe,\(region))" : "look_at_screen(\(scopeTag)\(region))"
         case .askUser: return "ask_user"
         case .reply: return "reply"
         case .ignore: return "ignore"
@@ -1033,7 +1051,9 @@ enum AgentToolCall: Equatable, Sendable {
         case .clipboardSet: return "clipboard_set()"
         case .wait(let s): return "wait(\(String(format: "%.1fs", s)))"
         case .readScreen: return "read_screen()"
-        case .lookAtScreen(let q, let region, let mode): return "look_at_screen(\(mode),\(region): \(q.prefix(44)))"
+        case .readDesktop: return "read_screen(scope=desktop)"
+        case .lookAtScreen(let q, let region, let mode, let scope):
+            return "look_at_screen(\(scope),\(mode),\(region): \(q.prefix(44)))"
         case .askUser(let q): return "ask_user(\(q))"
         case .reply(let text): return text
         case .ignore: return "ignore()"
@@ -1055,7 +1075,11 @@ struct VerifiedFileArtifact: Equatable, Sendable {
 struct AgentToolRuntime {
     var observe: @MainActor (String) async -> AgentWorldSnapshot
     var readScreen: @MainActor (String) async -> [AgentWorldSnapshot.OCRItem]
+    /// Optional exposed-desktop OCR closure (reads ONLY desktop pixels visible outside all windows).
+    var readDesktopScreen: (@MainActor (String) async -> [AgentWorldSnapshot.OCRItem])? = nil
     var captureScreen: @MainActor (String) async -> AgentVisualFrame? = { _ in nil }
+    /// Optional exposed-desktop Vision capture closure (masks out all windows, exposing only desktop pixels).
+    var captureDesktopScreen: (@MainActor (String) async -> AgentVisualFrame?)? = nil
     var execute: @MainActor (AgentToolCall, AgentWorldSnapshot, Bool) async throws -> String
     var confirm: @MainActor (String, @escaping @MainActor () async throws -> String) -> Void
     var onProgress: @MainActor (String) -> Void
@@ -1190,7 +1214,8 @@ final class VoiceAgentLoop {
     /// and the minimal 3-command Retry/Why panel.
     struct TaskRecord: Identifiable, Equatable, Sendable {
         let id: String              // e.g. "t1", "t2"
-        let utterance: String       // what was heard (<=120 chars, no screen/clipboard content)
+        let utterance: String       // compact UI preview (<=120 chars, no screen/clipboard content)
+        var fullUtterance: String = "" // complete private in-memory request (up to 2048 chars for retries)
         var goal: String
         var app: String
         var status: String          // "active" | "awaiting_clarification" | "failed" | "completed"
@@ -1246,7 +1271,8 @@ final class VoiceAgentLoop {
         }
 
         var retrievalQuery: String {
-            (clarifications.reversed() + [goal]).joined(separator: " ")
+            let base = fullUtterance.isEmpty ? goal : fullUtterance
+            return (clarifications.reversed() + [base]).joined(separator: " ")
         }
 
         /// Active unchecked sub-goal for Jeff/EmbeddingGemma ranking (never hands the full
@@ -1372,6 +1398,12 @@ final class VoiceAgentLoop {
     private var qwenSessionServer: QwenAdvisor.Server? = nil
     private var qwenSessionTokens: Int = 0
     private var qwenSessionSnapshot: AgentWorldSnapshot? = nil
+    /// Short circuit-breaker cooldown after repeated planner timeouts/failures (prevents 5x15s stalls).
+    private var consecutivePlannerFailures: Int = 0
+    private var plannerFailureServer: QwenAdvisor.Server? = nil
+    private var plannerCooldownUntil: ContinuousClock.Instant? = nil
+    var plannerFailureThreshold: Int = 2
+    var plannerCooldownSeconds: Int = 25
     private static let maxQwenSessionTokens = 12000
     private static let maxQwenSessionMessages = 32
     private static let maxLocalForgeSessionTokens = 6500
@@ -1648,7 +1680,7 @@ final class VoiceAgentLoop {
             return (committedClose, committedClose ? "Save committed" : nil)
         case .screenInspected:
             switch call {
-            case .readScreen, .lookAtScreen: return (true, "Screen inspected")
+            case .readScreen, .readDesktop, .lookAtScreen: return (true, "Screen inspected")
             default: return (false, nil)
             }
         case .controlChanged:
@@ -1891,6 +1923,9 @@ final class VoiceAgentLoop {
         qwenSessionServer = nil
         qwenSessionTokens = 0
         qwenSessionSnapshot = nil
+        consecutivePlannerFailures = 0
+        plannerFailureServer = nil
+        plannerCooldownUntil = nil
         memory.removeAll()
         tasks.removeAll()
         activeTaskID = nil
@@ -2101,8 +2136,8 @@ final class VoiceAgentLoop {
     - {"tool":"scroll","direction":"up"|"down"|"left"|"right","amount":"half","done":true}
     - {"tool":"auto_scroll","action":"start"|"stop"|"faster"|"slower","direction":"down"|"up","speed":"slow"|"medium"|"fast","done":true} — continuous hands-free doom scrolling until "stop"
     - {"tool":"clipboard_set","text":"...","done":true}
-    - {"tool":"read_screen"} — read visible text via OCR
-    - {"tool":"look_at_screen","query":"...","region":"full"|"left"|"top"|"bottom"} — inspect screen visually or locate unlabeled controls/frames
+    - {"tool":"read_screen","scope":"window"|"desktop"} — read visible text via OCR (`window` = front window; `desktop` = exposed desktop pixels outside windows)
+    - {"tool":"look_at_screen","query":"...","region":"full"|"left"|"right"|"top"|"bottom"|"center","scope":"window"|"desktop"} — inspect screen visually or locate unlabeled controls/frames
     - {"tool":"ask_user","question":"..."}
     - {"tool":"reply","text":"..."} — answer questions directly from `windows`/`tabs` without clicking/mutating
     - {"tool":"ignore"} — ignore non-command chatter
@@ -2218,8 +2253,8 @@ final class VoiceAgentLoop {
     - {"tool":"scroll","direction":"up"|"down"|"left"|"right","amount":"small"|"half"|"page"|"top"|"bottom"}
     - {"tool":"auto_scroll","action":"start"|"stop"|"faster"|"slower","direction":"down"|"up","speed":"slow"|"medium"|"fast"}
     - {"tool":"clipboard_set","text":"..."} | {"tool":"wait","seconds":1.0}
-    - {"tool":"read_screen"} — fast OCR on front window (`screen_text` with `id`,`text`,`pos`)
-    - {"tool":"look_at_screen","query":"...","region":"full"|"left"|"top"|"bottom","mode":"locate"|"describe"} — local Vision (`locate` returns `anchor_id`; `describe` inspects scenes/video frames)
+    - {"tool":"read_screen","scope":"window"|"desktop"} — fast OCR (`window` = front window + active menus/sheets; `desktop` = exposed desktop pixels outside all windows)
+    - {"tool":"look_at_screen","query":"...","region":"full"|"left"|"right"|"top"|"bottom"|"center","mode":"locate"|"describe","scope":"window"|"desktop"} — local Vision (`locate` returns `anchor_id`; `describe` inspects scenes/video frames; use `scope:"desktop"` for icons/files on the exposed desktop outside windows)
     - {"tool":"ask_user","question":"..."} | {"tool":"reply","text":"..."} | {"tool":"ignore"}
 
     Critical Rules:
@@ -2631,11 +2666,13 @@ final class VoiceAgentLoop {
             isExplicitRetry = true
         } else {
             let tid = "t\(nextTaskNumber)"; nextTaskNumber += 1
-            let cleanText = String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))
+            let trimmedFull = String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(2048))
+            let cleanText = String(trimmedFull.prefix(120))
             // Checklist starts empty; populated strictly by the planner's Swift-validated structured `"plan"`!
             let fresh = TaskRecord(
                 id: tid,
                 utterance: cleanText,
+                fullUtterance: trimmedFull,
                 goal: cleanText,
                 app: initialSnapshot.frontApp,
                 status: "active",
@@ -2958,6 +2995,7 @@ final class VoiceAgentLoop {
         var receipts = initialReceipts
         var didReadScreen = false
         var ocrReadsOnSurface = 0
+        var desktopOCRReadsOnSurface = 0
         var lastOCRSignature = ""
         var unchangedConsecutiveOCRReads = 0
         let maxOCRReadsPerSurface = 3
@@ -3215,17 +3253,26 @@ final class VoiceAgentLoop {
             )
         }
 
-        @MainActor func runVisualLook(query: String, region: String = "full", mode: String = "locate", step: Int) async throws -> String? {
+        @MainActor func runVisualLook(query: String, region: String = "full", mode: String = "locate", scope: String = "window", step: Int) async throws -> String? {
             guard visionCalls < Self.maxVisionCalls,
                   consecutiveVisionWithoutAction < Self.maxConsecutiveVisionWithoutAction else { return nil }
             let isDescribe = mode == "describe"
+            let effectiveScope = scope == "desktop" ? "desktop" : "window"
             visionCalls += 1
             consecutiveVisionWithoutAction += 1
-            lastVisionRegion = region.lowercased()
-            runtime.onProgress("Looking at screen…")
-            guard let frame = await runtime.captureScreen(region) else {
-                CCTrace.event("agent.vision", ["step": step, "captured": 0])
-                return "Visual capture is unavailable or blocked; try read_screen if not yet run."
+            lastVisionRegion = "\(effectiveScope):\(region.lowercased())"
+            runtime.onProgress(effectiveScope == "desktop" ? "Looking at desktop…" : "Looking at screen…")
+            let capturedFrame: AgentVisualFrame?
+            if effectiveScope == "desktop" {
+                capturedFrame = await runtime.captureDesktopScreen?(region)
+            } else {
+                capturedFrame = await runtime.captureScreen(region)
+            }
+            guard let frame = capturedFrame else {
+                CCTrace.event("agent.vision", ["step": step, "captured": 0, "scope": effectiveScope == "desktop" ? 1 : 0])
+                return effectiveScope == "desktop"
+                    ? "Exposed desktop visual capture is unavailable (windows may cover the desktop); try read_screen with scope:\"desktop\"."
+                    : "Visual capture is unavailable or blocked; try read_screen if not yet run."
             }
             try Task.checkCancellation()
             let visionStart = ContinuousClock.now
@@ -3363,10 +3410,26 @@ final class VoiceAgentLoop {
                 return prefix + (finding.reason.isEmpty ? "No visual description returned." : finding.reason)
             }
             if finding.found, let xPct = finding.xPct, let yPct = finding.yPct {
-                let anchorID = max(901, (lastOCR.map(\.id).max() ?? 900) + 1)
                 let rawLabel = finding.label.isEmpty ? query : finding.label
                 let safeLabel = QwenPrivacy.name(rawLabel) ?? String(rawLabel.prefix(64))
-                let pos = "visual \(region) (\(Int(xPct.rounded()))%, \(Int(yPct.rounded()))%)"
+                // Strict target evidence: if VLM locates an unrelated text label that shares NO lexical
+                // overlap with EITHER the requested query OR the original user utterance (e.g. returning
+                // "Organized" for "PSE bill", or "Print" for "PDF dropdown menu"), reject it instead of
+                // minting a clickable anchor_id or marking visual inspection verified.
+                let unrelatedLabel = !finding.label.isEmpty
+                    && !Self.hasLexicalOverlap(query: query, label: finding.label)
+                    && !Self.hasLexicalOverlap(query: text, label: finding.label)
+                if unrelatedLabel {
+                    lastVisionFound = false
+                    CCTrace.event("agent.vision_unrelated_rejected", ["step": step, "scope": effectiveScope == "desktop" ? 1 : 0])
+                    let scopeHint = effectiveScope == "window"
+                        ? " Try read_screen, look_at_screen with scope:\"desktop\" if the item is on the desktop, or another region."
+                        : " Try read_screen with scope:\"desktop\" or another desktop region."
+                    return "Visual check did not locate “\(String(query.prefix(48)))” in \(effectiveScope)/\(region) — saw unrelated label “\(safeLabel)”. Do not click it.\(scopeHint)"
+                }
+                let anchorID = max(901, (lastOCR.map(\.id).max() ?? 900) + 1)
+                let posPrefix = effectiveScope == "desktop" ? "desktop visual" : "visual"
+                let pos = "\(posPrefix) \(region) (\(Int(xPct.rounded()))%, \(Int(yPct.rounded()))%)"
                 lastOCR.append(.init(id: anchorID, text: safeLabel, pos: pos, x: screenX, y: screenY))
                 let note = finding.reason.isEmpty ? "" : " \(finding.reason)"
                 return "Visual look found “\(safeLabel)” at anchor_id=\(anchorID) (\(Int(xPct.rounded()))%, \(Int(yPct.rounded()))%).\(note)"
@@ -3375,13 +3438,27 @@ final class VoiceAgentLoop {
                 return "Visual look: \(finding.reason.isEmpty ? finding.label : finding.reason)"
             }
             if region == "full" {
-                let zoomHint = " (You can call look_at_screen with region:\"left\" or \"top\" to zoom in on small sidebar/toolbar text, or read_screen.)"
-                return "Visual look (full) did not find the target: \(finding.reason.isEmpty ? "not visible in this view." : finding.reason)\(zoomHint)"
+                let zoomHint = effectiveScope == "desktop"
+                    ? " (You can call look_at_screen with scope:\"desktop\" and region:\"right\" or \"left\", or read_screen with scope:\"desktop\".)"
+                    : " (You can call look_at_screen with region:\"left\", \"right\", or \"top\" to zoom in, scope:\"desktop\" for exposed desktop items, or read_screen.)"
+                return "Visual look (\(effectiveScope)/full) did not find the target: \(finding.reason.isEmpty ? "not visible in this view." : finding.reason)\(zoomHint)"
             }
-            // A cropped region (e.g. left 30%) only inspects part of the window; run fast
-            // full-window OCR once so targets outside the crop are surfaced immediately.
+            // A cropped region (e.g. left 30%) only inspects part of the surface; run fast
+            // full-surface OCR once so targets outside the crop are surfaced immediately.
             var extra = ""
-            if !didReadScreen {
+            if effectiveScope == "desktop" {
+                if desktopOCRReadsOnSurface == 0 {
+                    desktopOCRReadsOnSurface += 1
+                    let deskOCR = await runtime.readDesktopScreen?(ocrQueryContext) ?? []
+                    if !deskOCR.isEmpty {
+                        didReadScreen = true
+                        lastOCR = deskOCR
+                        lastOCRSignature = ocrSignature(deskOCR)
+                        CCTrace.event("agent.crop_fallback_ocr", ["step": step, "items": deskOCR.count, "scope": 1])
+                        extra = " Also read \(deskOCR.count) exposed desktop screen_text items outside windows."
+                    }
+                }
+            } else if !didReadScreen {
                 didReadScreen = true
                 lastOCR = await runtime.readScreen(ocrQueryContext)
                 lastOCRSignature = ocrSignature(lastOCR)
@@ -3391,7 +3468,7 @@ final class VoiceAgentLoop {
                     extra = " Also read \(lastOCR.count) full-window screen_text items outside the \(region) crop."
                 }
             }
-            return "Visual look (\(region)) did not find the target: \(finding.reason.isEmpty ? "not visible in this crop." : finding.reason)\(extra) (Only the \(region) crop was inspected — check screen_text or call look_at_screen with region:\"full\" before concluding it is absent.)"
+            return "Visual look (\(effectiveScope)/\(region)) did not find the target: \(finding.reason.isEmpty ? "not visible in this crop." : finding.reason)\(extra) (Only the \(region) crop was inspected — check screen_text or call look_at_screen with region:\"full\" before concluding it is absent.)"
         }
 
         defer { runtime.onQwenActivity?(nil) }
@@ -3412,6 +3489,7 @@ final class VoiceAgentLoop {
                     lastOCR = []
                     didReadScreen = false
                     ocrReadsOnSurface = 0
+                    desktopOCRReadsOnSurface = 0
                     lastOCRSignature = ""
                     unchangedConsecutiveOCRReads = 0
                     consecutiveVisionWithoutAction = 0
@@ -3518,7 +3596,8 @@ final class VoiceAgentLoop {
                 if explicitRetry, let rec = task(id: currentTaskID) {
                     let verifiedList = rec.verifiedSteps.isEmpty ? "none" : rec.verifiedSteps.joined(separator: "; ")
                     let failNote = rec.pending ?? "previous attempt did not finish"
-                    userMsg += "Resuming task \(rec.id) (retry #\(rec.retryCount)): goal=\"\(rec.goal)\"\(rec.clarificationSummary) | verified_steps=[\(verifiedList)] | last_failure=\"\(failNote)\". Plan ONLY the remaining unverified steps using the fresh snapshot above (never reuse old coordinates, control_ids, or tab indexes).\n"
+                    let fullGoal = rec.fullUtterance.isEmpty ? rec.goal : rec.fullUtterance
+                    userMsg += "Resuming task \(rec.id) (retry #\(rec.retryCount)): goal=\"\(fullGoal)\"\(rec.clarificationSummary) | verified_steps=[\(verifiedList)] | last_failure=\"\(failNote)\". Plan ONLY the remaining unverified steps using the fresh snapshot above (never reuse old coordinates, control_ids, or tab indexes).\n"
                 } else {
                     let shortFollowUp = VoiceEndpoint.words(text).split(separator: " ").count <= 5
                     offeredTasks = Array(tasks.filter {
@@ -3549,7 +3628,8 @@ final class VoiceAgentLoop {
                     : verifiedList
                 let lastAssistant = messages.last(where: { $0["role"] == "assistant" })
                 let record = task(id: currentTaskID)
-                let goal = record?.clarifications.isEmpty == false ? record?.goal ?? text : text
+                let fullGoal = (record?.fullUtterance.isEmpty == false ? record!.fullUtterance : nil) ?? record?.goal ?? text
+                let goal = record?.clarifications.isEmpty == false ? fullGoal : text
                 let goalAnchor = """
                 Original user command: \(goal)\(record?.clarificationSummary ?? "")
                 Progress so far: \(progressLine.isEmpty ? "none" : progressLine)
@@ -3577,6 +3657,35 @@ final class VoiceAgentLoop {
                 \(checklistLine)\(artifactLine)\(shortlistHint)Take the next step for the original user command or call reply if done.
                 """
                 messages.append(["role": "user", "content": followUp])
+            }
+
+            // Planner failure circuit breaker: if a Forge/API backend just failed repeatedly,
+            // short-circuit immediately for `plannerCooldownSeconds` (0 ms) so VoiceControl falls back
+            // to local Gemma E2B instead of burning 15s+ timeouts on every retry.
+            let plannerInCooldown: Bool = {
+                guard !useLocalGemma,
+                      plannerFailureServer == server,
+                      consecutivePlannerFailures >= plannerFailureThreshold,
+                      let until = plannerCooldownUntil else { return false }
+                return ContinuousClock.now < until
+            }()
+            if plannerInCooldown {
+                CCTrace.event("agent.planner_cooldown", [
+                    "step": step,
+                    "server": server.number,
+                    "failures": consecutivePlannerFailures
+                ])
+                mutateTask(id: currentTaskID) {
+                    $0.status = "failed"
+                    $0.pending = "Planner temporarily in cooldown after repeated failures"
+                    $0.summary = receipts.isEmpty ? "Planner temporarily unavailable." : receipts.joined(separator: " → ")
+                }
+                if !receipts.isEmpty {
+                    let msg = receipts.joined(separator: " → ")
+                    recordMemory(user: text, summary: msg)
+                    return .replied(msg)
+                }
+                return .unavailable
             }
 
             var fastPathHit: (call: AgentToolCall, label: String, literal: Bool, elapsedMs: Int)? = nil
@@ -3683,12 +3792,28 @@ final class VoiceAgentLoop {
                     } else {
                         reply = try await callModel(messages: messages, server: server)
                     }
+                    if !useLocalGemma {
+                        consecutivePlannerFailures = 0
+                        plannerFailureServer = nil
+                        plannerCooldownUntil = nil
+                    }
                     runtime.onQwenActivity?(nil)
                 } catch is CancellationError {
                     runtime.onQwenActivity?(nil)
                     throw CancellationError()
                 } catch {
                     runtime.onQwenActivity?(nil)
+                    if !useLocalGemma {
+                        if plannerFailureServer == server {
+                            consecutivePlannerFailures += 1
+                        } else {
+                            plannerFailureServer = server
+                            consecutivePlannerFailures = 1
+                        }
+                        if consecutivePlannerFailures >= plannerFailureThreshold {
+                            plannerCooldownUntil = ContinuousClock.now + .seconds(plannerCooldownSeconds)
+                        }
+                    }
                     CCTrace.event("agent.unavailable", ["step": step, "server": useLocalGemma ? 0 : server.number])
                     mutateTask(id: currentTaskID) {
                         $0.status = "failed"
@@ -3848,7 +3973,7 @@ final class VoiceAgentLoop {
                    step < stepLimit {
                     let opaqueOrPartial = snapshot.environment.readability != "readable" || snapshot.environment.embeddedSurface
                     let missingClaim = Self.looksLikeMissingTargetClaim(answer)
-                    if opaqueOrPartial, visionCalls == 1, lastVisionRegion == "full", !lastVisionFound,
+                    if opaqueOrPartial, visionCalls == 1, lastVisionRegion == "window:full", !lastVisionFound,
                        let note = try await runVisualLook(query: text, region: "left", step: step),
                        !note.contains("unavailable or blocked") {
                         CCTrace.event("agent.auto_vision_zoom", ["step": step])
@@ -3898,6 +4023,12 @@ final class VoiceAgentLoop {
                     }
                     continue
                 }
+                let finalAnswer: String
+                if let miss = missingDiskSaveName {
+                    finalAnswer = "The dialog closed, but I could not verify “\(miss)” on disk. Please check whether the file was saved."
+                } else {
+                    finalAnswer = answer
+                }
                 mutateTask(id: currentTaskID) {
                     let lastStepStatus = $0.steps.last?.status
                     let hadUnresolvedFailure = (lastStepStatus == .contradicted || lastStepStatus == .failed)
@@ -3909,7 +4040,7 @@ final class VoiceAgentLoop {
                         let pendingDesc: String = {
                             if let miss = missingDiskSaveName { return "File not verified on disk: \(miss)" }
                             if !unverifiedItems.isEmpty { return "Unverified goal: " + unverifiedItems.map(\.description).joined(separator: "; ") }
-                            return answer
+                            return finalAnswer
                         }()
                         $0.pending = String(pendingDesc.prefix(160))
                     } else {
@@ -3917,17 +4048,17 @@ final class VoiceAgentLoop {
                         $0.pending = nil
                     }
                     $0.app = snapshot.frontApp
-                    $0.summary = String(answer.prefix(160))
+                    $0.summary = String(finalAnswer.prefix(160))
                 }
-                recordMemory(goal: text, app: snapshot.frontApp, outcome: answer)
-                return .replied(answer)
+                recordMemory(goal: text, app: snapshot.frontApp, outcome: finalAnswer)
+                return .replied(finalAnswer)
             case .askUser(let question):
                 if !didExecuteAction,
                    !VoiceCommand.isQuestion(text),
                    step < stepLimit {
                     let opaqueOrPartial = snapshot.environment.readability != "readable" || snapshot.environment.embeddedSurface
                     let missingClaim = Self.looksLikeMissingTargetClaim(question)
-                    if opaqueOrPartial, visionCalls == 1, lastVisionRegion == "full", !lastVisionFound,
+                    if opaqueOrPartial, visionCalls == 1, lastVisionRegion == "window:full", !lastVisionFound,
                        let note = try await runVisualLook(query: text, region: "left", step: step),
                        !note.contains("unavailable or blocked") {
                         CCTrace.event("agent.auto_vision_zoom", ["step": step])
@@ -4007,22 +4138,61 @@ final class VoiceAgentLoop {
                 didReadScreen = true
                 CCTrace.event("agent.read_screen", ["step": step, "reads": ocrReadsOnSurface, "items": lastOCR.count, "changed": changed ? 1 : 0])
                 mutateTask(id: currentTaskID) {
-                    $0.steps.append(.init(step: step, tool: "read_screen", status: .verified, detail: isReread ? "Re-read \(lastOCR.count) visible labels" : "Read \(lastOCR.count) visible labels"))
-                    if enableGoalChecklist,
+                    $0.steps.append(.init(step: step, tool: "read_screen", status: lastOCR.isEmpty ? .observed : .verified, detail: isReread ? "Re-read \(lastOCR.count) visible labels" : "Read \(lastOCR.count) visible labels"))
+                    if enableGoalChecklist, !lastOCR.isEmpty,
                        let idx = $0.checklist.firstIndex(where: { $0.status == "pending" && $0.expect == .screenInspected }) {
                         $0.checklist[idx].status = "verified"
                         $0.checklist[idx].evidence = "Read \(lastOCR.count) screen items"
                     }
                 }
+                let desktopHint = ((snapshot.environment.desktopExposedPct ?? 0) > 0 && (!changed || lastOCR.isEmpty))
+                    ? " If the target is on the exposed desktop outside this window, call read_screen with scope:\"desktop\"."
+                    : ""
                 if isReread {
-                    receipts.append("Re-read screen (\(lastOCR.count) visible text items; \(changed ? "screen text updated" : "no visible text change")).")
+                    receipts.append("Re-read screen (\(lastOCR.count) visible text items; \(changed ? "screen text updated" : "no visible text change")).\(desktopHint)")
                 } else {
-                    receipts.append("Read \(lastOCR.count) visible text items from screen.")
+                    receipts.append("Read \(lastOCR.count) visible text items from screen.\(desktopHint)")
                 }
                 continue
-            case .lookAtScreen(let query, let region, let mode):
+            case .readDesktop:
                 if rankedControlsThisStep { expandControlsOnSurface = true }
-                guard let note = try await runVisualLook(query: query, region: region, mode: mode, step: step) else {
+                guard desktopOCRReadsOnSurface < 2 else {
+                    let fallback = "I checked the exposed desktop again and couldn’t find that target."
+                    let msg = receipts.isEmpty ? fallback : receipts.joined(separator: " → ")
+                    mutateTask(id: currentTaskID) {
+                        $0.status = "failed"
+                        $0.pending = "Target not found on exposed desktop"
+                        $0.summary = String(msg.prefix(160))
+                    }
+                    recordMemory(user: text, summary: msg)
+                    return .replied(msg)
+                }
+                runtime.onProgress(call.progressLabel)
+                let freshDesktopOCR = await runtime.readDesktopScreen?(ocrQueryContext) ?? []
+                desktopOCRReadsOnSurface += 1
+                didReadScreen = true
+                if !freshDesktopOCR.isEmpty {
+                    lastOCR = freshDesktopOCR
+                    lastOCRSignature = ocrSignature(freshDesktopOCR)
+                }
+                CCTrace.event("agent.read_desktop", ["step": step, "reads": desktopOCRReadsOnSurface, "items": freshDesktopOCR.count])
+                mutateTask(id: currentTaskID) {
+                    $0.steps.append(.init(step: step, tool: "read_screen(desktop)", status: freshDesktopOCR.isEmpty ? .observed : .verified, detail: "Read \(freshDesktopOCR.count) visible desktop labels"))
+                    if enableGoalChecklist, !freshDesktopOCR.isEmpty,
+                       let idx = $0.checklist.firstIndex(where: { $0.status == "pending" && $0.expect == .screenInspected }) {
+                        $0.checklist[idx].status = "verified"
+                        $0.checklist[idx].evidence = "Read \(freshDesktopOCR.count) exposed desktop items"
+                    }
+                }
+                if freshDesktopOCR.isEmpty {
+                    receipts.append("No readable text found on exposed desktop outside windows (windows may cover that area).")
+                } else {
+                    receipts.append("Read \(freshDesktopOCR.count) visible text items from exposed desktop outside windows.")
+                }
+                continue
+            case .lookAtScreen(let query, let region, let mode, let scope):
+                if rankedControlsThisStep { expandControlsOnSurface = true }
+                guard let note = try await runVisualLook(query: query, region: region, mode: mode, scope: scope, step: step) else {
                     let msg = receipts.isEmpty ? "I looked at the screen and couldn’t find that target." : receipts.joined(separator: " → ")
                     mutateTask(id: currentTaskID) {
                         $0.status = "failed"
@@ -4034,8 +4204,8 @@ final class VoiceAgentLoop {
                 }
                 mutateTask(id: currentTaskID) {
                     let status: StepRecord.Status = lastVisionFound ? .verified : .contradicted
-                    $0.steps.append(.init(step: step, tool: call.safeHistoryLabel, status: status, detail: lastVisionFound ? "Located visual target" : "Target not visible in \(region)"))
-                    if enableGoalChecklist,
+                    $0.steps.append(.init(step: step, tool: call.safeHistoryLabel, status: status, detail: lastVisionFound ? "Located visual target" : "Target not visible in \(scope)/\(region)"))
+                    if enableGoalChecklist, (lastVisionFound || mode == "describe"),
                        let idx = $0.checklist.firstIndex(where: { $0.status == "pending" && $0.expect == .screenInspected }) {
                         $0.checklist[idx].status = "verified"
                         $0.checklist[idx].evidence = "Visual inspection complete"
@@ -4418,6 +4588,7 @@ final class VoiceAgentLoop {
                     lastOCR = []
                     didReadScreen = false
                     ocrReadsOnSurface = 0
+                    desktopOCRReadsOnSurface = 0
                     lastOCRSignature = ""
                     unchangedConsecutiveOCRReads = 0
                     consecutiveVisionWithoutAction = 0

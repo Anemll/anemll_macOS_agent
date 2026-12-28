@@ -1281,6 +1281,60 @@ enum DisplayReading {
         return output
     }
 
+    /// Privacy-safe OCR over strictly EXPOSED desktop regions (outside every visible window,
+    /// overlay, password manager, and AnemllAgentHost panel). Uses Apple Vision `.accurate` OCR
+    /// on exposed desktop strips so small/two-line desktop icon labels are recovered reliably.
+    /// Returns screen-global coordinates `(x, y)` inside `displayBounds` and `exposedPct` coverage.
+    static func visibleDesktopLines(accurate: Bool = true) async throws -> (lines: [ScreenAndInput.OCRResult], displayBounds: CGRect, exposedPct: Int) {
+        guard CGPreflightScreenCaptureAccess() else {
+            throw VoiceFailure("Screen Recording permission is required.")
+        }
+        let mainID = CGMainDisplayID()
+        let bounds = CGDisplayBounds(mainID)
+        guard !bounds.isEmpty else { return ([], .zero, 0) }
+        let view = AgentPointer.desktopExposure(displayBounds: bounds)
+        guard !view.regions.isEmpty else { return ([], bounds, 0) }
+        let totalArea = max(1.0, bounds.width * bounds.height)
+        let exposedArea = view.regions.reduce(0.0) { $0 + ($1.width * $1.height) }
+        let exposedPct = Int(((exposedArea / totalArea) * 100.0).rounded())
+
+        let capture = try await ScreenCaptureBackend.frameSource(for: .display(mainID))
+        let image = try await capture()
+        try Task.checkCancellation()
+        guard bounds == CGDisplayBounds(mainID) else { return ([], bounds, exposedPct) }
+        let scaleX = CGFloat(image.width) / bounds.width
+        let scaleY = CGFloat(image.height) / bounds.height
+
+        var output = [ScreenAndInput.OCRResult]()
+        // OCR each non-trivial exposed desktop region independently so windows are NEVER included in pixels!
+        let meaningfulRegions = view.regions
+            .filter { $0.width >= 40 && $0.height >= 24 }
+            .sorted { ($0.width * $0.height) > ($1.width * $1.height) }
+            .prefix(8)
+        for region in meaningfulRegions {
+            let cropRect = region
+                .offsetBy(dx: -bounds.minX, dy: -bounds.minY)
+                .applying(CGAffineTransform(scaleX: scaleX, y: scaleY))
+            guard let crop = image.cropping(to: cropRect) else { continue }
+            let frame = CaptureImage(crop, maxDimension: 2200, mode: .scale, ocrOnly: true)
+            let recognized = try ScreenAndInput.performOCR(on: frame.image, reportingSize: region.size, accurate: accurate)
+            for line in recognized where safeLine(line.text) {
+                let gx = Int((region.minX + CGFloat(line.x)).rounded())
+                let gy = Int((region.minY + CGFloat(line.y)).rounded())
+                output.append(.init(text: line.text, x: gx, y: gy, w: line.w, h: line.h, confidence: line.confidence))
+            }
+        }
+        // Recheck desktop exposure after OCR so transient windows appearing mid-scan drop cleanly.
+        let after = AgentPointer.desktopExposure(displayBounds: bounds)
+        if after != view {
+            output = output.filter { line in
+                let box = CGRect(x: CGFloat(line.x), y: CGFloat(line.y), width: CGFloat(line.w), height: CGFloat(line.h))
+                return after.contains(box)
+            }
+        }
+        return (output, bounds, exposedPct)
+    }
+
     private static func safeLine(_ value:String) -> Bool {
         value.count >= 2 && VoiceCommand.usableText(value) &&
         value.range(of:#"(?i)(password|passphrase|bearer|token|secret|api.?key|credential|verification code|\b\d{5,}\b|[a-z0-9_-]{24,}|://|@)"#,options:.regularExpression) == nil

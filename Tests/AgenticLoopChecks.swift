@@ -2784,8 +2784,183 @@ struct AgenticLoopChecks {
             let summaryStr = pdfLoop.tasks.last?.artifactSummary ?? ""
             precondition(!summaryStr.contains("/var/") && !summaryStr.contains("/Users/") && !summaryStr.contains("/private/"),
                          "artifactSummary must not leak absolute filesystem paths into planner prompts: \(summaryStr)")
+
+            // 8j. Pass-3 Desktop Scope, Strict Visual Target Evidence, Full Utterance Retry & Circuit Breaker:
+            //   1. Tool parsing for desktop scope (`read_screen(scope:"desktop")`, `read_desktop`,
+            //      `look_at_screen(region:"right", scope:"desktop")`).
+            precondition(AgentToolCall.parse(raw: #"{"tool":"read_screen","scope":"desktop"}"#) == .readDesktop,
+                         "read_screen with scope:desktop must parse to .readDesktop")
+            precondition(AgentToolCall.parse(raw: #"{"tool":"read_screen","scope":"display"}"#) == .readDesktop,
+                         "read_screen with scope:display must parse to .readDesktop")
+            precondition(AgentToolCall.parse(raw: #"{"tool":"read_desktop"}"#) == .readDesktop,
+                         "read_desktop alias must parse to .readDesktop")
+            precondition(AgentToolCall.parse(raw: #"{"tool":"look_at_screen","query":"PSE bill","region":"right","scope":"desktop"}"#)
+                         == .lookAtScreen(query: "PSE bill", region: "right", mode: "locate", scope: "desktop"),
+                         "look_at_screen must preserve region:right and scope:desktop")
+
+            //   2. Strict visual target evidence: returning an unrelated label ("Organized" for "PSE bill",
+            //      or "Print" for "PDF dropdown menu") MUST NOT mint a clickable anchor_id and MUST mark
+            //      the step contradicted, whereas a matching desktop label DOES mint a "desktop visual" anchor!
+            let visLoop = VoiceAgentLoop()
+            var visTurn = 0
+            var seenDesktopVisionCapture = false
+            var seenUnrelatedRejection = false
+            var seenDesktopAnchorPos = false
+            visLoop.transport = { _, body in
+                visTurn += 1
+                let bodyStr = String(data: body, encoding: .utf8) ?? ""
+                if bodyStr.contains("saw unrelated label") && bodyStr.contains("Organized") {
+                    seenUnrelatedRejection = true
+                }
+                if bodyStr.contains("desktop visual right") {
+                    seenDesktopAnchorPos = true
+                }
+                switch visTurn {
+                case 1:
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"look_at_screen\",\"query\":\"PSE bill\",\"region\":\"right\",\"scope\":\"window\",\"done\":false}"}}]}"#.utf8)
+                case 2:
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"look_at_screen\",\"query\":\"PSE bill\",\"region\":\"right\",\"scope\":\"desktop\",\"done\":false}"}}]}"#.utf8)
+                default:
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"reply\",\"message\":\"Found PSE electric bill on desktop.\"}"}}]}"#.utf8)
+                }
+            }
+            var visionCallIndex = 0
+            visLoop.localVision = { _, _, _ in
+                visionCallIndex += 1
+                if visionCallIndex == 1 {
+                    // Hallucinated unrelated Finder folder instead of PSE bill!
+                    return AgentVisualFinding(found: true, label: "Organized", xPct: 55, yPct: 45, reason: "Folder Organized")
+                }
+                return AgentVisualFinding(found: true, label: "PSE electric bill.pdf", xPct: 88, yPct: 42, reason: "PDF icon on right side of desktop")
+            }
+            let visRT = AgentToolRuntime(
+                observe: { _ in
+                    AgentWorldSnapshot(
+                        frontApp: "Finder", appProfile: "native", frontWindow: "Misc",
+                        environment: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: false, desktopExposedPct: 38),
+                        tabs: [], controls: [], runningApps: ["Finder"], installedApps: [],
+                        frontPID: 401, frontWindowID: 4010, sceneRevision: 1
+                    )
+                },
+                readScreen: { _ in [] },
+                captureScreen: { _ in
+                    AgentVisualFrame(jpegData: Data([0xFF, 0xD8]), bounds: CGRect(x: 0, y: 0, width: 1000, height: 800), redactedCount: 0)
+                },
+                captureDesktopScreen: { _ in
+                    seenDesktopVisionCapture = true
+                    return AgentVisualFrame(jpegData: Data([0xFF, 0xD8]), bounds: CGRect(x: 1000, y: 0, width: 1560, height: 1440), redactedCount: 0)
+                },
+                execute: { _, _, _ in "ok" },
+                confirm: { _, _ in true },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            let visOutcome = try await visLoop.run("Find PSE bill on the right side of desktop", server: .m5, runtime: visRT, useLocalGemma: false)
+            precondition(seenUnrelatedRejection, "Unrelated VLM label 'Organized' for 'PSE bill' must be rejected without minting an anchor")
+            precondition(seenDesktopVisionCapture, "look_at_screen(scope:'desktop') must invoke runtime.captureDesktopScreen")
+            precondition(seenDesktopAnchorPos, "Matched desktop visual anchor must carry 'desktop visual' pos tag in next-step OCR snapshot")
+            if case .replied(let msg) = visOutcome {
+                precondition(msg.contains("PSE"), "Expected final reply referencing PSE; got \(msg)")
+            } else { preconditionFailure("Expected replied from visLoop") }
+
+            //   3. `readDesktop` invokes `runtime.readDesktopScreen` and exposes desktop OCR anchors.
+            let deskLoop = VoiceAgentLoop()
+            var deskTurn = 0
+            var desktopOCRInvoked = false
+            var sawDesktopAnchorInPrompt = false
+            deskLoop.transport = { _, body in
+                deskTurn += 1
+                let bodyStr = String(data: body, encoding: .utf8) ?? ""
+                if bodyStr.contains("PSE electric bill.pdf") && bodyStr.contains("desktop") {
+                    sawDesktopAnchorInPrompt = true
+                }
+                if deskTurn == 1 {
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"read_screen\",\"scope\":\"desktop\",\"done\":false}"}}]}"#.utf8)
+                }
+                return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"reply\",\"message\":\"PSE bill is on the desktop.\"}"}}]}"#.utf8)
+            }
+            let deskRT = AgentToolRuntime(
+                observe: { _ in
+                    AgentWorldSnapshot(
+                        frontApp: "Finder", appProfile: "native", frontWindow: "Misc",
+                        environment: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: false, desktopExposedPct: 40),
+                        tabs: [], controls: [], runningApps: ["Finder"], installedApps: [],
+                        frontPID: 402, frontWindowID: 4020, sceneRevision: 1
+                    )
+                },
+                readScreen: { _ in [] },
+                readDesktopScreen: { _ in
+                    desktopOCRInvoked = true
+                    return [.init(id: 501, text: "PSE electric bill.pdf", pos: "desktop right", x: 2404, y: 520)]
+                },
+                execute: { _, _, _ in "ok" },
+                confirm: { _, _ in true },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            _ = try await deskLoop.run("Check desktop for PSE bill", server: .m5, runtime: deskRT, useLocalGemma: false)
+            precondition(desktopOCRInvoked && sawDesktopAnchorInPrompt,
+                         "read_screen(scope:'desktop') must read exposed desktop OCR and pass anchors to planner")
+
+            //   4. Untruncated 150-char utterance preserved on explicit retry (`retryTaskID`).
+            let retryLoop = VoiceAgentLoop()
+            let longCmd = "Find the Puget Sound Energy electric bill PDF on the right side of the desktop and move that exact document into the Misc folder on the left side"
+            precondition(longCmd.count > 120, "Test utterance must exceed old 120-char truncation cap")
+            var retryTurn = 0
+            var sawUntruncatedTailOnRetry = false
+            retryLoop.transport = { _, body in
+                retryTurn += 1
+                let bodyStr = String(data: body, encoding: .utf8) ?? ""
+                if retryTurn == 2 && bodyStr.contains("into the Misc folder on the left side") {
+                    sawUntruncatedTailOnRetry = true
+                }
+                if retryTurn == 1 {
+                    return Data(#"{"choices":[{"message":{"content":"not-json"}}]}"#.utf8)
+                }
+                return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"reply\",\"message\":\"Retried with full instruction.\"}"}}]}"#.utf8)
+            }
+            let retryRT = AgentToolRuntime(
+                observe: { _ in emptySnap },
+                readScreen: { _ in [] },
+                execute: { _, _, _ in "ok" },
+                confirm: { _, _ in true },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            _ = try await retryLoop.run(longCmd, server: .m5, runtime: retryRT, useLocalGemma: false)
+            let failedID = retryLoop.tasks.last?.id
+            precondition(failedID != nil, "Expected failed task to retry")
+            _ = try await retryLoop.run(longCmd, server: .m5, runtime: retryRT, useLocalGemma: false, retryTaskID: failedID)
+            precondition(sawUntruncatedTailOnRetry, "Explicit retry must preserve full untruncated utterance beyond 120 chars")
+
+            //   5. Planner failure circuit breaker: 2 consecutive transport failures enter cooldown so turn 3
+            //      immediately returns `.unavailable` with 0 additional transport calls; `reset()` clears it!
+            let cbLoop = VoiceAgentLoop()
+            var cbTransportCalls = 0
+            cbLoop.transport = { _, _ in
+                cbTransportCalls += 1
+                throw URLError(.timedOut)
+            }
+            let cbRT = AgentToolRuntime(
+                observe: { _ in emptySnap },
+                readScreen: { _ in [] },
+                execute: { _, _, _ in "ok" },
+                confirm: { _, _ in true },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            let cb1 = try await cbLoop.run("Turn 1", server: .m5, runtime: cbRT, useLocalGemma: false)
+            let cb2 = try await cbLoop.run("Turn 2", server: .m5, runtime: cbRT, useLocalGemma: false)
+            let cb3 = try await cbLoop.run("Turn 3", server: .m5, runtime: cbRT, useLocalGemma: false)
+            guard case .unavailable = cb1, case .unavailable = cb2, case .unavailable = cb3 else {
+                preconditionFailure("Expected .unavailable on all 3 circuit-breaker turns")
+            }
+            precondition(cbTransportCalls == 2, "Circuit breaker must short-circuit turn 3 without calling transport; calls=\(cbTransportCalls)")
+            cbLoop.reset()
+            _ = try await cbLoop.run("Turn 4 after reset", server: .m5, runtime: cbRT, useLocalGemma: false)
+            precondition(cbTransportCalls == 3, "reset() must clear planner cooldown; calls=\(cbTransportCalls)")
         }
 
-        print("AgenticLoopChecks: instant layer, guided step-by-step Yes/No mode, imperative-only negation guard (incl. contrastive X-not-Y), rolling 24s audio window, in-player media verification, Installer/ModelManager + slim JeffV4 + SHA-256 + RAM profile, continuous salience-weighted World Model memory, request identity (35B new/continue/retry), question click-block, bare-homepage & multi-clause & residual-goal continuation, 20-step/16-vision iterative video scrub + un-gridded describe Vision + set_slider/drag/click_at + .noText local Vision, browser-aware open_url + press_key count, Jeff v4 hierarchical schema + EmbeddingGemma 2 hybrid semantic shortlist, SecretRedactor pixel masking, configurable URL API + Keychain/payload/fallback checks, focusedContainer verification, resume from verified step, privacy-safe StepRecord history, DeltaSnapshot cleared/coverage/jitter/window diffs, treeFingerprint + outcome-specific verification + Gemma step 5+ full-snapshot compaction + calm-settle + mismatch hooks, offline local Gemma 4 E2B planner fallback + Qwen-outage failover, window transition OCR reset, dynamic read_screen re-observation, Phase 2B balanced-Jeff fast-path (literal/semantic/escalation/confirm), append-only cross-turn KV prefix cache, Workflow-v2 (Qwen race, GoalChecklist, Blocked-State Guard, Artifact Identity, Wait loop, Jeff Sub-Goal Ranker), Qwen activity indicator, post-confirmation continuation, parallel Jeff, Whisper hints, Safari active-tab verify, Order History & Delete safety, look_at_screen Vision + anti-hallucination gate, privacy gate, M5->M6B failover, safety gates, and 22-tool JSON loop passed")
+        print("AgenticLoopChecks: instant layer, guided step-by-step Yes/No mode, imperative-only negation guard (incl. contrastive X-not-Y), rolling 24s audio window, in-player media verification, Installer/ModelManager + slim JeffV4 + SHA-256 + RAM profile, continuous salience-weighted World Model memory, request identity (35B new/continue/retry), question click-block, bare-homepage & multi-clause & residual-goal continuation, 20-step/16-vision iterative video scrub + un-gridded describe Vision + set_slider/drag/click_at + .noText local Vision, browser-aware open_url + press_key count, Jeff v4 hierarchical schema + EmbeddingGemma 2 hybrid semantic shortlist, SecretRedactor pixel masking, configurable URL API + Keychain/payload/fallback checks, focusedContainer verification, resume from verified step, privacy-safe StepRecord history, DeltaSnapshot cleared/coverage/jitter/window diffs, treeFingerprint + outcome-specific verification + Gemma step 5+ full-snapshot compaction + calm-settle + mismatch hooks, offline local Gemma 4 E2B planner fallback + Qwen-outage failover, window transition OCR reset, dynamic read_screen re-observation, Phase 2B balanced-Jeff fast-path (literal/semantic/escalation/confirm), append-only cross-turn KV prefix cache, Workflow-v2 (Qwen race, GoalChecklist, Blocked-State Guard, Artifact Identity, Wait loop, Jeff Sub-Goal Ranker, Desktop Scope + Strict Visual Evidence + Untruncated Retry + Circuit Breaker), Qwen activity indicator, post-confirmation continuation, parallel Jeff, Whisper hints, Safari active-tab verify, Order History & Delete safety, look_at_screen Vision + anti-hallucination gate, privacy gate, M5->M6B failover, safety gates, and 22-tool JSON loop passed")
     }
 }

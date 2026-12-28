@@ -192,6 +192,67 @@ final class AgentPointer {
         }
     }
 
+    /// True when a higher window in the front-to-back stack is a transient elevated child surface
+    /// belonging to `target`'s own interaction scope — such as a same-app `NSMenu` popup
+    /// (`kCGPopUpMenuWindowLevel` = 101, e.g. Print sheet's `PDF ▾` menu), popover, or elevated sheet,
+    /// OR a macOS system AppKit/Print XPC sheet helper (`com.apple.appkit.xpc.*` / `com.apple.print.*`)
+    /// intersecting `target`.
+    /// Peer normal windows of the same app (`coverLayer <= targetLayer`) and ALL foreign app windows
+    /// (including password managers and AnemllAgentHost's own panels) STILL occlude `target` strictly.
+    static func isOwnedTransientOverlay(
+        coverPID: pid_t,
+        coverLayer: Int,
+        coverBounds: CGRect,
+        coverBundleID: String?,
+        targetPID: pid_t,
+        targetLayer: Int,
+        targetBounds: CGRect
+    ) -> Bool {
+        if coverPID == targetPID && coverLayer > targetLayer {
+            return true
+        }
+        if let bid = coverBundleID?.lowercased(),
+           (bid.hasPrefix("com.apple.appkit.xpc.") || bid.hasPrefix("com.apple.print.")),
+           coverBounds.intersects(targetBounds) {
+            return true
+        }
+        return false
+    }
+
+    /// True when `point` sits on the topmost visible surface and that surface is an elevated
+    /// transient overlay belonging to `pid` (e.g. an open `NSMenu` popup at layer 101 hanging
+    /// below a Print sheet, or an intersecting AppKit/Print XPC sheet). Returns `false` if ANY
+    /// foreign window or panel covers `point` in front of the overlay.
+    static func isPointInOwnedTransientOverlay(pid: pid_t, point: CGPoint, parentBounds: CGRect) -> Bool {
+        let stack = surfaces()
+        for win in stack {
+            guard win.bounds.contains(point) else { continue }
+            let bid = (win.pid == pid) ? nil : NSRunningApplication(processIdentifier: win.pid)?.bundleIdentifier
+            return isOwnedTransientOverlay(
+                coverPID: win.pid,
+                coverLayer: win.layer,
+                coverBounds: win.bounds,
+                coverBundleID: bid,
+                targetPID: pid,
+                targetLayer: 0,
+                targetBounds: parentBounds
+            )
+        }
+        return false
+    }
+
+    /// Strictly exposed desktop regions on `displayBounds` (subtracting EVERY visible window,
+    /// overlay, password manager, and AnemllAgentHost panel on that display). Never reads behind
+    /// any window. Used for explicit `scope:"desktop"` perception and bare-desktop inspection
+    /// when zero standard windows exist.
+    static func desktopExposure(displayBounds: CGRect) -> DesktopExposure {
+        let stack = surfaces()
+        let above = stack.compactMap { win -> CGRect? in
+            win.bounds.intersects(displayBounds) ? win.bounds : nil
+        }
+        return DesktopExposure(bounds: displayBounds, displays: [displayBounds], above: above)
+    }
+
     /// Bind the same front-to-back stack used by the blue pointer, once
     /// per scan. Missing or ambiguous surfaces have no visible controls.
     static func exposure(pid:pid_t, bounds:CGRect, id:CGWindowID? = nil) -> DesktopExposure? {
@@ -203,8 +264,24 @@ final class AgentPointer {
         guard matches.count == 1, let index = matches.first else { return nil }
         var displays = [CGDirectDisplayID](repeating:0,count:32), count:UInt32 = 0
         guard CGGetActiveDisplayList(32,&displays,&count) == .success, count > 0 else { return nil }
-        return DesktopExposure(bounds:stack[index].bounds,displays:displays.prefix(Int(count)).map(CGDisplayBounds),
-            above:stack.prefix(index).map(\.bounds))
+        let target = stack[index]
+        let above: [CGRect] = stack.prefix(index).compactMap { cover in
+            let coverBid = (cover.pid == target.pid) ? nil : NSRunningApplication(processIdentifier: cover.pid)?.bundleIdentifier
+            if isOwnedTransientOverlay(
+                coverPID: cover.pid,
+                coverLayer: cover.layer,
+                coverBounds: cover.bounds,
+                coverBundleID: coverBid,
+                targetPID: target.pid,
+                targetLayer: target.layer,
+                targetBounds: target.bounds
+            ) {
+                return nil
+            }
+            return cover.bounds
+        }
+        return DesktopExposure(bounds:target.bounds,displays:displays.prefix(Int(count)).map(CGDisplayBounds),
+            above:above)
     }
 
     static func feedback(for position: Position) -> Feedback? {
@@ -1658,7 +1735,7 @@ extension AgentPointer {
         let window = includeTitle && exposure(pid: pid, bounds: bounds)?.state == .visible
             ? attribute(root, kAXTitleAttribute) as? String ?? "" : ""
         guard try focusedIdentity(pid: pid) == focus else { throw Failure.windowNotFound }
-        let items: [StructuredControl] = snapshot.controls.compactMap { entry in
+        var items: [StructuredControl] = snapshot.controls.compactMap { entry in
             guard let label = entry["label"] as? String else { return nil }
             let clean = label.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !clean.isEmpty else { return nil }
@@ -1667,6 +1744,61 @@ extension AgentPointer {
             let x = (entry["x"] as? Int) ?? 0
             let y = (entry["y"] as? Int) ?? 0
             return StructuredControl(label: clean, role: role, container: container, x: x, y: y)
+        }
+        // Surface live open transient popup menus (e.g. Print sheet's `PDF ▾` NSMenu) that macOS
+        // attaches to AXApplication OR to a sheet/AXMenuButton/AXPopUpButton, even when the popup
+        // menu extends below `bounds.maxY`! Each item is still strictly verified uncovered.
+        var openMenus = [AXUIElement]()
+        if let appChildren = attribute(app, kAXChildrenAttribute) as? [AXUIElement] {
+            for child in appChildren.prefix(16) {
+                if (attribute(child, kAXRoleAttribute) as? String) == kAXMenuRole {
+                    openMenus.append(child)
+                }
+            }
+        }
+        // Bounded shallow walk inside `root` for an active popup AXMenu attached to a sheet or button.
+        let menuSearchStart = ContinuousClock.now
+        var menuQueue: [AXUIElement] = [root]
+        var mqIdx = 0
+        while mqIdx < menuQueue.count && mqIdx < 160 && menuSearchStart.duration(to: .now) < .milliseconds(35) {
+            let el = menuQueue[mqIdx]; mqIdx += 1
+            let elRole = attribute(el, kAXRoleAttribute) as? String ?? ""
+            if elRole == kAXMenuRole {
+                openMenus.append(el)
+                continue
+            }
+            if elRole == kAXTextFieldRole || elRole == kAXTextAreaRole || elRole == "AXWebArea" { continue }
+            if let kids = attribute(el, kAXChildrenAttribute) as? [AXUIElement] {
+                for k in kids {
+                    if menuQueue.count >= 160 { break }
+                    menuQueue.append(k)
+                }
+            }
+        }
+        if !openMenus.isEmpty {
+            let parentExposure = exposure(pid: pid, bounds: bounds)
+            var seenMenuLabels = Set(items.filter { $0.container == "menu" }.map { "\($0.label)@\($0.x),\($0.y)" })
+            for menu in openMenus.prefix(8) {
+                if let menuChildren = attribute(menu, kAXChildrenAttribute) as? [AXUIElement] {
+                    for mi in menuChildren.prefix(32) {
+                        let mRole = attribute(mi, kAXRoleAttribute) as? String ?? ""
+                        guard mRole == kAXMenuItemRole else { continue }
+                        if attribute(mi, kAXEnabledAttribute) as? Bool == false { continue }
+                        let title = ((attribute(mi, kAXTitleAttribute) as? String) ?? "")
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !title.isEmpty, let f = try? frame(of: mi), !f.isEmpty else { continue }
+                        let center = CGPoint(x: f.midX, y: f.midY)
+                        let uncovered = (parentExposure?.contains(f) == true)
+                            || isPointInOwnedTransientOverlay(pid: pid, point: center, parentBounds: bounds)
+                        guard uncovered else { continue }
+                        let cx = Int(center.x.rounded()), cy = Int(center.y.rounded())
+                        let key = "\(title)@\(cx),\(cy)"
+                        if seenMenuLabels.insert(key).inserted {
+                            items.append(StructuredControl(label: title, role: mRole, container: "menu", x: cx, y: cy))
+                        }
+                    }
+                }
+            }
         }
         return (focus, items, window, bounds, snapshot.reasons)
     }

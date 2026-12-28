@@ -9,6 +9,7 @@ struct ControlChecks {
         try scaledCoordinatesRoundTrip()
         try windowFeedbackStaysExposed()
         try recordingSurfaces()
+        try ownedTransientOverlaysDoNotOccludeParent()
         try invalidInputStopsBeforePosting()
         try parsesCompleteHTTPRequest()
         try await authorizesBackgroundNavigation()
@@ -144,6 +145,39 @@ struct ControlChecks {
         try check(abs(returned.x - pixel.x) < 0.0001 && abs(returned.y - pixel.y) < 0.0001,
                   "Screen and image coordinates must round-trip.")
         try check(!geometry.contains(pixel: CGPoint(x: 3, y: 0)), "An image's right edge is outside its pixels.")
+    }
+
+    private static func ownedTransientOverlaysDoNotOccludeParent() throws {
+        let winBounds = CGRect(x: 0, y: 29, width: 1200, height: 760)
+        let popupBounds = CGRect(x: 180, y: 420, width: 220, height: 180)
+        // Same-PID elevated popup menu (NSMenu layer=101, e.g. Print sheet PDF menu) must NOT occlude parent!
+        try check(AgentPointer.isOwnedTransientOverlay(
+            coverPID: 500, coverLayer: 101, coverBounds: popupBounds, coverBundleID: nil,
+            targetPID: 500, targetLayer: 0, targetBounds: winBounds
+        ), "Same-app elevated popup menu must remain exposed for OCR, Vision, and clicks.")
+        // System AppKit/Print XPC sheet intersecting parent must NOT occlude parent!
+        try check(AgentPointer.isOwnedTransientOverlay(
+            coverPID: 501, coverLayer: 0, coverBounds: popupBounds, coverBundleID: "com.apple.appkit.xpc.openAndSavePanelService",
+            targetPID: 500, targetLayer: 0, targetBounds: winBounds
+        ), "System Open/Save XPC sheet intersecting parent must remain exposed.")
+        try check(AgentPointer.isOwnedTransientOverlay(
+            coverPID: 502, coverLayer: 101, coverBounds: popupBounds, coverBundleID: "com.apple.print.PrintUITool",
+            targetPID: 500, targetLayer: 0, targetBounds: winBounds
+        ), "System Print XPC menu intersecting parent must remain exposed.")
+        // Peer normal window (layer=0) of the SAME app MUST STILL occlude!
+        try check(!AgentPointer.isOwnedTransientOverlay(
+            coverPID: 500, coverLayer: 0, coverBounds: popupBounds, coverBundleID: nil,
+            targetPID: 500, targetLayer: 0, targetBounds: winBounds
+        ), "Same-app peer layer-0 window must still occlude covered areas.")
+        // Foreign app window (e.g. password manager or AnemllAgentHost panel) MUST STILL occlude at ANY layer!
+        try check(!AgentPointer.isOwnedTransientOverlay(
+            coverPID: 600, coverLayer: 101, coverBounds: popupBounds, coverBundleID: "com.1password.1password",
+            targetPID: 500, targetLayer: 0, targetBounds: winBounds
+        ), "Foreign app elevated window must still occlude target.")
+        try check(!AgentPointer.isOwnedTransientOverlay(
+            coverPID: 601, coverLayer: 3, coverBounds: popupBounds, coverBundleID: "com.anemll.agenthost",
+            targetPID: 500, targetLayer: 0, targetBounds: winBounds
+        ), "Own floating panel must still occlude target so clicks never pass through UI.")
     }
 
     private static func invalidInputStopsBeforePosting() throws {
