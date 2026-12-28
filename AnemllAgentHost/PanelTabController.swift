@@ -2837,16 +2837,66 @@ final class PanelTabController {
 
                 let src = try resolveEndpoint(anchorID: fromAnchorID, controlID: fromControlID, pctX: fx, pctY: fy, roleName: "source")
                 let dst = try resolveEndpoint(anchorID: toAnchorID, controlID: toControlID, pctX: tx, pctY: ty, roleName: "destination")
-                guard hypot(src.point.x - dst.point.x, src.point.y - dst.point.y) >= 10.0 else {
+                // Generic AX icon-container refinement: when dragging onto an OCR caption (e.g. a folder
+                // name sitting below its folder icon in icon view or on the desktop), inspect the enclosing
+                // AX icon container at that point and target the icon graphic center if it's a compact icon/cell.
+                let refinedEnd: CGPoint = {
+                    guard toAnchorID != nil, AXIsProcessTrusted() else { return dst.point }
+                    let sys = AXUIElementCreateSystemWide()
+                    AXUIElementSetMessagingTimeout(sys, 0.08)
+                    var hitEl: AXUIElement?
+                    guard AXUIElementCopyElementAtPosition(sys, Float(dst.point.x), Float(dst.point.y), &hitEl) == .success,
+                          let el = hitEl else { return dst.point }
+                    func axFrame(_ e: AXUIElement) -> CGRect? {
+                        var posVal: CFTypeRef?, sizeVal: CFTypeRef?
+                        guard AXUIElementCopyAttributeValue(e, kAXPositionAttribute as CFString, &posVal) == .success,
+                              AXUIElementCopyAttributeValue(e, kAXSizeAttribute as CFString, &sizeVal) == .success,
+                              let pv = posVal, CFGetTypeID(pv) == AXValueGetTypeID(),
+                              let sv = sizeVal, CFGetTypeID(sv) == AXValueGetTypeID() else { return nil }
+                        var p = CGPoint.zero, s = CGSize.zero
+                        guard AXValueGetValue(pv as! AXValue, .cgPoint, &p),
+                              AXValueGetValue(sv as! AXValue, .cgSize, &s),
+                              s.width > 0, s.height > 0 else { return nil }
+                        return CGRect(origin: p, size: s)
+                    }
+                    var roleVal: CFTypeRef?
+                    let hitRole = (AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &roleVal) == .success ? roleVal as? String : nil) ?? ""
+                    // If OCR landed on the text caption below an icon, inspect its immediate parent icon container.
+                    var candidateEl = el
+                    if hitRole == kAXStaticTextRole || hitRole == kAXTextFieldRole {
+                        var parVal: CFTypeRef?
+                        if AXUIElementCopyAttributeValue(el, kAXParentAttribute as CFString, &parVal) == .success,
+                           let par = parVal, CFGetTypeID(par) == AXUIElementGetTypeID() {
+                            candidateEl = (par as! AXUIElement)
+                        }
+                    }
+                    if let f = axFrame(candidateEl),
+                       f.width >= 32 && f.width <= 180 && f.height >= 44 && f.height <= 160 {
+                        // Upper-middle of a compact icon+label container lands squarely on the icon graphic!
+                        let iconCenter = CGPoint(x: f.midX, y: f.minY + f.height * 0.38)
+                        let icRect = CGRect(x: iconCenter.x - 1, y: iconCenter.y - 1, width: 2, height: 2)
+                        if dst.onDesktop {
+                            if deskExp.contains(icRect) { return iconCenter }
+                        } else if let win, win.bounds.contains(iconCenter), winExp?.contains(icRect) == true {
+                            return iconCenter
+                        }
+                    }
+                    return dst.point
+                }()
+                guard hypot(src.point.x - refinedEnd.x, src.point.y - refinedEnd.y) >= 10.0 else {
                     throw VoiceFailure("Refused zero-length drag from “\(src.label)” to “\(dst.label)” (same screen location).")
                 }
                 if let win, !src.onDesktop {
                     self.cursorOverlay?.indicateAction(to: .screen(src.point, surface: .init(id: win.id, pid: pid)), activity: .move)
                 }
                 try? await Task.sleep(for: .milliseconds(120))
-                let ok = ScreenAndInput.drag(from: src.point, to: dst.point)
+                let dragStart = src.point
+                let dragEnd = refinedEnd
+                let ok = await Task.detached(priority: .userInitiated) {
+                    ScreenAndInput.drag(from: dragStart, to: dragEnd, steps: 24, hoverMs: 340)
+                }.value
                 if let win, !dst.onDesktop {
-                    self.cursorOverlay?.indicateAction(to: .screen(dst.point, surface: .init(id: win.id, pid: pid)), activity: .press)
+                    self.cursorOverlay?.indicateAction(to: .screen(refinedEnd, surface: .init(id: win.id, pid: pid)), activity: .press)
                 }
                 guard ok else { throw VoiceFailure("Couldn’t drag “\(src.label)” to “\(dst.label)”.") }
                 if let win { self.world.invalidateWindow(pid: pid, windowID: win.id) }

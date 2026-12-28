@@ -229,9 +229,10 @@ enum ScreenAndInput {
         return true
     }
 
-    /// Smooth Quartz left-button drag from `start` to `end` (sliders, video scrubbers,
-    /// scroll thumbs, split dividers).
-    static func drag(from start: CGPoint, to end: CGPoint, steps: Int = 12) -> Bool {
+    /// Smooth Quartz left-button drag from `start` to `end` with proper macOS drag-session
+    /// initiation and target-acquisition hover dwell before release so Finder folders,
+    /// sidebar destinations, sliders, and split dividers reliably acquire and highlight the drop target.
+    static func drag(from start: CGPoint, to end: CGPoint, steps: Int = 24, hoverMs: Int = 340) -> Bool {
         guard let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: start, mouseButton: .left),
               let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: start, mouseButton: .left),
               let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: end, mouseButton: .left)
@@ -239,20 +240,64 @@ enum ScreenAndInput {
         down.setIntegerValueField(.mouseEventClickState, value: 1)
         up.setIntegerValueField(.mouseEventClickState, value: 1)
 
+        // 1. Move to source and dwell briefly before pressing down.
         move.post(tap: .cghidEventTap)
-        usleep(12_000)
+        usleep(50_000)
+
+        // 2. Press down and hold so Finder/AppKit selects the source item cleanly.
         down.post(tap: .cghidEventTap)
-        usleep(18_000)
-        let n = max(2, min(30, steps))
+        usleep(90_000)
+
+        // 3. Initial 5 pt drag nudge along the trajectory to cross macOS's drag-session threshold.
+        let dx = end.x - start.x
+        let dy = end.y - start.y
+        let dist = hypot(dx, dy)
+        if dist > 6.0 {
+            let nudge = CGPoint(x: start.x + (dx / dist) * 5.0, y: start.y + (dy / dist) * 5.0)
+            if let nudgeEv = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: nudge, mouseButton: .left) {
+                nudgeEv.post(tap: .cghidEventTap)
+            }
+            usleep(55_000)
+        }
+
+        // 4. Smooth eased glide across the path so macOS tracks the active drag session cleanly.
+        let n = max(4, min(40, steps))
         for i in 1...n {
-            let t = CGFloat(i) / CGFloat(n)
-            let pt = CGPoint(x: start.x + (end.x - start.x) * t, y: start.y + (end.y - start.y) * t)
+            let linear = CGFloat(i) / CGFloat(n)
+            // Smoothstep ease-in-out slows gently on approach to the drop target.
+            let t = linear * linear * (3.0 - 2.0 * linear)
+            let pt = CGPoint(x: start.x + dx * t, y: start.y + dy * t)
             if let dragEv = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: pt, mouseButton: .left) {
                 dragEv.post(tap: .cghidEventTap)
             }
-            usleep(12_000)
+            usleep(14_000)
         }
+
+        // 5. Target-acquisition hover dwell at destination: emit periodic leftMouseDragged updates
+        //    with a 1 pt micro-nudge ending squarely on `end` so NSDraggingDestination.draggingUpdated:
+        //    fires and visibly highlights the destination folder/control before release.
+        let clampedHover = max(0, min(1200, hoverMs))
+        if clampedHover > 0 {
+            let hoverTicks = 4
+            let tickUs = UInt32((clampedHover / hoverTicks) * 1000)
+            let offsets: [CGPoint] = [
+                CGPoint(x: 0, y: 0),
+                CGPoint(x: 1, y: 0),
+                CGPoint(x: -1, y: 0),
+                CGPoint(x: 0, y: 0)
+            ]
+            for off in offsets {
+                let hp = CGPoint(x: end.x + off.x, y: end.y + off.y)
+                if let hoverEv = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: hp, mouseButton: .left) {
+                    hoverEv.post(tap: .cghidEventTap)
+                }
+                usleep(tickUs)
+            }
+        }
+
+        // 6. Release cleanly at the acquired target and let macOS settle the drop.
         up.post(tap: .cghidEventTap)
+        usleep(60_000)
         return true
     }
 
