@@ -1044,7 +1044,12 @@ private extension AgentPointer {
               let view = exposure(pid:pid,bounds:bounds,id:windowID), !view.regions.isEmpty else {
             return ([],true,[.notInView])
         }
-        var pending: [(AXUIElement, CGRect, String)] = [(root, bounds, "window")]
+        let rootRole = (attribute(root, kAXRoleAttribute) as? String) ?? ""
+        let rootSubrole = (attribute(root, kAXSubroleAttribute) as? String) ?? ""
+        let rootIsModal = (rootRole == kAXSheetRole || rootRole == "AXDialog"
+            || rootSubrole == "AXDialog" || rootSubrole == "AXSystemDialog"
+            || (attribute(root, "AXModal") as? Bool) == true)
+        var pending: [(AXUIElement, CGRect, String, String)] = [(root, bounds, rootIsModal ? "dialog" : "window", rootIsModal ? "sheet" : "window")]
         var controls: [[String: Any]] = []
         var controlBounds = [CGRect]()
         var index = 0
@@ -1054,7 +1059,7 @@ private extension AgentPointer {
         let budget = Duration.milliseconds(labelsOnly ? 180 : 400)
         while index < pending.count && controls.count < maxControls && started.duration(to: .now) < budget {
             guard isEnabled() else { throw Failure.stopped }
-            let (element, viewport, container) = pending[index]
+            let (element, viewport, container, surfaceOwner) = pending[index]
             index += 1
             AXUIElementSetMessagingTimeout(element,labelsOnly ? 0.08 : 0.5)
             guard let values = try? attributes(element, names),
@@ -1110,7 +1115,7 @@ private extension AgentPointer {
                     }()
                     // Keep enabled controls, plus disabled dialog/sheet buttons (marked enabled=false) so
                     // the host & planner know a button (e.g. Print with No Printer Selected) is disabled!
-                    let keepDisabledContext = !isEnabledVal && (container == "dialog" || container == "sheet") && role == "AXButton"
+                    let keepDisabledContext = !isEnabledVal && (surfaceOwner == "sheet" || container == "dialog" || container == "sheet") && role == "AXButton"
                     if !effectiveTitle.isEmpty, role != "AXHeading", (isEnabledVal || keepDisabledContext) {
                         let kind = values[kAXSubroleAttribute] as? String == "AXTabButton" ? "AXTab" : role
                         controlBounds.append(clickRect)
@@ -1118,12 +1123,23 @@ private extension AgentPointer {
                             "label": effectiveTitle,
                             "role": kind,
                             "container": container,
+                            "owner": surfaceOwner,
                             "x": Int(clickRect.midX.rounded()),
                             "y": Int(clickRect.midY.rounded()),
                             "enabled": isEnabledVal,
                             "ax_identity": AXIdentity(element)
                         ]
                         if !capActions.isEmpty { entry["actions"] = capActions }
+                        // For non-text popup buttons (e.g. Save dialog's `Where:` dropdown), expose the
+                        // currently selected option (never reads text fields/passwords!) so the LLM knows
+                        // the current destination (e.g. `tmp` vs `Downloads`) without guessing!
+                        if role == "AXPopUpButton",
+                           let rawSel = attribute(element, kAXValueAttribute) as? String {
+                            let cleanSel = rawSel.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !cleanSel.isEmpty && cleanSel.count <= 48 && cleanSel.caseInsensitiveCompare(effectiveTitle) != .orderedSame {
+                                entry["selected_value"] = cleanSel
+                            }
+                        }
                         controls.append(entry)
                     }
                 } else {
@@ -1153,6 +1169,12 @@ private extension AgentPointer {
             guard !field, let children = values[kAXChildrenAttribute] as? [AXUIElement] else { continue }
             let clip = role == kAXScrollAreaRole ? (visible ?? viewport) : viewport
             guard !clip.isEmpty else { continue }
+            let childOwner: String
+            switch role {
+            case kAXSheetRole, "AXDialog": childOwner = "sheet"
+            case kAXMenuRole: childOwner = "menu"
+            default: childOwner = surfaceOwner
+            }
             let childContainer: String
             switch role {
             case kAXToolbarRole: childContainer = "toolbar"
@@ -1167,7 +1189,7 @@ private extension AgentPointer {
             }
             for child in children {
                 if pending.count >= maxNodes { reasons.insert(.nodeBudget); break }
-                pending.append((child, clip, childContainer))
+                pending.append((child, clip, childContainer, childOwner))
             }
         }
         if index < pending.count {
@@ -1777,33 +1799,39 @@ extension AgentPointer {
         let label: String
         let role: String
         let container: String
+        let owner: String
         let x: Int
         let y: Int
         let enabled: Bool
         let actions: [String]
         let isDefault: Bool
         let isCancel: Bool
+        let selectedValue: String?
 
         init(
             label: String,
             role: String,
             container: String,
+            owner: String = "window",
             x: Int,
             y: Int,
             enabled: Bool = true,
             actions: [String] = [],
             isDefault: Bool = false,
-            isCancel: Bool = false
+            isCancel: Bool = false,
+            selectedValue: String? = nil
         ) {
             self.label = label
             self.role = role
             self.container = container
+            self.owner = owner
             self.x = x
             self.y = y
             self.enabled = enabled
             self.actions = actions
             self.isDefault = isDefault
             self.isCancel = isCancel
+            self.selectedValue = selectedValue
         }
     }
 
@@ -1842,6 +1870,7 @@ extension AgentPointer {
             guard !clean.isEmpty else { return nil }
             let role = (entry["role"] as? String) ?? "AXControl"
             let container = (entry["container"] as? String) ?? "window"
+            let owner = (entry["owner"] as? String) ?? "window"
             let x = (entry["x"] as? Int) ?? 0
             let y = (entry["y"] as? Int) ?? 0
             let enabled = (entry["enabled"] as? Bool) ?? true
@@ -1849,9 +1878,11 @@ extension AgentPointer {
             let axID = entry["ax_identity"] as? AXIdentity
             let isDefault = (role == "AXDefaultButton") || (axID.map { defaultIDs.contains($0) } ?? false)
             let isCancel = (role == "AXCancelButton") || (axID.map { cancelIDs.contains($0) } ?? false)
+            let selectedValue = entry["selected_value"] as? String
             return StructuredControl(
-                label: clean, role: role, container: container, x: x, y: y,
-                enabled: enabled, actions: actions, isDefault: isDefault, isCancel: isCancel
+                label: clean, role: role, container: container, owner: owner, x: x, y: y,
+                enabled: enabled, actions: actions, isDefault: isDefault, isCancel: isCancel,
+                selectedValue: selectedValue
             )
         }
         // Surface live open transient popup menus (e.g. Print sheet's `PDF ▾` NSMenu) that macOS
@@ -1903,7 +1934,7 @@ extension AgentPointer {
                         let cx = Int(center.x.rounded()), cy = Int(center.y.rounded())
                         let key = "\(title)@\(cx),\(cy)"
                         if seenMenuLabels.insert(key).inserted {
-                            items.append(StructuredControl(label: title, role: mRole, container: "menu", x: cx, y: cy))
+                            items.append(StructuredControl(label: title, role: mRole, container: "menu", owner: "menu", x: cx, y: cy))
                         }
                     }
                 }

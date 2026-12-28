@@ -3201,8 +3201,188 @@ struct AgenticLoopChecks {
             if case .replied(let msg) = delayOut {
                 precondition(msg.contains("remote-mac"), "Expected reply acknowledging remote-mac; got \(msg)")
             } else { preconditionFailure("Expected replied from delayLoop") }
+
+            // 8l. WF5 Surface Owner vs Region, 36-Control Visual Anchor Preservation (6/6),
+            //     Save Destination Prerequisite Guard, Cross-Surface Drag & Prompt-Echo Rejection:
+            //   1. Sheet-owned sidebar row ("Downloads", owner="sheet", container="sidebar list") is ALLOWED
+            //      while parent-window sidebar row ("Downloads", owner="window", container="sidebar list") is BLOCKED!
+            let sheetSidebarSnap = AgentWorldSnapshot(
+                frontApp: "Xcode", appProfile: "native", frontWindow: "Save",
+                environment: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: true, activeSurface: "sheet"),
+                tabs: [],
+                controls: [
+                    .init(id: "c_parent_dl", label: "Downloads", role: "AXCell", container: "sidebar list", owner: "window", x: 100, y: 200),
+                    .init(id: "c_sheet_dl", label: "Downloads", role: "AXCell", container: "sidebar list", owner: "sheet", x: 220, y: 260),
+                    .init(id: "c_where", label: "Where:", role: "AXPopUpButton", container: "dialog", owner: "sheet", selectedValue: "tmp", x: 480, y: 220),
+                    .init(id: "c_save", label: "Save", role: "AXButton", container: "dialog", owner: "sheet", x: 700, y: 650, isDefault: true)
+                ],
+                runningApps: ["Xcode"], installedApps: []
+            )
+            precondition(VoiceAgentLoop.modalScopeViolation(call: .click(target: "Downloads", doubleClick: false, anchorID: nil, controlID: "c_sheet_dl"), snapshot: sheetSidebarSnap) == nil,
+                         "Sheet-owned sidebar Downloads MUST be allowed inside Save dialog")
+            precondition(VoiceAgentLoop.modalScopeViolation(call: .click(target: "Downloads", doubleClick: false, anchorID: nil, controlID: "c_parent_dl"), snapshot: sheetSidebarSnap) != nil,
+                         "Parent-window sidebar Downloads behind active sheet MUST remain blocked")
+
+            //   2. Save destination prerequisite guard: premature Save while Where: == "tmp" is BLOCKED (0 writes),
+            //      then selecting sheet-owned Downloads updates Where: to "Downloads", then Save succeeds!
+            let destLoop = VoiceAgentLoop()
+            var destSelected = "tmp"
+            var destSaveDispatches = 0
+            var destDownloadsDispatches = 0
+            var destTurn = 0
+            destLoop.transport = { _, _ in
+                destTurn += 1
+                switch destTurn {
+                case 1: return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"click\",\"control_id\":\"c_save\",\"done\":true}"}}]}"#.utf8)
+                case 2: return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"click\",\"control_id\":\"c_sheet_dl\",\"done\":false}"}}]}"#.utf8)
+                default: return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"click\",\"control_id\":\"c_save\",\"done\":true}"}}]}"#.utf8)
+                }
+            }
+            var destClosed = false
+            let destRT = AgentToolRuntime(
+                observe: { _ in
+                    AgentWorldSnapshot(
+                        frontApp: "Xcode", appProfile: "native", frontWindow: destClosed ? "README.md" : "Save",
+                        environment: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: !destClosed, activeSurface: destClosed ? nil : "sheet"),
+                        tabs: [],
+                        controls: destClosed ? [] : [
+                            .init(id: "c_sheet_dl", label: "Downloads", role: "AXCell", container: "sidebar list", owner: "sheet", x: 220, y: 260),
+                            .init(id: "c_where", label: "Where:", role: "AXPopUpButton", container: "dialog", owner: "sheet", selectedValue: destSelected, x: 480, y: 220),
+                            .init(id: "c_save", label: "Save", role: "AXButton", container: "dialog", owner: "sheet", x: 700, y: 650, isDefault: true)
+                        ],
+                        runningApps: ["Xcode"], installedApps: [], frontPID: 601, frontWindowID: 6010, sceneRevision: destClosed ? 3 : (destSelected == "Downloads" ? 2 : 1)
+                    )
+                },
+                readScreen: { _ in [] },
+                execute: { call, _, _ in
+                    if case .click(_, _, _, let cid) = call {
+                        if cid == "c_sheet_dl" {
+                            destDownloadsDispatches += 1
+                            destSelected = "Downloads"
+                            return "Clicked Downloads"
+                        }
+                        if cid == "c_save" {
+                            precondition(destSelected == "Downloads", "Premature Save must NEVER execute while Where: is \(destSelected)")
+                            destSaveDispatches += 1
+                            destClosed = true
+                            return "Clicked Save"
+                        }
+                    }
+                    return "ok"
+                },
+                confirm: { _, _ in true },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            _ = try await destLoop.run("Save PDF to Downloads", server: .m5, runtime: destRT, useLocalGemma: false)
+            precondition(destDownloadsDispatches == 1 && destSaveDispatches == 1 && destClosed,
+                         "Destination guard must block premature Save while tmp, allow Downloads, then allow Save; dl=\(destDownloadsDispatches) save=\(destSaveDispatches)")
+
+            //   3. Separate raw observation freshness from prompt projection (6/6 fix):
+            //      At 36 controls (compacted to 28 for Qwen), #901 minted by Vision MUST survive on a stable screen
+            //      and click successfully, while a real 1-control label change MUST invalidate #901!
+            let stable36Loop = VoiceAgentLoop()
+            var stable36Turn = 0
+            var stable36Clicked901 = false
+            stable36Loop.transport = { _, _ in
+                stable36Turn += 1
+                if stable36Turn == 1 {
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"look_at_screen\",\"query\":\"Export\",\"region\":\"full\",\"done\":false}"}}]}"#.utf8)
+                }
+                return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"click\",\"target\":\"Export\",\"anchor_id\":901,\"done\":true}"}}]}"#.utf8)
+            }
+            stable36Loop.localVision = { _, _, _ in
+                AgentVisualFinding(found: true, label: "Export", xPct: 85, yPct: 90, reason: "Export button")
+            }
+            let controls36: [AgentWorldSnapshot.ControlItem] = (1...36).map { i in
+                .init(id: "c\(i)", label: "Option \(i)", role: "AXButton", container: "window", owner: "window", x: 100 + i * 10, y: 200)
+            }
+            let stable36RT = AgentToolRuntime(
+                observe: { _ in
+                    AgentWorldSnapshot(
+                        frontApp: "Preview", appProfile: "native", frontWindow: "Report",
+                        environment: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: false),
+                        tabs: [], controls: controls36, runningApps: ["Preview"], installedApps: [],
+                        frontPID: 602, frontWindowID: 6020, sceneRevision: 1
+                    )
+                },
+                readScreen: { _ in [] },
+                captureScreen: { _ in
+                    AgentVisualFrame(jpegData: Data([0xFF, 0xD8]), width: 1000, height: 800, bounds: CGRect(x: 0, y: 0, width: 1000, height: 800), windowID: 6020, pid: 602, appName: "Preview", redactedCount: 0)
+                },
+                execute: { call, _, _ in
+                    if case .click(_, _, let aid, _) = call, aid == 901 { stable36Clicked901 = true }
+                    return "Clicked Export"
+                },
+                confirm: { _, _ in true },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            _ = try await stable36Loop.run("Click Export", server: .m5, runtime: stable36RT, useLocalGemma: false)
+            precondition(stable36Clicked901, "Visual anchor #901 MUST survive across steps on an unchanged 36-control screen (raw vs prompt snapshot separation)")
+
+            //   4. Cross-surface drag parsing, zero-length drag rejection, separate desktop/window OCR pools,
+            //      and VLM prompt-echo / unverified centered desktop rejection!
+            precondition(AgentToolCall.parse(raw: #"{"tool":"drag","from_anchor_id":501,"to_control_id":"c12"}"#)
+                         == .drag(fromAnchorID: 501, toControlID: "c12"),
+                         "Cross-surface drag from_anchor_id -> to_control_id must parse cleanly")
+            let dragLoop = VoiceAgentLoop()
+            var dragTurn = 0
+            var zeroDragDispatched = false
+            var crossDragDispatched = false
+            var echoRejected = false
+            dragLoop.transport = { body, _ in
+                dragTurn += 1
+                let s = String(data: body, encoding: .utf8) ?? ""
+                if s.contains("saw unrelated label") { echoRejected = true }
+                switch dragTurn {
+                case 1: return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"look_at_screen\",\"query\":\"PSE document\",\"scope\":\"desktop\",\"done\":false}"}}]}"#.utf8)
+                case 2: return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"drag\",\"from_x_pct\":50,\"from_y_pct\":50,\"to_x_pct\":50,\"to_y_pct\":50,\"done\":false}"}}]}"#.utf8)
+                case 3: return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"read_screen\",\"scope\":\"desktop\",\"done\":false}"}}]}"#.utf8)
+                case 4: return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"read_screen\",\"scope\":\"window\",\"done\":false}"}}]}"#.utf8)
+                default: return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"drag\",\"from_anchor_id\":501,\"to_anchor_id\":1,\"done\":true}"}}]}"#.utf8)
+                }
+            }
+            dragLoop.localVision = { _, _, _ in
+                // Prompt-echo + unverified centered desktop hallucination!
+                AgentVisualFinding(found: true, label: "PSE is still on desktop, move it to Organized", xPct: 50.0, yPct: 50.0, reason: "Centered echo")
+            }
+            let dragRT = AgentToolRuntime(
+                observe: { _ in
+                    AgentWorldSnapshot(
+                        frontApp: "Finder", appProfile: "native", frontWindow: "Organized",
+                        environment: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: false, desktopExposedPct: 50),
+                        tabs: [], controls: [], runningApps: ["Finder"], installedApps: [],
+                        frontPID: 603, frontWindowID: 6030, sceneRevision: 1
+                    )
+                },
+                readScreen: { _ in [.init(id: 1, text: "Organized", pos: "center", scope: "window", x: 500, y: 400)] },
+                readDesktopScreen: { _ in [.init(id: 501, text: "PSE bill.pdf", pos: "desktop right", scope: "desktop", x: 2400, y: 500)] },
+                captureDesktopScreen: { _ in
+                    AgentVisualFrame(jpegData: Data([0xFF, 0xD8]), width: 2560, height: 1440, bounds: CGRect(x: 0, y: 0, width: 2560, height: 1440), windowID: 0, pid: 0, appName: "Desktop", redactedCount: 0)
+                },
+                execute: { call, snap, _ in
+                    if case .drag(_, _, _, _, let fa, _, let ta, _) = call {
+                        if fa == nil && ta == nil { zeroDragDispatched = true }
+                        if fa == 501 && ta == 1 {
+                            let hasBoth = (snap.screenText ?? []).contains(where: { $0.id == 501 })
+                                && (snap.screenText ?? []).contains(where: { $0.id == 1 })
+                            precondition(hasBoth, "Cross-surface drag snapshot must retain BOTH desktop (#501) and window (#1) anchor pools")
+                            crossDragDispatched = true
+                        }
+                    }
+                    return "Dragged"
+                },
+                confirm: { _, _ in true },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            _ = try await dragLoop.run("PSE is still on desktop, move it to Organized", server: .m5, runtime: dragRT, useLocalGemma: false)
+            precondition(echoRejected, "VLM prompt-echo / centered desktop hallucination must be rejected")
+            precondition(!zeroDragDispatched, "Zero-length (50%,50%->50%,50%) drag must be blocked before dispatch")
+            precondition(crossDragDispatched, "Cross-surface drag from desktop #501 to window #1 must dispatch with both pools intact")
         }
 
-        print("AgenticLoopChecks: instant layer, guided step-by-step Yes/No mode, imperative-only negation guard (incl. contrastive X-not-Y), rolling 24s audio window, in-player media verification, Installer/ModelManager + slim JeffV4 + SHA-256 + RAM profile, continuous salience-weighted World Model memory, request identity (35B new/continue/retry), question click-block, bare-homepage & multi-clause & residual-goal continuation, 20-step/16-vision iterative video scrub + un-gridded describe Vision + set_slider/drag/click_at + .noText local Vision, browser-aware open_url + press_key count, Jeff v4 hierarchical schema + EmbeddingGemma 2 hybrid semantic shortlist, SecretRedactor pixel masking, configurable URL API + Keychain/payload/fallback checks, focusedContainer verification, resume from verified step, privacy-safe StepRecord history, DeltaSnapshot cleared/coverage/jitter/window diffs, treeFingerprint + outcome-specific verification + Gemma step 5+ full-snapshot compaction + calm-settle + mismatch hooks, offline local Gemma 4 E2B planner fallback + Qwen-outage failover, window transition OCR reset, dynamic read_screen re-observation, Phase 2B balanced-Jeff fast-path (literal/semantic/escalation/confirm), append-only cross-turn KV prefix cache, Workflow-v2 (Qwen race, GoalChecklist, Blocked-State Guard, Artifact Identity, Wait loop, Jeff Sub-Goal Ranker, Active Menu Surface + Split Button + Bound Target Identity + Visual Relevance + Empty Scope Clear + Cycle Guard + Delayed Transition Recheck), Qwen activity indicator, post-confirmation continuation, parallel Jeff, Whisper hints, Safari active-tab verify, Order History & Delete safety, look_at_screen Vision + anti-hallucination gate, privacy gate, M5->M6B failover, safety gates, and 22-tool JSON loop passed")
+        print("AgenticLoopChecks: instant layer, guided step-by-step Yes/No mode, imperative-only negation guard (incl. contrastive X-not-Y), rolling 24s audio window, in-player media verification, Installer/ModelManager + slim JeffV4 + SHA-256 + RAM profile, continuous salience-weighted World Model memory, request identity (35B new/continue/retry), question click-block, bare-homepage & multi-clause & residual-goal continuation, 20-step/16-vision iterative video scrub + un-gridded describe Vision + set_slider/drag/click_at + .noText local Vision, browser-aware open_url + press_key count, Jeff v4 hierarchical schema + EmbeddingGemma 2 hybrid semantic shortlist, SecretRedactor pixel masking, configurable URL API + Keychain/payload/fallback checks, focusedContainer verification, resume from verified step, privacy-safe StepRecord history, DeltaSnapshot cleared/coverage/jitter/window diffs, treeFingerprint + outcome-specific verification + Gemma step 5+ full-snapshot compaction + calm-settle + mismatch hooks, offline local Gemma 4 E2B planner fallback + Qwen-outage failover, window transition OCR reset, dynamic read_screen re-observation, Phase 2B balanced-Jeff fast-path (literal/semantic/escalation/confirm), append-only cross-turn KV prefix cache, Workflow-v2 (Qwen race, GoalChecklist, Blocked-State Guard, Artifact Identity, Wait loop, Jeff Sub-Goal Ranker, Active Menu Surface + Split Button + Bound Target Identity + WF5 Surface-Owner/Region + 36-Control Anchor Survival + Save Destination Guard + Cross-Surface Drag), Qwen activity indicator, post-confirmation continuation, parallel Jeff, Whisper hints, Safari active-tab verify, Order History & Delete safety, look_at_screen Vision + anti-hallucination gate, privacy gate, M5->M6B failover, safety gates, and 22-tool JSON loop passed")
     }
 }

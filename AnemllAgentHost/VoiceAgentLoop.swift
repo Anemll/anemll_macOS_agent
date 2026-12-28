@@ -15,12 +15,14 @@ struct AgentWorldSnapshot: Codable, Equatable, Sendable {
         let id: String          // unique host-owned ID ("c1", "c2", ...); disambiguates duplicates
         let label: String
         let role: String
-        let container: String?  // real AX container ("toolbar", "web page", "sidebar list", "table", "dialog")
+        let container: String?  // real AX local region ("toolbar", "web page", "sidebar list", "table", "dialog")
+        let owner: String?      // immutable owning surface ("window", "sheet", "menu") — separate from local region!
         let pos: String?        // geometric position ("top left", "left", "center", "bottom right")
         let order: String?      // ordinal when label repeats (e.g. "2 of 3")
         let near: [String]?     // neighboring sibling labels for list/row items
         let enabled: Bool?      // nil/true = enabled; false = visible but disabled (not clickable!)
         let actions: [String]?  // live AX capabilities (e.g. ["press", "show_menu"])
+        let selectedValue: String? // current selected option on non-text popup buttons (e.g. Where: "tmp")
         // Host-side verified Quartz screen coordinates & dialog button semantics (omitted from LLM JSON).
         let x: Int
         let y: Int
@@ -32,11 +34,13 @@ struct AgentWorldSnapshot: Codable, Equatable, Sendable {
             label: String,
             role: String,
             container: String? = nil,
+            owner: String? = nil,
             pos: String? = nil,
             order: String? = nil,
             near: [String]? = nil,
             enabled: Bool? = nil,
             actions: [String]? = nil,
+            selectedValue: String? = nil,
             x: Int = 0,
             y: Int = 0,
             isDefault: Bool? = nil,
@@ -46,11 +50,13 @@ struct AgentWorldSnapshot: Codable, Equatable, Sendable {
             self.label = label
             self.role = role
             self.container = container
+            self.owner = owner
             self.pos = pos
             self.order = order
             self.near = near
             self.enabled = enabled
             self.actions = actions
+            self.selectedValue = selectedValue
             self.x = x
             self.y = y
             self.isDefault = isDefault
@@ -58,7 +64,8 @@ struct AgentWorldSnapshot: Codable, Equatable, Sendable {
         }
 
         enum CodingKeys: String, CodingKey {
-            case id, label, role, container, pos, order, near, enabled, actions
+            case id, label, role, container, owner, pos, order, near, enabled, actions
+            case selectedValue = "selected"
         }
 
         init(from decoder: Decoder) throws {
@@ -67,11 +74,13 @@ struct AgentWorldSnapshot: Codable, Equatable, Sendable {
             label = try c.decode(String.self, forKey: .label)
             role = try c.decode(String.self, forKey: .role)
             container = try c.decodeIfPresent(String.self, forKey: .container)
+            owner = try c.decodeIfPresent(String.self, forKey: .owner)
             pos = try c.decodeIfPresent(String.self, forKey: .pos)
             order = try c.decodeIfPresent(String.self, forKey: .order)
             near = try c.decodeIfPresent([String].self, forKey: .near)
             enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled)
             actions = try c.decodeIfPresent([String].self, forKey: .actions)
+            selectedValue = try c.decodeIfPresent(String.self, forKey: .selectedValue)
             x = 0
             y = 0
             isDefault = nil
@@ -84,11 +93,13 @@ struct AgentWorldSnapshot: Codable, Equatable, Sendable {
             try c.encode(label, forKey: .label)
             try c.encode(role, forKey: .role)
             if let container, !container.isEmpty, container != "window" { try c.encode(container, forKey: .container) }
+            if let owner, !owner.isEmpty, owner != "window" { try c.encode(owner, forKey: .owner) }
             if let pos, !pos.isEmpty { try c.encode(pos, forKey: .pos) }
             if let order, !order.isEmpty { try c.encode(order, forKey: .order) }
             if let near, !near.isEmpty { try c.encode(near, forKey: .near) }
             if enabled == false { try c.encode(false, forKey: .enabled) }
             if let actions, !actions.isEmpty { try c.encode(actions, forKey: .actions) }
+            if let selectedValue, !selectedValue.isEmpty { try c.encode(selectedValue, forKey: .selectedValue) }
         }
 
         /// Formats this control in the confirmed Jeff v4 merged structured format
@@ -109,11 +120,13 @@ struct AgentWorldSnapshot: Codable, Equatable, Sendable {
                 && label == other.label
                 && role == other.role
                 && container == other.container
+                && owner == other.owner
                 && pos == other.pos
                 && order == other.order
                 && near == other.near
                 && enabled == other.enabled
                 && actions == other.actions
+                && selectedValue == other.selectedValue
         }
     }
 
@@ -305,7 +318,8 @@ struct AgentWorldSnapshot: Codable, Equatable, Sendable {
         let sortedControls = controls.map { ctrl in
             let en = ctrl.enabled == false ? "0" : "1"
             let acts = (ctrl.actions ?? []).joined(separator: ",")
-            return "\(ctrl.role)|\(ctrl.container ?? "")|\(ctrl.label)|\(en)|\(acts)"
+            let sel = ctrl.selectedValue ?? ""
+            return "\(ctrl.role)|\(ctrl.owner ?? "")|\(ctrl.container ?? "")|\(ctrl.label)|\(en)|\(acts)|\(sel)"
         }.sorted()
         for sig in sortedControls {
             mix(sig)
@@ -546,7 +560,16 @@ enum AgentToolCall: Equatable, Sendable {
     case switchSpace(direction: String)
     case click(target: String, doubleClick: Bool = false, anchorID: Int? = nil, controlID: String? = nil)
     case clickAt(xPct: Double, yPct: Double, doubleClick: Bool = false)
-    case drag(fromXPct: Double, fromYPct: Double, toXPct: Double, toYPct: Double)
+    case drag(
+        fromXPct: Double = 0,
+        fromYPct: Double = 0,
+        toXPct: Double = 0,
+        toYPct: Double = 0,
+        fromAnchorID: Int? = nil,
+        fromControlID: String? = nil,
+        toAnchorID: Int? = nil,
+        toControlID: String? = nil
+    )
     case setSlider(percent: Double, target: String? = nil)
     case typeText(text: String, submit: Bool, replace: Bool = false)
     case pressKey(keys: [String], count: Int = 1)
@@ -694,6 +717,29 @@ enum AgentToolCall: Equatable, Sendable {
                 let v = (obj[key] as? Double) ?? (obj[key] as? Int).map(Double.init) ?? (obj[key] as? String).flatMap(Double.init)
                 guard let v, v.isFinite, (0.0...100.0).contains(v) else { return nil }
                 return v
+            }
+            func intVal(_ key: String) -> Int? {
+                (obj[key] as? Int) ?? (obj[key] as? String).flatMap(Int.init)
+            }
+            let fromAnchor = intVal("from_anchor_id")
+            let fromControl = str("from_control_id")
+            let toAnchor = intVal("to_anchor_id")
+            let toControl = str("to_control_id")
+            let hasFromRef = fromAnchor != nil || fromControl != nil
+            let hasToRef = toAnchor != nil || toControl != nil
+            if hasFromRef || hasToRef {
+                let fx = pctVal("from_x_pct") ?? 0
+                let fy = pctVal("from_y_pct") ?? 0
+                let tx = pctVal("to_x_pct") ?? 0
+                let ty = pctVal("to_y_pct") ?? 0
+                let hasFrom = hasFromRef || (pctVal("from_x_pct") != nil && pctVal("from_y_pct") != nil)
+                let hasTo = hasToRef || (pctVal("to_x_pct") != nil && pctVal("to_y_pct") != nil)
+                guard hasFrom && hasTo else { return nil }
+                return .drag(
+                    fromXPct: fx, fromYPct: fy, toXPct: tx, toYPct: ty,
+                    fromAnchorID: fromAnchor, fromControlID: fromControl,
+                    toAnchorID: toAnchor, toControlID: toControl
+                )
             }
             guard let fx = pctVal("from_x_pct"), let fy = pctVal("from_y_pct"),
                   let tx = pctVal("to_x_pct"), let ty = pctVal("to_y_pct") else { return nil }
@@ -959,7 +1005,13 @@ enum AgentToolCall: Equatable, Sendable {
             }
         case .click(let target, let dbl, _, _): return "\(dbl ? "Double-clicking" : "Clicking") \(target)…"
         case .clickAt(let x, let y, let dbl): return "\(dbl ? "Double-clicking" : "Clicking") (\(Int(x.rounded()))%, \(Int(y.rounded()))%)…"
-        case .drag(let fx, let fy, let tx, let ty): return "Dragging (\(Int(fx.rounded()))%, \(Int(fy.rounded()))%) → (\(Int(tx.rounded()))%, \(Int(ty.rounded()))%)…"
+        case .drag(let fx, let fy, let tx, let ty, let fa, let fc, let ta, let tc):
+            if fa != nil || fc != nil || ta != nil || tc != nil {
+                let src = fc ?? fa.map { "#\($0)" } ?? "(\(Int(fx.rounded()))%, \(Int(fy.rounded()))%)"
+                let dst = tc ?? ta.map { "#\($0)" } ?? "(\(Int(tx.rounded()))%, \(Int(ty.rounded()))%)"
+                return "Dragging \(src) → \(dst)…"
+            }
+            return "Dragging (\(Int(fx.rounded()))%, \(Int(fy.rounded()))%) → (\(Int(tx.rounded()))%, \(Int(ty.rounded()))%)…"
         case .setSlider(let pct, _): return "Setting slider to \(Int(pct.rounded()))%…"
         case .typeText: return "Typing…"
         case .pressKey(let keys, let count):
@@ -1046,7 +1098,13 @@ enum AgentToolCall: Equatable, Sendable {
         case .switchSpace(let dir): return "switch_space(\(dir))"
         case .click(let target, let dbl, _, _): return "\(dbl ? "double_click" : "click")(\(String(target.prefix(36))))"
         case .clickAt(let x, let y, let dbl): return "\(dbl ? "double_click_at" : "click_at")(\(Int(x.rounded()))%,\(Int(y.rounded()))%)"
-        case .drag(let fx, let fy, let tx, let ty): return "drag(\(Int(fx.rounded()))%,\(Int(fy.rounded()))%->\(Int(tx.rounded()))%,\(Int(ty.rounded()))%)"
+        case .drag(let fx, let fy, let tx, let ty, let fa, let fc, let ta, let tc):
+            if fa != nil || fc != nil || ta != nil || tc != nil {
+                let src = fc ?? fa.map { "#\($0)" } ?? "\(Int(fx.rounded()))%,\(Int(fy.rounded()))%"
+                let dst = tc ?? ta.map { "#\($0)" } ?? "\(Int(tx.rounded()))%,\(Int(ty.rounded()))%"
+                return "drag(\(src)->\(dst))"
+            }
+            return "drag(\(Int(fx.rounded()))%,\(Int(fy.rounded()))%->\(Int(tx.rounded()))%,\(Int(ty.rounded()))%)"
         case .setSlider(let pct, _): return "set_slider(\(Int(pct.rounded()))%)"
         case .typeText(_, let submit, let replace): return "type_text(submit=\(submit), replace=\(replace))"
         case .pressKey(let keys, let count):
@@ -1084,7 +1142,12 @@ enum AgentToolCall: Equatable, Sendable {
             return "\(dbl ? "double_click" : "click")(\(target)\(suffix))"
         case .clickAt(let x, let y, let dbl):
             return "\(dbl ? "double_click_at" : "click_at")(\(Int(x.rounded()))%, \(Int(y.rounded()))%)"
-        case .drag(let fx, let fy, let tx, let ty):
+        case .drag(let fx, let fy, let tx, let ty, let fa, let fc, let ta, let tc):
+            if fa != nil || fc != nil || ta != nil || tc != nil {
+                let src = fc ?? fa.map { "#\($0)" } ?? "\(Int(fx.rounded()))%,\(Int(fy.rounded()))%"
+                let dst = tc ?? ta.map { "#\($0)" } ?? "\(Int(tx.rounded()))%,\(Int(ty.rounded()))%"
+                return "drag(\(src) -> \(dst))"
+            }
             return "drag(\(Int(fx.rounded()))%,\(Int(fy.rounded()))% -> \(Int(tx.rounded()))%,\(Int(ty.rounded()))%)"
         case .setSlider(let pct, let target):
             return target.map { "set_slider(\($0), \(Int(pct.rounded()))%)" } ?? "set_slider(\(Int(pct.rounded()))%)"
@@ -1554,7 +1617,7 @@ final class VoiceAgentLoop {
         var items: [TaskRecord.GoalItem] = []
         for entry in rawPlan.prefix(6) {
             let desc: String
-            var exp: TaskRecord.GoalItem.ExpectedEffect = .anyChange
+            var exp: TaskRecord.GoalItem.ExpectedEffect = .controlChanged
             var target: String? = nil
             if let s = entry as? String {
                 desc = s.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1826,19 +1889,32 @@ final class VoiceAgentLoop {
 
         guard snapshot.environment.hasSheetOrDialog else { return nil }
         let modalContainers: Set<String> = ["sheet", "dialog", "popover", "alert", "menu"]
+        // Legacy fallback ONLY when explicit AX `owner` is absent: restrict to unmistakable parent chrome
+        // (never block "window", "sidebar list", or "table" since Save/Open sheets legitimately contain them!).
         let parentContainers: Set<String> = [
-            "toolbar", "sidebar", "sidebar list", "tab bar", "tab group",
-            "web page", "content", "file list", "table", "window"
+            "toolbar", "tab bar", "tab group", "web page"
         ]
         switch call {
         case .click(let target, _, _, let cid):
+            let ctrl: AgentWorldSnapshot.ControlItem? = cid.flatMap { id in snapshot.controls.first(where: { $0.id == id }) }
+                ?? snapshot.controls.first(where: { $0.label.caseInsensitiveCompare(target) == .orderedSame })
+            // Separate surface ownership (`owner`) from local region (`container`):
+            // a Save/Open sheet can own its own sidebar list, table, and toolbar (`owner == "sheet"`),
+            // which MUST NEVER be blocked! Only controls proven to belong to the underlying parent
+            // window behind an active sheet (`owner == "window"`, or legacy snapshots without `owner`) are blocked.
+            if let ctrl, let explicitOwner = ctrl.owner?.lowercased(), !explicitOwner.isEmpty {
+                if explicitOwner == "sheet" || explicitOwner == "menu" { return nil }
+                let hasSheetOwnedControls = snapshot.controls.contains { ($0.owner ?? "").lowercased() == "sheet" }
+                if explicitOwner == "window" && hasSheetOwnedControls {
+                    return "Blocked by open modal dialog/sheet in \(snapshot.frontApp): parent-window control “\(ctrl.label)” cannot receive input until the dialog is resolved."
+                }
+                return nil
+            }
             let hasModalControls = snapshot.controls.contains { ctrl in
                 let c = (ctrl.container ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 return modalContainers.contains(c) || ctrl.role == "AXDefaultButton" || ctrl.isDefault == true || ctrl.role == "AXSheet"
             }
             guard hasModalControls else { return nil }
-            let ctrl: AgentWorldSnapshot.ControlItem? = cid.flatMap { id in snapshot.controls.first(where: { $0.id == id }) }
-                ?? snapshot.controls.first(where: { $0.label.caseInsensitiveCompare(target) == .orderedSame })
             if let ctrl, let rawCont = ctrl.container?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
                !rawCont.isEmpty, parentContainers.contains(rawCont) {
                 return "Blocked by open modal dialog/sheet in \(snapshot.frontApp): parent control “\(ctrl.label)” (\(rawCont)) cannot receive input until the dialog is resolved."
@@ -2256,7 +2332,7 @@ final class VoiceAgentLoop {
     - {"tool":"switch_space","direction":"main"|"left"|"right"|"mission_control","done":true}
     - {"tool":"click","target":"Sign In","control_id":"c3","done":true} — click a visible control from `controls` or `anchor_id` from `screen_text`
     - {"tool":"click_at","x_pct":50,"y_pct":88} — click a window-relative percentage point (e.g. unlabeled video timeline/icon)
-    - {"tool":"drag","from_x_pct":15,"from_y_pct":88,"to_x_pct":50,"to_y_pct":88} — drag across a slider/scrubber/divider
+    - {"tool":"drag","from_x_pct":15,"from_y_pct":88,"to_x_pct":50,"to_y_pct":88} — or cross-surface {"tool":"drag","from_anchor_id":501,"to_control_id":"c12"} / `to_anchor_id` (e.g. desktop icon to Finder folder)
     - {"tool":"set_slider","percent":50,"target":"seek"} — set an exposed AXSlider / media seek bar directly to 0–100%
     - {"tool":"type_text","text":"...","submit":false,"replace":false,"done":true}
     - {"tool":"press_key","keys":["cmd","l"],"count":1,"done":true}
@@ -2373,7 +2449,7 @@ final class VoiceAgentLoop {
     - {"tool":"switch_space","direction":"main"|"left"|"right"|"mission_control"} — use `"main"` when `front_fullscreen:true`
     - {"tool":"click","target":"Home","double_click":false,"control_id":"c4"} — pass EITHER `control_id` (from `controls`) OR `anchor_id` (from `screen_text`), never both; `double_click:true` for list rows
     - {"tool":"click_at","x_pct":50,"y_pct":88,"double_click":false} — window-relative % point (unlabeled controls/timeline)
-    - {"tool":"drag","from_x_pct":15,"from_y_pct":88,"to_x_pct":50,"to_y_pct":88}
+    - {"tool":"drag","from_x_pct":15,"from_y_pct":88,"to_x_pct":50,"to_y_pct":88} — or cross-surface {"tool":"drag","from_anchor_id":501,"to_control_id":"c12"} / `to_anchor_id` (e.g. desktop icon into Finder folder)
     - {"tool":"set_slider","percent":50,"target":"seek"} — set exposed AXSlider 0..100%
     - {"tool":"type_text","text":"...","submit":false,"replace":false} — types into the currently focused field ONLY (click a field first if unfocused; `replace:true` ONLY in browser search/URL bars; never pass a `"target"` key)
     - {"tool":"press_key","keys":["cmd","l"],"count":1} — `count` 1..10 repeats cleanly (`["5"]`, `["right"]`, `["space"]`, `["cmd","p"]`)
@@ -3120,6 +3196,7 @@ final class VoiceAgentLoop {
         }
 
         var lastOCR = [AgentWorldSnapshot.OCRItem]()
+        var lastDesktopOCR = [AgentWorldSnapshot.OCRItem]()
         var receipts = initialReceipts
         var didReadScreen = false
         var ocrReadsOnSurface = 0
@@ -3133,7 +3210,11 @@ final class VoiceAgentLoop {
         var consecutiveVisionWithoutAction = 0
         var lastVisionRegion = ""
         var lastVisionFound = false
-        var previousSnapshot: AgentWorldSnapshot? = previousSessionSnapshot
+        // Separate raw uncompacted observation freshness (`previousRawSnapshot`) from projected
+        // prompt delta encoding (`previousPromptSnapshot`) so compacting 36->28 controls NEVER
+        // spuriously invalidates live OCR or visual anchors (#901) on a still screen!
+        var previousRawSnapshot: AgentWorldSnapshot? = nil
+        var previousPromptSnapshot: AgentWorldSnapshot? = previousSessionSnapshot
         var cachedNextSnapshot: AgentWorldSnapshot? = initialSnapshot
         let appendingSessionPrefix = !useLocalGemma && initialMessages.count > 1
         var lastSheetTypedText: String? = nil
@@ -3541,13 +3622,23 @@ final class VoiceAgentLoop {
             if finding.found, let xPct = finding.xPct, let yPct = finding.yPct {
                 let rawLabel = finding.label.isEmpty ? query : finding.label
                 let safeLabel = QwenPrivacy.name(rawLabel) ?? String(rawLabel.prefix(64))
-                // Strict target evidence: when the planner supplies a specific visual query (e.g.
-                // "PDF dropdown menu"), validate VLM's returned text label strictly against `query`
-                // itself — never let incidental words in the full utterance (e.g. "print this
-                // document into PDF") rescue an unrelated button like "Print"!
+                // Strict target evidence:
+                // 1) Reject VLM prompt-echo hallucinations (returning the user utterance itself as label,
+                //    e.g. "PSE is still on deskotp, retry (focus: PSE document)"),
+                // 2) Reject unverified centered (50%, 50%) desktop guesses lacking OCR snap,
+                // 3) When planner supplied a specific visual `query`, require lexical overlap against
+                //    `query` itself (never letting incidental utterance words rescue an unrelated button).
+                let labelLower = finding.label.lowercased()
+                let isPromptEcho = !finding.label.isEmpty
+                    && finding.label.count >= 24
+                    && text.lowercased().contains(String(labelLower.prefix(20)))
+                let isUnverifiedDesktopCenter = (effectiveScope == "desktop")
+                    && !snapped
+                    && abs(xPct - 50.0) < 0.5 && abs(yPct - 50.0) < 0.5
                 let hasSpecificQuery = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     && query.caseInsensitiveCompare(text) != .orderedSame
                 let unrelatedLabel: Bool = {
+                    if isPromptEcho || isUnverifiedDesktopCenter { return true }
                     guard !finding.label.isEmpty else { return false }
                     if Self.hasLexicalOverlap(query: query, label: finding.label) { return false }
                     if !hasSpecificQuery && Self.hasLexicalOverlap(query: text, label: finding.label) { return false }
@@ -3558,13 +3649,19 @@ final class VoiceAgentLoop {
                     CCTrace.event("agent.vision_unrelated_rejected", ["step": step, "scope": effectiveScope == "desktop" ? 1 : 0])
                     let scopeHint = effectiveScope == "window"
                         ? " Try read_screen, look_at_screen with scope:\"desktop\" if the item is on the desktop, or another region."
-                        : " Try read_screen with scope:\"desktop\" or another desktop region."
+                        : " Use read_screen with scope:\"desktop\" for accurate desktop OCR instead."
                     return "Visual check did not locate “\(String(query.prefix(48)))” in \(effectiveScope)/\(region) — saw unrelated label “\(safeLabel)”. Do not click it.\(scopeHint)"
                 }
-                let anchorID = max(901, (lastOCR.map(\.id).max() ?? 900) + 1)
+                let maxExistingID = max(lastOCR.map(\.id).max() ?? 900, lastDesktopOCR.map(\.id).max() ?? 900)
+                let anchorID = max(901, maxExistingID + 1)
                 let posPrefix = effectiveScope == "desktop" ? "desktop visual" : "visual"
                 let pos = "\(posPrefix) \(region) (\(Int(xPct.rounded()))%, \(Int(yPct.rounded()))%)"
-                lastOCR.append(.init(id: anchorID, text: safeLabel, pos: pos, scope: effectiveScope, x: screenX, y: screenY))
+                let visualAnchor = AgentWorldSnapshot.OCRItem(id: anchorID, text: safeLabel, pos: pos, scope: effectiveScope, x: screenX, y: screenY)
+                if effectiveScope == "desktop" {
+                    lastDesktopOCR.append(visualAnchor)
+                } else {
+                    lastOCR.append(visualAnchor)
+                }
                 let note = finding.reason.isEmpty ? "" : " \(finding.reason)"
                 return "Visual look found “\(safeLabel)” at anchor_id=\(anchorID) (\(Int(xPct.rounded()))%, \(Int(yPct.rounded()))%).\(note)"
             }
@@ -3586,7 +3683,7 @@ final class VoiceAgentLoop {
                     let deskOCR = await runtime.readDesktopScreen?(ocrQueryContext) ?? []
                     if !deskOCR.isEmpty {
                         didReadScreen = true
-                        lastOCR = deskOCR
+                        lastDesktopOCR = deskOCR
                         lastOCRSignature = ocrSignature(deskOCR)
                         CCTrace.event("agent.crop_fallback_ocr", ["step": step, "items": deskOCR.count, "scope": 1])
                         extra = " Also read \(deskOCR.count) exposed desktop screen_text items outside windows."
@@ -3615,9 +3712,13 @@ final class VoiceAgentLoop {
             } else {
                 snapshot = await runtime.observe(rankingQuery)
             }
-            // Invalidate stale visual/OCR anchors and reset per-window inspection flags
-            // whenever the active application or window changes across steps.
-            if let prev = previousSnapshot {
+            // Invalidate stale visual/OCR anchors using ONLY the raw uncompacted observation
+            // (`previousRawSnapshot`), never the compacted prompt projection — so trimming 36->28
+            // controls for Qwen never destroys live OCR/visual anchors on a stable UI!
+            if let prev = previousRawSnapshot {
+                if snapshot.spaceEpoch != prev.spaceEpoch {
+                    lastDesktopOCR = []
+                }
                 if snapshot.frontPID != prev.frontPID || snapshot.frontWindowID != prev.frontWindowID
                     || snapshot.frontApp != prev.frontApp || snapshot.spaceEpoch != prev.spaceEpoch {
                     lastOCR = []
@@ -3633,7 +3734,7 @@ final class VoiceAgentLoop {
                     failedActionSignatureCount.removeAll()
                 } else {
                     if snapshot.treeFingerprint != prev.treeFingerprint || snapshot.frontWindow != prev.frontWindow {
-                        // Active window's own AX tree or title changed: discard stale OCR coordinates.
+                        // Active window's own AX tree or title changed: discard stale window OCR coordinates.
                         lastOCR = []
                         unchangedConsecutiveOCRReads = 0
                         expandControlsOnSurface = false
@@ -3643,7 +3744,14 @@ final class VoiceAgentLoop {
                     }
                 }
             }
-            if !lastOCR.isEmpty { snapshot.screenText = lastOCR }
+            let combinedOCR: [AgentWorldSnapshot.OCRItem] = {
+                if lastDesktopOCR.isEmpty { return lastOCR }
+                if lastOCR.isEmpty { return lastDesktopOCR }
+                let existingIDs = Set(lastOCR.map(\.id))
+                return lastOCR + lastDesktopOCR.filter { !existingIDs.contains($0.id) }
+            }()
+            if !combinedOCR.isEmpty { snapshot.screenText = combinedOCR }
+            previousRawSnapshot = snapshot
             try Task.checkCancellation()
 
             let currentTaskRecord = task(id: currentTaskID)
@@ -3704,14 +3812,14 @@ final class VoiceAgentLoop {
             let willCompactLocal = useLocalGemma && step > 1 && messages.count >= 9
             let useDeltaForStep = (step > 1 && !willCompactLocal) || (step == 1 && appendingSessionPrefix)
             let snapJSON: String
-            if useDeltaForStep, let prev = previousSnapshot {
+            if useDeltaForStep, let prev = previousPromptSnapshot {
                 snapJSON = Self.encodeDeltaJSON(current: snapshotForPrompt, previous: prev)
             } else if let data = try? JSONEncoder().encode(snapshotForPrompt), let s = String(data: data, encoding: .utf8) {
                 snapJSON = s
             } else {
                 snapJSON = "{}"
             }
-            previousSnapshot = snapshotForPrompt
+            previousPromptSnapshot = snapshotForPrompt
 
             let checklistLine = (enableGoalChecklist && !(currentTaskRecord?.checklistSummary.isEmpty ?? true))
                 ? "Checklist: \(currentTaskRecord!.checklistSummary) | Active sub-goal: \(activeSubGoal)\n"
@@ -4351,9 +4459,10 @@ final class VoiceAgentLoop {
                 let freshDesktopOCR = await runtime.readDesktopScreen?(ocrQueryContext) ?? []
                 desktopOCRReadsOnSurface += 1
                 didReadScreen = true
-                // Always replace `lastOCR` on scope switch even when empty so stale window anchors
-                // can NEVER be clicked while inspecting the exposed desktop!
-                lastOCR = freshDesktopOCR
+                // Keep desktop OCR in its own pool so cross-surface drags retain window anchors,
+                // while an empty desktop read clears both pools so stale window anchors cannot be clicked!
+                lastDesktopOCR = freshDesktopOCR
+                if freshDesktopOCR.isEmpty { lastOCR = [] }
                 lastOCRSignature = ocrSignature(freshDesktopOCR)
                 CCTrace.event("agent.read_desktop", ["step": step, "reads": desktopOCRReadsOnSurface, "items": freshDesktopOCR.count])
                 mutateTask(id: currentTaskID) {
@@ -4448,7 +4557,7 @@ final class VoiceAgentLoop {
             if enableBlockedStateGuard, !previewOnly, fastPathHit == nil,
                case .click(let target, _, let anchorID, let cid) = call {
                 let tTrim = target.trimmingCharacters(in: .whitespacesAndNewlines)
-                let activeOCRPool = !lastOCR.isEmpty ? lastOCR : (snapshot.screenText ?? [])
+                let activeOCRPool = !combinedOCR.isEmpty ? combinedOCR : (snapshot.screenText ?? [])
 
                 // (a) Conflicting dual-ID click (`control_id` + `anchor_id` disagreeing).
                 if let cid, let aid = anchorID {
@@ -4581,6 +4690,91 @@ final class VoiceAgentLoop {
                     }
                     recordMemory(goal: text, app: snapshot.frontApp, outcome: phantomMsg)
                     return .replied(phantomMsg)
+                }
+            }
+
+            // Pre-dispatch Save-Destination Prerequisite & Zero-Length Drag Guards:
+            // 1) Inside a Save sheet, if the user requested a specific folder (e.g. Downloads) and
+            //    a sheet AXPopUpButton (`selectedValue`) currently shows a DIFFERENT folder (e.g. `tmp`),
+            //    block premature Save before dispatch so the file is never committed to the wrong folder!
+            // 2) Reject zero-length or same-endpoint drags before dispatch.
+            if enableBlockedStateGuard, !previewOnly {
+                if snapshot.environment.hasSheetOrDialog {
+                    let isSaveCommit: Bool = {
+                        if call.isCommitAction(snapshot: snapshot) { return true }
+                        if case .click(let target, _, let aid, let cid) = call {
+                            let label: String = {
+                                if let cid, let c = snapshot.controls.first(where: { $0.id == cid }) { return c.label }
+                                if let aid, let a = combinedOCR.first(where: { $0.id == aid }) { return a.text }
+                                return target
+                            }()
+                            return label.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare("Save") == .orderedSame
+                        }
+                        return false
+                    }()
+                    if isSaveCommit {
+                        let pendingFile = task(id: currentTaskID)?.checklist.first(where: { $0.status == "pending" && $0.expect == .fileCreated })
+                        let desiredFolder = parseFileTargetHint(pendingFile?.target).folderHint ?? inferFolderHintFromUtterance(text)
+                        if let desired = desiredFolder, !desired.isEmpty {
+                            let folderPopups = snapshot.controls.filter {
+                                $0.role == "AXPopUpButton"
+                                    && ($0.owner == "sheet" || $0.container == "dialog" || $0.container == "sheet" || $0.owner == nil)
+                                    && ($0.selectedValue?.isEmpty == false)
+                            }
+                            // Only block when a popup clearly represents a different folder AND the requested
+                            // folder is visibly available in the sheet's controls (or popup is explicitly "Where:").
+                            let currentMismatch = folderPopups.first { pop in
+                                guard let sel = pop.selectedValue, !sel.isEmpty else { return false }
+                                let isWherePopup = pop.label.lowercased().contains("where")
+                                let desiredAvailable = snapshot.controls.contains {
+                                    $0.label.caseInsensitiveCompare(desired) == .orderedSame
+                                }
+                                return (isWherePopup || desiredAvailable)
+                                    && sel.caseInsensitiveCompare(desired) != .orderedSame
+                            }
+                            if let mismatch = currentMismatch, let currentLoc = mismatch.selectedValue {
+                                let destMsg = "Destination prerequisite unmet: the Save dialog is currently set to “\(currentLoc)”, not “\(desired)”. Select “\(desired)” first before clicking Save."
+                                CCTrace.event("agent.save_destination_blocked", ["step": step])
+                                mutateTask(id: currentTaskID) {
+                                    $0.steps.append(.init(step: step, tool: call.safeHistoryLabel, status: .contradicted, detail: String(destMsg.prefix(120))))
+                                }
+                                if step < stepLimit {
+                                    receipts.append(destMsg)
+                                    continue
+                                }
+                                mutateTask(id: currentTaskID) {
+                                    $0.status = "awaiting_clarification"
+                                    $0.pending = String(destMsg.prefix(160))
+                                    $0.summary = String(destMsg.prefix(160))
+                                }
+                                recordMemory(goal: text, app: snapshot.frontApp, outcome: destMsg)
+                                return .replied(destMsg)
+                            }
+                        }
+                    }
+                }
+                if case .drag(let fx, let fy, let tx, let ty, let fa, let fc, let ta, let tc) = call {
+                    let samePct = (fa == nil && fc == nil && ta == nil && tc == nil) && hypot(fx - tx, fy - ty) < 2.0
+                    let sameAnchor = (fa != nil && ta != nil && fa == ta)
+                    let sameControl = (fc != nil && tc != nil && fc == tc)
+                    if samePct || sameAnchor || sameControl {
+                        let dragMsg = "Refused zero-length drag (source and destination are the same point). Resolve distinct source and destination anchors/controls before dragging."
+                        CCTrace.event("agent.zero_drag_blocked", ["step": step])
+                        mutateTask(id: currentTaskID) {
+                            $0.steps.append(.init(step: step, tool: call.safeHistoryLabel, status: .contradicted, detail: "Blocked zero-length drag"))
+                        }
+                        if step < stepLimit {
+                            receipts.append(dragMsg)
+                            continue
+                        }
+                        mutateTask(id: currentTaskID) {
+                            $0.status = "awaiting_clarification"
+                            $0.pending = String(dragMsg.prefix(160))
+                            $0.summary = String(dragMsg.prefix(160))
+                        }
+                        recordMemory(goal: text, app: snapshot.frontApp, outcome: dragMsg)
+                        return .replied(dragMsg)
+                    }
                 }
             }
 
@@ -4837,6 +5031,7 @@ final class VoiceAgentLoop {
                 // (enables iterative click/seek/scroll -> inspect loops inside the same window).
                 if case .clipboardSet = call { } else {
                     lastOCR = []
+                    if case .drag = call { lastDesktopOCR = [] }
                     didReadScreen = false
                     ocrReadsOnSurface = 0
                     desktopOCRReadsOnSurface = 0
@@ -4952,13 +5147,15 @@ final class VoiceAgentLoop {
                     let pendingFileGoal = task(id: currentTaskID)?.checklist.first(where: { $0.status == "pending" && $0.expect == .fileCreated })
                     let sheetJustClosed = snapshot.environment.hasSheetOrDialog && !after.environment.hasSheetOrDialog
                     let wasCancelAction = call.isCancelAction(snapshot: snapshot)
-                    let committedTypedSave = sheetJustClosed && lastSheetTypedText != nil && call.isCommitAction(snapshot: snapshot)
+                    let utteranceFolderHint = inferFolderHintFromUtterance(text)
+                    let committedFolderSave = sheetJustClosed && call.isCommitAction(snapshot: snapshot)
+                        && (lastSheetTypedText != nil || utteranceFolderHint != nil)
                     let hasActiveDiskVerifier = (runtime.verifySavedFile != nil) || (enableFilesystemArtifactVerification && runtime.settleDelay > .zero)
                     var verifiedDiskFile: VerifiedFileArtifact? = nil
-                    if enableArtifactTracking && check.verified && !wasCancelAction && sheetJustClosed && (pendingFileGoal != nil || committedTypedSave) && hasActiveDiskVerifier {
+                    if enableArtifactTracking && check.verified && !wasCancelAction && sheetJustClosed && (pendingFileGoal != nil || committedFolderSave) && hasActiveDiskVerifier {
                         let parsedTarget = parseFileTargetHint(pendingFileGoal?.target)
                         let expectedFile = lastSheetTypedText ?? parsedTarget.expectedName
-                        let folderHint = parsedTarget.folderHint ?? inferFolderHintFromUtterance(text)
+                        let folderHint = parsedTarget.folderHint ?? utteranceFolderHint
                         if expectedFile != nil || folderHint != nil {
                             verifiedDiskFile = await checkDiskArtifact(expectedName: expectedFile, folderHint: folderHint)
                             if verifiedDiskFile == nil && (runtime.verifyRetryDelay > .zero || runtime.settleDelay > .zero) {
