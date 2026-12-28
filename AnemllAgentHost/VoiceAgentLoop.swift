@@ -2457,7 +2457,7 @@ final class VoiceAgentLoop {
     - {"tool":"scroll","direction":"up"|"down"|"left"|"right","amount":"small"|"half"|"page"|"top"|"bottom"}
     - {"tool":"auto_scroll","action":"start"|"stop"|"faster"|"slower","direction":"down"|"up","speed":"slow"|"medium"|"fast"}
     - {"tool":"clipboard_set","text":"..."} | {"tool":"wait","seconds":1.0}
-    - {"tool":"read_screen","scope":"window"|"desktop"} — fast OCR (`window` = front window + active menus/sheets; `desktop` = exposed desktop pixels outside all windows)
+    - {"tool":"read_screen","scope":"window"|"desktop"} — fast accurate OCR (`window` = front window + active menus/sheets; `desktop` = exposed desktop icons/files outside all windows — ALWAYS prefer `read_screen(scope:"desktop")` before `look_at_screen(scope:"desktop")`)
     - {"tool":"look_at_screen","query":"...","region":"full"|"left"|"right"|"top"|"bottom"|"center","mode":"locate"|"describe","scope":"window"|"desktop"} — local Vision (`locate` returns `anchor_id`; `describe` inspects scenes/video frames; use `scope:"desktop"` for icons/files on the exposed desktop outside windows)
     - {"tool":"ask_user","question":"..."} | {"tool":"reply","text":"..."} | {"tool":"ignore"}
 

@@ -1028,7 +1028,7 @@ private extension AgentPointer {
         var names = [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
                      kAXPositionAttribute, kAXSizeAttribute, kAXEnabledAttribute, kAXChildrenAttribute]
         if labelsOnly {
-            names.append(contentsOf: [kAXHelpAttribute, kAXPlaceholderValueAttribute, kAXTitleUIElementAttribute])
+            names.append(contentsOf: [kAXHelpAttribute, kAXPlaceholderValueAttribute, kAXTitleUIElementAttribute, "AXFilename"])
         } else {
             names.append(kAXURLAttribute)
         }
@@ -1090,11 +1090,21 @@ private extension AgentPointer {
                     return (a.width * a.height) > (b.width * b.height)
                 }
             }()
-            if roles.contains(role), let visible, !visible.isEmpty, let rect, let clickRect = exposedRect {
-                let title = labelsOnly
-                    ? accessibleLabel(for: element, values: values, isField: field || role == kAXComboBoxRole)
-                    : ([values[kAXTitleAttribute], values[kAXDescriptionAttribute]]
-                        .compactMap { $0 as? String }.first { !$0.isEmpty } ?? "")
+            let isFilenameIconItem: Bool = {
+                guard labelsOnly, (role == "AXGroup" || role == "AXImage") else { return false }
+                let sub = (values[kAXSubroleAttribute] as? String) ?? ""
+                let fn = ((values["AXFilename"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                return !fn.isEmpty || sub == "AXIcon"
+            }()
+            if (roles.contains(role) || isFilenameIconItem), let visible, !visible.isEmpty, let rect, let clickRect = exposedRect {
+                let rawFilename = ((values["AXFilename"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let title: String = {
+                    if isFilenameIconItem && !rawFilename.isEmpty { return rawFilename }
+                    return labelsOnly
+                        ? accessibleLabel(for: element, values: values, isField: field || role == kAXComboBoxRole)
+                        : ([values[kAXTitleAttribute], values[kAXDescriptionAttribute]]
+                            .compactMap { $0 as? String }.first { !$0.isEmpty } ?? "")
+                }()
                 if labelsOnly {
                     let isEnabledVal = values[kAXEnabledAttribute] as? Bool ?? true
                     let isDisclosureRole = role == "AXMenuButton" || role == "AXPopUpButton" || role == "AXDisclosureTriangle"
@@ -1117,15 +1127,23 @@ private extension AgentPointer {
                     // the host & planner know a button (e.g. Print with No Printer Selected) is disabled!
                     let keepDisabledContext = !isEnabledVal && (surfaceOwner == "sheet" || container == "dialog" || container == "sheet") && role == "AXButton"
                     if !effectiveTitle.isEmpty, role != "AXHeading", (isEnabledVal || keepDisabledContext) {
-                        let kind = values[kAXSubroleAttribute] as? String == "AXTabButton" ? "AXTab" : role
+                        let kind = isFilenameIconItem
+                            ? "AXIcon"
+                            : (values[kAXSubroleAttribute] as? String == "AXTabButton" ? "AXTab" : role)
+                        let effContainer = (isFilenameIconItem && container == "window") ? "icon grid" : container
+                        // For icon+label containers (e.g. Finder Icon View folders/files), aim at the
+                        // upper-middle icon graphic rather than the caption margin so drags & clicks hit squarely.
+                        let targetY: CGFloat = (isFilenameIconItem && clickRect.height >= 44 && clickRect.height <= 180)
+                            ? (clickRect.minY + clickRect.height * 0.40)
+                            : clickRect.midY
                         controlBounds.append(clickRect)
                         var entry: [String: Any] = [
                             "label": effectiveTitle,
                             "role": kind,
-                            "container": container,
+                            "container": effContainer,
                             "owner": surfaceOwner,
                             "x": Int(clickRect.midX.rounded()),
-                            "y": Int(clickRect.midY.rounded()),
+                            "y": Int(targetY.rounded()),
                             "enabled": isEnabledVal,
                             "ax_identity": AXIdentity(element)
                         ]
@@ -1141,6 +1159,7 @@ private extension AgentPointer {
                             }
                         }
                         controls.append(entry)
+                        if isFilenameIconItem { continue }
                     }
                 } else {
                     var item: [String: Any] = [

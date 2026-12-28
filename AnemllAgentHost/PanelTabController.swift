@@ -2795,7 +2795,7 @@ final class PanelTabController {
                 func resolveEndpoint(anchorID: Int?, controlID: String?, pctX: Double, pctY: Double, roleName: String) throws -> (point: CGPoint, label: String, onDesktop: Bool) {
                     if let aid = anchorID {
                         guard let hit = ocr.first(where: { $0.id == aid }) else {
-                            throw VoiceFailure("Drag \(roleName) anchor #\(aid) is no longer visible. Re-observing.")
+                            throw VoiceFailure("Drag \(roleName) anchor #\(aid) is not in the current turn’s screen_text — call read_screen (scope:\"window\" or \"desktop\") or use a live control_id from controls, then retry drag.")
                         }
                         let pt = CGPoint(x: hit.x, y: hit.y)
                         let ptRect = CGRect(x: pt.x - 1, y: pt.y - 1, width: 2, height: 2)
