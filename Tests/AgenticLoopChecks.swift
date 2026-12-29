@@ -4741,6 +4741,51 @@ struct AgenticLoopChecks {
             _ = try await scrollLoop.run("scroll down and read", server: .m6, runtime: scrollRT, useLocalGemma: false)
             precondition(step2SawNoopMsg && !step2HadDupImage && step2OmittedSameOCR,
                          "No-op scroll must notify planner, skip duplicate screenshot, and omit identical screen_text (noop=\(step2SawNoopMsg), dupImg=\(step2HadDupImage), omittedOCR=\(step2OmittedSameOCR))")
+
+            // (8af) Opaque/partial OCR content change verifies click cleanly (no false "No observable window change")
+            //       AND compound guard catches early click_at with done=true on multi-clause requests.
+            precondition(VoiceAgentLoop.isEarlyStepForCompoundGoal(
+                call: .clickAt(xPct: 5, yPct: 60),
+                utterance: "In Rex, switch to claude, drag-select the last message and copy it, then switch to agy and paste",
+                actionsCompleted: 2
+            ), "Early click_at on a 4-clause command must trigger compound_continue")
+            let ocrChangeLoop = VoiceAgentLoop()
+            ocrChangeLoop.enableInlineMultimodalVision = true
+            var ocrSwitched = false
+            var ocrChangeStep = 0
+            ocrChangeLoop.transport = { _, _ in
+                ocrChangeStep += 1
+                return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"click\",\"target\":\"claude\",\"anchor_id\":1,\"done\":true}"}}]}"#.utf8)
+            }
+            let ocrChangeRT = AgentToolRuntime(
+                observe: { _ in
+                    // Identical AX chrome controls before and after — ONLY terminal canvas OCR changes!
+                    AgentWorldSnapshot(
+                        frontApp: "Rex", appProfile: "terminal", frontWindow: "",
+                        environment: .init(readability: "partial", embeddedSurface: false, hasSheetOrDialog: false),
+                        tabs: [], controls: [.init(id: "c1", label: "Close", role: "AXButton", x: 20, y: 20)],
+                        runningApps: ["Rex"], installedApps: ["Rex"],
+                        frontPID: 42, frontWindowID: 420
+                    )
+                },
+                readScreen: { _ in
+                    ocrSwitched
+                        ? [.init(id: 1, text: "Brand new Claude analysis output", pos: "center", box: "21-88%,30%", x: 400, y: 300)]
+                        : [.init(id: 1, text: "claude", pos: "left", box: "3-8%,66%", x: 50, y: 660)]
+                },
+                captureScreen: { _ in AgentVisualFrame(jpegData: Data([0xFF, 0xD8, 0xFF]), cleanJpegData: Data([0xFF, 0xD8, 0xFF, 0xE0]), width: 896, height: 600, bounds: CGRect(x: 0, y: 0, width: 896, height: 600), windowID: 420, pid: 42, appName: "Rex", redactedCount: 0, verifyPoint: nil) },
+                execute: { _, _, _ in ocrSwitched = true; return "Clicked “claude” in Rex." },
+                confirm: { _, _ in },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            let ocrChangeOut = try await ocrChangeLoop.run("Switch to claude", server: .m6, runtime: ocrChangeRT, useLocalGemma: false)
+            if case .replied(let msg) = ocrChangeOut {
+                precondition(!msg.contains("No observable window change") && ocrChangeStep == 1,
+                             "Opaque OCR change must verify click on step 1 without false No observable window change: \(msg)")
+            } else {
+                preconditionFailure("Expected verified reply, got \(ocrChangeOut)")
+            }
         }
 
         print("AgenticLoopChecks: instant layer, guided step-by-step Yes/No mode, imperative-only negation guard (incl. contrastive X-not-Y), rolling 24s audio window, in-player media verification, Installer/ModelManager + slim JeffV4 + SHA-256 + RAM profile, continuous salience-weighted World Model memory, request identity (35B new/continue/retry), question click-block, bare-homepage & multi-clause & residual-goal continuation, 20-step/16-vision iterative video scrub + un-gridded describe Vision + set_slider/drag/click_at + .noText local Vision, browser-aware open_url + press_key count, Jeff v4 hierarchical schema + EmbeddingGemma 2 hybrid semantic shortlist, SecretRedactor pixel masking, configurable URL API + Keychain/payload/fallback checks, focusedContainer verification, resume from verified step, privacy-safe StepRecord history, DeltaSnapshot cleared/coverage/jitter/window diffs, treeFingerprint + outcome-specific verification + Gemma step 5+ full-snapshot compaction + calm-settle + mismatch hooks, offline local Gemma 4 E2B planner fallback + Qwen-outage failover, window transition OCR reset, dynamic read_screen re-observation, Phase 2B balanced-Jeff fast-path (literal/semantic/escalation/confirm), append-only cross-turn KV prefix cache, Workflow-v2 (Qwen race, GoalChecklist, Blocked-State Guard, Artifact Identity, Wait loop, Jeff Sub-Goal Ranker, Active Menu Surface + Split Button + Bound Target Identity + WF5 Surface-Owner/Region + 36-Control Anchor Survival + Save Destination Guard + Cross-Surface Drag), Qwen activity indicator, post-confirmation continuation, parallel Jeff, Whisper hints, Safari active-tab verify, Order History & Delete safety, look_at_screen Vision + anti-hallucination gate, privacy gate, M5->M6B failover, safety gates, and 22-tool JSON loop passed")

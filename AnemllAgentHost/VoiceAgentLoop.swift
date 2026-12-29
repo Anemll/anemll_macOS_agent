@@ -3374,10 +3374,10 @@ final class VoiceAgentLoop {
                 }
             }
             return clauses >= 2 && actionsCompleted <= 1
-        case .click, .switchTab, .setSlider, .scroll:
-            // On a multi-clause command, an early single click/tab/seek/scroll on step 1 cannot
-            // complete the entire request; once 2+ actions have executed cleanly, trust the planner's `done: true`.
-            return clauses >= 2 && actionsCompleted <= 1
+        case .click, .clickAt, .switchTab, .setSlider, .scroll:
+            // On a multi-clause command, early click/click_at/tab/seek/scroll steps cannot
+            // complete the entire request (e.g. a 4-clause switch/drag/copy/paste flow cannot finish on 1-2 clicks).
+            return clauses >= 2 && actionsCompleted < min(3, clauses)
         default:
             return false
         }
@@ -6226,8 +6226,9 @@ final class VoiceAgentLoop {
                     if case .shiftClick = call { return true }
                     return false
                 }()
+                var surfaceOCRUnchanged = false
+                var surfaceOCRChanged = false
                 if !keepsWindowOCRLayout {
-                    var surfaceOCRUnchanged = false
                     let checkOpaqueNoop: Bool = {
                         switch call {
                         case .scroll, .click: return isOpaqueOrPartialSurface && !preScrollOCRSignature.isEmpty
@@ -6243,6 +6244,7 @@ final class VoiceAgentLoop {
                             let postSig = ocrSignature(postActionOCR)
                             if postSig == preScrollOCRSignature {
                                 surfaceOCRUnchanged = true
+                                if actionsCompleted > 0 { actionsCompleted -= 1 }
                                 lastOCR = postActionOCR
                                 lastOCRSignature = postSig
                                 if case .scroll(let scrollDir, _) = call {
@@ -6266,11 +6268,12 @@ final class VoiceAgentLoop {
                                     if alreadyActiveTarget {
                                         receipts.append("Already on “\(snapshot.frontWindow)” — proceed directly to the next step (do NOT click that tab/pane again).")
                                     } else {
-                                        receipts.append("Screen content did not change after \(call.previewDescription) — you may already be on that view or clicked a non-switching header; inspect the current screenshot and pick a different target or proceed.")
+                                        receipts.append("Screen content did not change after \(call.previewDescription) — if the screenshot shows you are ALREADY on that pane/view, proceed directly to the next step (do NOT keep clicking it); otherwise pick a different target.")
                                     }
                                     CCTrace.event("agent.click_noop", ["step": step, "already_active": alreadyActiveTarget ? 1 : 0])
                                 }
                             } else {
+                                surfaceOCRChanged = true
                                 lastOCR = postActionOCR
                                 lastOCRSignature = postSig
                                 lastAutoVisionSurfaceKey = nil
@@ -6353,10 +6356,12 @@ final class VoiceAgentLoop {
                     }
 
                     // If the active pending goal explicitly expected a dialog to open (`dialog_opened`)
-                    // and a dialog JUST appeared, mark that expected transition verified cleanly!
+                    // and a dialog JUST appeared, or opaque/terminal OCR already proved the visible screen
+                    // content genuinely changed (even when AX chrome controls stay constant), mark verified!
                     let expectedDialogOpened = (task(id: currentTaskID)?.checklist.first(where: { $0.status == "pending" })?.expect == .dialogOpened)
                         && after.environment.hasSheetOrDialog && !snapshot.environment.hasSheetOrDialog
-                    var check = expectedDialogOpened
+                    let opaqueOCRVerified = surfaceOCRChanged && (expect.kind == .none || expect.kind == .windowChange)
+                    var check = (expectedDialogOpened || opaqueOCRVerified)
                         ? (verified: true, note: Optional<String>.none)
                         : Self.verifyOutcome(call: call, expect: expect, before: snapshot, after: after, stepDone: stepDone)
 
@@ -6534,7 +6539,7 @@ final class VoiceAgentLoop {
                         CCTrace.event("agent.verify_continue", ["step": step])
                         let diag: DesktopWorldModel.Diagnosis = (after.spaceEpoch != snapshot.spaceEpoch) ? .spaceChanged : .stateUnchanged
                         runtime.onWorldMismatch?(call.safeHistoryLabel, diag, false)
-                        if let note = check.note { receipts.append(note) }
+                        if let note = check.note, !surfaceOCRUnchanged { receipts.append(note) }
                         mutateTask(id: currentTaskID) {
                             if let idx = stepRecordIndex, $0.steps.indices.contains(idx) {
                                 $0.steps[idx].status = .contradicted
@@ -6564,7 +6569,8 @@ final class VoiceAgentLoop {
                     } else {
                         // Separate `.observed` from `.verified`: only mark `.verified` when an
                         // explicit contract or observable UI change actually proved the step.
-                        let uiChanged = after.treeFingerprint != snapshot.treeFingerprint
+                        let uiChanged = surfaceOCRChanged
+                            || after.treeFingerprint != snapshot.treeFingerprint
                             || after.frontPID != snapshot.frontPID
                             || after.frontWindowID != snapshot.frontWindowID
                             || after.frontWindow != snapshot.frontWindow
