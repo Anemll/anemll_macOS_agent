@@ -4421,6 +4421,63 @@ struct AgenticLoopChecks {
             precondition(VoiceControl.isImperativeNegation("cancel that"), "Pure 'cancel that' must remain blocked")
             precondition(VoiceControl.isImperativeNegation("cancel that and don't open it"),
                          "Negated tail after cancel must remain blocked")
+
+            // (8ab) Truncated blind describe JSON salvage + cross-turn session prefix reset when
+            //       a front window disappears between turns (`readability == "no_window"`).
+            let salvaged = AgentVisualFinding.parse(raw: #"{"reason":"The main content area displays a man at a desk with a silver keyboard and mug"#)
+            precondition(salvaged != nil && salvaged!.found && salvaged!.reason.contains("silver keyboard"),
+                         "Truncated describe JSON must salvage clean description prefix instead of failing: \(String(describing: salvaged))")
+            precondition(AgentVisualFinding.parse(raw: "not json at all") == nil,
+                         "Non-JSON output must still return nil")
+
+            let noWinLoop = VoiceAgentLoop()
+            var turnIdx = 0
+            var turn2MsgCount = 0
+            var turn2SawStaleAssistant = false
+            var turn2SawNoWindow = false
+            noWinLoop.transport = { body, _ in
+                turnIdx += 1
+                if let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                   let msgs = obj["messages"] as? [[String: String]], turnIdx == 2 {
+                    turn2MsgCount = msgs.count
+                    turn2SawStaleAssistant = msgs.contains { $0["role"] == "assistant" }
+                    turn2SawNoWindow = (msgs.last?["content"] ?? "").contains("\"no_window\"")
+                }
+                if turnIdx == 1 {
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"reply\",\"text\":\"You are connected to remote-mac.\",\"done\":true}"}}],"usage":{"prompt_tokens":1200,"prompt_tokens_details":{"cached_tokens":0}}}"#.utf8)
+                }
+                return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"open_app\",\"name\":\"Screen Sharing\",\"done\":true}"}}]}"#.utf8)
+            }
+            var windowOpen = true
+            let noWinRT = AgentToolRuntime(
+                observe: { _ in
+                    if windowOpen {
+                        return AgentWorldSnapshot(
+                            frontApp: "Screen Sharing", appProfile: "remote_desktop", frontWindow: "remote-mac",
+                            environment: .init(readability: "not_readable", embeddedSurface: true, hasSheetOrDialog: false, hierarchy: ["Local Desktop", "Screen Sharing", "remote-mac (opaque nested surface)"]),
+                            tabs: [], controls: [], runningApps: ["Screen Sharing"], installedApps: ["Screen Sharing"],
+                            frontPID: 99, frontWindowID: 901
+                        )
+                    } else {
+                        return AgentWorldSnapshot(
+                            frontApp: "Screen Sharing", appProfile: "remote_desktop", frontWindow: "",
+                            environment: .init(readability: "no_window", embeddedSurface: false, hasSheetOrDialog: false, hierarchy: ["Local Desktop", "Screen Sharing", "(no open window)"]),
+                            tabs: [], controls: [], runningApps: ["Screen Sharing"], installedApps: ["Screen Sharing"],
+                            frontPID: 99, frontWindowID: nil
+                        )
+                    }
+                },
+                readScreen: { _ in [] },
+                execute: { _, _, _ in "Opened Screen Sharing" },
+                confirm: { _, _ in true },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            _ = try await noWinLoop.run("check screen sharing", server: .m6, runtime: noWinRT, useLocalGemma: false)
+            windowOpen = false
+            _ = try await noWinLoop.run("connect to remote-mac using Screen Sharing", server: .m6, runtime: noWinRT, useLocalGemma: false)
+            precondition(turn2MsgCount == 2 && !turn2SawStaleAssistant && turn2SawNoWindow,
+                         "Closing front window between turns must reset stale cross-turn KV prefix and report no_window (msgs=\(turn2MsgCount), staleAssistant=\(turn2SawStaleAssistant), noWin=\(turn2SawNoWindow))")
         }
 
         print("AgenticLoopChecks: instant layer, guided step-by-step Yes/No mode, imperative-only negation guard (incl. contrastive X-not-Y), rolling 24s audio window, in-player media verification, Installer/ModelManager + slim JeffV4 + SHA-256 + RAM profile, continuous salience-weighted World Model memory, request identity (35B new/continue/retry), question click-block, bare-homepage & multi-clause & residual-goal continuation, 20-step/16-vision iterative video scrub + un-gridded describe Vision + set_slider/drag/click_at + .noText local Vision, browser-aware open_url + press_key count, Jeff v4 hierarchical schema + EmbeddingGemma 2 hybrid semantic shortlist, SecretRedactor pixel masking, configurable URL API + Keychain/payload/fallback checks, focusedContainer verification, resume from verified step, privacy-safe StepRecord history, DeltaSnapshot cleared/coverage/jitter/window diffs, treeFingerprint + outcome-specific verification + Gemma step 5+ full-snapshot compaction + calm-settle + mismatch hooks, offline local Gemma 4 E2B planner fallback + Qwen-outage failover, window transition OCR reset, dynamic read_screen re-observation, Phase 2B balanced-Jeff fast-path (literal/semantic/escalation/confirm), append-only cross-turn KV prefix cache, Workflow-v2 (Qwen race, GoalChecklist, Blocked-State Guard, Artifact Identity, Wait loop, Jeff Sub-Goal Ranker, Active Menu Surface + Split Button + Bound Target Identity + WF5 Surface-Owner/Region + 36-Control Anchor Survival + Save Destination Guard + Cross-Surface Drag), Qwen activity indicator, post-confirmation continuation, parallel Jeff, Whisper hints, Safari active-tab verify, Order History & Delete safety, look_at_screen Vision + anti-hallucination gate, privacy gate, M5->M6B failover, safety gates, and 22-tool JSON loop passed")

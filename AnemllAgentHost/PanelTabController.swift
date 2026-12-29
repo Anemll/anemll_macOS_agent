@@ -1566,16 +1566,26 @@ final class PanelTabController {
         }
 
         // Property-based readability + hierarchical nested environment path (zero app-name hacks).
-        let embeddedSurface = appProfile == "browser" || appProfile == "electron"
-            || (controlItems.isEmpty && !frontName.isEmpty)
-            || frontFullscreen
-            || (axPartial && controlItems.count < 10)
-        let readability: String = controlItems.isEmpty
-            ? "not_readable"
-            : ((axPartial || embeddedSurface) ? "partial" : "readable")
+        // When the frontmost app has NO open window on this Space (`frontWindowID == nil`),
+        // report `readability: "no_window"` and `embeddedSurface: false` so a windowless app
+        // (e.g. after manually closing its last window) is never mistaken for an active opaque surface.
+        let hasFrontWindow = (frontWindowID != nil)
+        let embeddedSurface = hasFrontWindow && (
+            appProfile == "browser" || appProfile == "electron"
+                || (controlItems.isEmpty && !frontName.isEmpty)
+                || frontFullscreen
+                || (axPartial && controlItems.count < 10)
+        )
+        let readability: String = !hasFrontWindow
+            ? "no_window"
+            : (controlItems.isEmpty
+                ? "not_readable"
+                : ((axPartial || embeddedSurface) ? "partial" : "readable"))
         var hierarchy = ["Local Desktop"]
         if !frontName.isEmpty { hierarchy.append(frontName) }
-        if !frontWindowTitle.isEmpty {
+        if !hasFrontWindow {
+            hierarchy.append("(no open window)")
+        } else if !frontWindowTitle.isEmpty {
             let suffix: String = readability == "not_readable"
                 ? " (opaque nested surface)"
                 : (appProfile == "browser" ? " (web page)" : (embeddedSurface ? " (embedded surface)" : ""))

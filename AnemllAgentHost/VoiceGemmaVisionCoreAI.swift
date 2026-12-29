@@ -269,7 +269,7 @@ final class InProcessGemmaVision: @unchecked Sendable {
         }
 
         // 3. Stream Core AI ANE decode and stop immediately at the first balanced `}` or cancellation.
-        let limit = describeMode ? 112 : 120
+        let limit = describeMode ? 148 : 120
         var out = [Int32](repeating: 0, count: limit)
         var stats = G4Stats()
         var errBuf = [CChar](repeating: 0, count: 4096)

@@ -526,8 +526,32 @@ struct AgentVisualFinding: Equatable, Sendable {
             if let endFence = text.range(of: "```", options: .backwards) { text = String(text[..<endFence.lowerBound]) }
             text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        guard let start = text.firstIndex(of: "{"), let end = text.lastIndex(of: "}"), start < end,
-              let data = String(text[start...end]).data(using: .utf8),
+        guard let start = text.firstIndex(of: "{") else { return nil }
+        let jsonSlice: String
+        if let end = text.lastIndex(of: "}"), start < end {
+            jsonSlice = String(text[start...end])
+        } else if let r = text.range(of: "\"reason\"") {
+            // Graceful salvage when a long 2-sentence blind describe hits max_tokens right before `"}`:
+            // recover the clean description prefix instead of throwing malformedOutput and forcing remote VL.
+            let afterKey = text[r.upperBound...]
+            if let colon = afterKey.firstIndex(of: ":"),
+               let openQuote = afterKey[colon...].firstIndex(of: "\"") {
+                var salvaged = String(afterKey[afterKey.index(after: openQuote)...])
+                    .replacingOccurrences(of: "\\\"", with: "\"")
+                    .replacingOccurrences(of: "\\n", with: " ")
+                    .trimmingCharacters(in: CharacterSet(charactersIn: " \"}\n\r\t\\"))
+                if salvaged.count >= 16 {
+                    if !salvaged.hasSuffix(".") && !salvaged.hasSuffix("!") && !salvaged.hasSuffix("?") {
+                        salvaged += "."
+                    }
+                    return AgentVisualFinding(found: true, label: "", xPct: nil, yPct: nil, reason: salvaged)
+                }
+            }
+            return nil
+        } else {
+            return nil
+        }
+        guard let data = jsonSlice.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else { return nil }
         let found = (obj["found"] as? Bool) ?? false
@@ -3213,8 +3237,13 @@ final class VoiceAgentLoop {
         let sysPrompt = useLocalGemma ? Self.compactLocalSystemPrompt : Self.systemPrompt
         let maxSessionTokens = (server == .m5) ? Self.maxLocalForgeSessionTokens : Self.maxQwenSessionTokens
         let maxSessionMessages = (server == .m5) ? Self.maxLocalForgeSessionMessages : Self.maxQwenSessionMessages
+        let frontWindowDisappeared: Bool = {
+            guard let prev = qwenSessionSnapshot else { return false }
+            return prev.frontWindowID != nil && (initialSnapshot.frontWindowID == nil || initialSnapshot.environment.readability == "no_window")
+        }()
         let canReusePrefix = !useLocalGemma
             && enableCrossTurnPrefixCache
+            && !frontWindowDisappeared
             && qwenSessionServer == server
             && qwenSessionMessages.count >= 3
             && qwenSessionMessages.count < maxSessionMessages
@@ -3559,7 +3588,7 @@ final class VoiceAgentLoop {
         var previousRawSnapshot: AgentWorldSnapshot? = nil
         var previousPromptSnapshot: AgentWorldSnapshot? = previousSessionSnapshot
         var cachedNextSnapshot: AgentWorldSnapshot? = initialSnapshot
-        let appendingSessionPrefix = !useLocalGemma && initialMessages.count > 1
+        var appendingSessionPrefix = !useLocalGemma && initialMessages.count > 1
         var lastSheetTypedText: String? = nil
         var expandControlsOnSurface = false
         var failedActionSignatureCount: [String: Int] = [:]
@@ -4206,6 +4235,23 @@ final class VoiceAgentLoop {
                 snapshotForPrompt = Self.compactForQwenPlanner(snapshot, query: activeSubGoal)
             }
 
+            // If a previously open front window vanished between turns (e.g. user manually closed it,
+            // leaving the frontmost app with `frontWindowID == nil` / `readability == "no_window"`),
+            // reset the cross-turn KV prefix so stale replies about the closed window never override
+            // live desktop reality.
+            if step == 1, appendingSessionPrefix,
+               let prev = previousPromptSnapshot,
+               prev.frontWindowID != nil,
+               (snapshot.frontWindowID == nil || snapshot.environment.readability == "no_window") {
+                appendingSessionPrefix = false
+                previousPromptSnapshot = nil
+                messages = [messages[0]]
+                qwenSessionMessages.removeAll()
+                qwenSessionTokens = 0
+                qwenSessionSnapshot = nil
+                CCTrace.event("agent.session_reset_no_window", ["step": step])
+            }
+
             // Before compacting 4K-context local Gemma history or approaching 16K remote context limit,
             // force a COMPLETE current desktop snapshot so the planner never receives a delta referencing
             // discarded intermediate messages.
@@ -4257,7 +4303,7 @@ final class VoiceAgentLoop {
                     }
                 }
                 if !appendingSessionPrefix && !recentSummary.isEmpty {
-                    userMsg += "Recent turns (may be stale — never claim a target is absent from prior turns without checking live controls or read_screen): \(recentSummary)\n"
+                    userMsg += "Recent turns (historical ONLY — never trust prior turns over the live snapshot above; if live readability is \"no_window\", no window is open now): \(recentSummary)\n"
                 }
                 if !relevantEarlierSummary.isEmpty {
                     userMsg += "Relevant earlier context (recalled from this session): \(relevantEarlierSummary)\n"
