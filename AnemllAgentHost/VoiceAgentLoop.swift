@@ -590,6 +590,7 @@ enum AgentToolCall: Equatable, Sendable {
     case switchSpace(direction: String)
     case click(target: String, doubleClick: Bool = false, anchorID: Int? = nil, controlID: String? = nil)
     case clickAt(xPct: Double, yPct: Double, doubleClick: Bool = false)
+    case shiftClick(anchorID: Int? = nil, xPct: Double? = nil, yPct: Double? = nil)
     case drag(
         fromXPct: Double = 0,
         fromYPct: Double = 0,
@@ -748,6 +749,9 @@ enum AgentToolCall: Equatable, Sendable {
         case "click":
             let anchorID = (obj["anchor_id"] as? Int) ?? (obj["anchor_id"] as? String).flatMap(Int.init)
             let controlID = str("control_id")
+            if (obj["shift"] as? Bool) == true, let aid = anchorID {
+                return .shiftClick(anchorID: aid, xPct: nil, yPct: nil)
+            }
             let target = str("target") ?? controlID ?? (anchorID.map { "#\($0)" } ?? "")
             guard !target.isEmpty, VoiceCommand.usableText(target) else { return nil }
             let dbl = (obj["double_click"] as? Bool) ?? false
@@ -765,6 +769,9 @@ enum AgentToolCall: Equatable, Sendable {
                 return v
             }
             guard let xPct = pctVal("x_pct"), let yPct = pctVal("y_pct") else { return nil }
+            if (obj["shift"] as? Bool) == true {
+                return .shiftClick(anchorID: nil, xPct: xPct, yPct: yPct)
+            }
             let dbl = (obj["double_click"] as? Bool) ?? false
             return .clickAt(xPct: xPct, yPct: yPct, doubleClick: dbl)
         case "drag", "drag_select":
@@ -1098,6 +1105,9 @@ enum AgentToolCall: Equatable, Sendable {
             }
         case .click(let target, let dbl, _, _): return "\(dbl ? "Double-clicking" : "Clicking") \(target)…"
         case .clickAt(let x, let y, let dbl): return "\(dbl ? "Double-clicking" : "Clicking") (\(Int(x.rounded()))%, \(Int(y.rounded()))%)…"
+        case .shiftClick(let aid, let x, let y):
+            if let aid { return "Extending selection to #\(aid)…" }
+            return "Extending selection to (\(Int((x ?? 0).rounded()))%, \(Int((y ?? 0).rounded()))%)…"
         case .drag(let fx, let fy, let tx, let ty, let fa, let fc, let ta, let tc, _):
             if fa != nil || fc != nil || ta != nil || tc != nil {
                 let src = fc ?? fa.map { "#\($0)" } ?? "(\(Int(fx.rounded()))%, \(Int(fy.rounded()))%)"
@@ -1192,6 +1202,9 @@ enum AgentToolCall: Equatable, Sendable {
         case .switchSpace(let dir): return "switch_space(\(dir))"
         case .click(let target, let dbl, _, _): return "\(dbl ? "double_click" : "click")(\(String(target.prefix(36))))"
         case .clickAt(let x, let y, let dbl): return "\(dbl ? "double_click_at" : "click_at")(\(Int(x.rounded()))%,\(Int(y.rounded()))%)"
+        case .shiftClick(let aid, let x, let y):
+            if let aid { return "shift_click(#\(aid))" }
+            return "shift_click(\(Int((x ?? 0).rounded()))%,\(Int((y ?? 0).rounded()))%)"
         case .drag(let fx, let fy, let tx, let ty, let fa, let fc, let ta, let tc, _):
             if fa != nil || fc != nil || ta != nil || tc != nil {
                 let src = fc ?? fa.map { "#\($0)" } ?? "\(Int(fx.rounded()))%,\(Int(fy.rounded()))%"
@@ -1238,6 +1251,9 @@ enum AgentToolCall: Equatable, Sendable {
             return "\(dbl ? "double_click" : "click")(\(target)\(suffix))"
         case .clickAt(let x, let y, let dbl):
             return "\(dbl ? "double_click_at" : "click_at")(\(Int(x.rounded()))%, \(Int(y.rounded()))%)"
+        case .shiftClick(let aid, let x, let y):
+            if let aid { return "shift_click(#\(aid))" }
+            return "shift_click(\(Int((x ?? 0).rounded()))%, \(Int((y ?? 0).rounded()))%)"
         case .drag(let fx, let fy, let tx, let ty, let fa, let fc, let ta, let tc, _):
             if fa != nil || fc != nil || ta != nil || tc != nil {
                 let src = fc ?? fa.map { "#\($0)" } ?? "\(Int(fx.rounded()))%,\(Int(fy.rounded()))%"
@@ -2751,7 +2767,7 @@ final class VoiceAgentLoop {
     - {"tool":"switch_space","direction":"main"|"left"|"right"|"mission_control"} — use `"main"` when `front_fullscreen:true`
     - {"tool":"click","target":"Home","double_click":false,"control_id":"c4"} — pass EITHER `control_id` (from `controls`) OR `anchor_id` (an exact ID from `screen_text`, never invented), never both; `double_click:true` for list rows
     - {"tool":"click_at","x_pct":35,"y_pct":62,"double_click":false} — window-relative % point ONLY after locating it via `look_at_screen` (never guess blind coordinates)
-    - {"tool":"drag","from_x_pct":15,"from_y_pct":50,"to_x_pct":50,"to_y_pct":50} — or {"tool":"drag","from_anchor_id":35,"to_anchor_id":80,"mode":"select"} (text selection uses exact start-line left edge to end-line right edge; use `from_anchor_id`/`to_control_id` for desktop/Finder moves)
+    - {"tool":"drag","from_x_pct":15,"from_y_pct":50,"to_x_pct":50,"to_y_pct":50} — or {"tool":"drag","from_anchor_id":35,"to_anchor_id":80,"mode":"select"} (text selection uses exact start-line left edge to end-line right edge; for text taller than one pane, click the start line, scroll to the end, then click the end line with `"shift":true` before `cmd+c`; use `from_anchor_id`/`to_control_id` for desktop/Finder moves)
     - {"tool":"set_slider","percent":50,"target":"seek","inspect":false} — set exposed AXSlider 0..100%; `scrub`/`seek` ALWAYS targets a video/media timeline (NEVER page `scroll`): if currently on a video search results page, click/open the matching video first, then prefer `set_slider` (for iterative visual searches across videos, pass `"inspect":true` on `set_slider` or seek `press_key` to seek AND visually describe the new frame in ONE step, avoiding separate `look_at_screen` turns) or focused seek keys (`["9"]`/`["end"]`, `["5"]`, `["left"]`/`["j"]`) if no slider is exposed
     - {"tool":"type_text","text":"...","submit":false,"replace":false} — types into the currently focused field ONLY (click a field first if unfocused; `replace:true` ONLY in browser search/URL bars; never pass a `"target"` key)
     - {"tool":"press_key","keys":["cmd","l"],"count":1} — `count` 1..10 repeats cleanly (`["5"]`, `["9"]`, `["right"]`, `["left"]`, `["j"]`, `["space"]`, `["cmd","p"]`)
@@ -4487,8 +4503,8 @@ final class VoiceAgentLoop {
             // numbered OCR lines so Qwen sees exact layout + boundaries in 1 call (~560 ms in-stream
             // with ~98% KV cache reuse, eliminating separate cache-evicting qwen-vl calls).
             let isOpaqueOrPartialSurface = snapshot.environment.readability == "not_readable"
-                || snapshot.environment.readability == "partial"
                 || snapshot.environment.embeddedSurface
+                || (snapshot.environment.readability == "partial" && snapshot.controls.count <= 12)
             let autoVisionSurfaceKey = "\(snapshot.frontPID ?? 0):\(snapshot.frontWindowID ?? 0):\(snapshot.frontWindow)"
             let shouldAutoAttachInlineVision = canAttachInlineVision
                 && pendingInlineImageBase64 == nil
@@ -6134,7 +6150,20 @@ final class VoiceAgentLoop {
 
                 // Clear stale OCR and allow fresh OCR + visual inspection after any UI-mutating action
                 // (enables iterative click/seek/scroll -> inspect loops inside the same window).
-                if case .clipboardSet = call { } else {
+                let keepsWindowOCRLayout: Bool = {
+                    if case .clipboardSet = call { return true }
+                    if case .pressKey(let keys, let count) = call, count == 1,
+                       AgentToolCall.canonicalKeys(keys) == ["cmd", "c"] {
+                        return true
+                    }
+                    if case .drag(_, _, _, _, let fa, _, let ta, _, let dragMode) = call,
+                       (dragMode == "select" || (fa != nil && ta != nil && snapshot.frontApp.caseInsensitiveCompare("Finder") != .orderedSame)) {
+                        return true
+                    }
+                    if case .shiftClick = call { return true }
+                    return false
+                }()
+                if !keepsWindowOCRLayout {
                     lastOCR = []
                     if case .drag = call { lastDesktopOCR = [] }
                     didReadScreen = false
@@ -6144,6 +6173,13 @@ final class VoiceAgentLoop {
                     unchangedConsecutiveOCRReads = 0
                     consecutiveVisionWithoutAction = 0
                     failedLocateCallsOnSurface = 0
+                    // Clicking or scrolling inside a low-control/terminal surface can change pane
+                    // contents without changing windowID/title — attach a fresh inline screenshot next step.
+                    switch call {
+                    case .click, .scroll:
+                        if isOpaqueOrPartialSurface { lastAutoVisionSurfaceKey = nil }
+                    default: break
+                    }
                 }
 
                 // Verify mutating steps that have an outcome contract, claim done=true, operate inside a
@@ -6628,16 +6664,22 @@ final class VoiceAgentLoop {
                     }
                 }
 
+                let shouldPostSelectionGlance: Bool = {
+                    if case .shiftClick = call { return true }
+                    if case .drag(_, _, _, _, let fa, _, let ta, _, let dragMode) = call {
+                        return dragMode == "select" || (fa != nil && ta != nil && snapshot.frontApp.caseInsensitiveCompare("Finder") != .orderedSame)
+                    }
+                    return false
+                }()
                 if didExecuteAction, !stepDone, canAttachInlineVision,
                    inlineImagesAttachedThisTurn < maxInlineImagesPerTurn,
-                   case .drag(_, _, _, _, let fa, _, let ta, _, let dragMode) = call,
-                   (dragMode == "select" || (fa != nil && ta != nil && snapshot.frontApp.caseInsensitiveCompare("Finder") != .orderedSame)) {
-                    // Post-drag visual verification glance (Claude's #3): let Qwen see the actual
+                   shouldPostSelectionGlance {
+                    // Post-selection visual verification glance (Claude's #3): let Qwen see the actual
                     // highlight in-stream (~560 ms, 98%+ KV hit) before pressing cmd+c.
                     if let frame = await runtime.captureScreen("full") {
                         let jpeg = frame.cleanJpegData ?? frame.jpegData
                         pendingInlineImageBase64 = jpeg.base64EncodedString()
-                        pendingInlineImageHint = "Post-drag verification screenshot attached: confirm the highlight covers the intended text before pressing cmd+c (or drag again to extend it)."
+                        pendingInlineImageHint = "Post-selection verification screenshot attached: confirm the highlight covers the intended text before pressing cmd+c (or adjust/extend it)."
                         CCTrace.event("agent.inline_vision", ["step": step, "bytes": jpeg.count, "reason": 3])
                     }
                 }

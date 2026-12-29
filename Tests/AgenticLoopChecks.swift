@@ -4631,6 +4631,8 @@ struct AgenticLoopChecks {
             let parsedDragSelect = AgentToolCall.parse(raw: #"{"tool":"drag_select","from_id":35,"to_id":80}"#)
             precondition(parsedDragSelect == .drag(fromXPct: 0, fromYPct: 0, toXPct: 0, toYPct: 0, fromAnchorID: 35, fromControlID: nil, toAnchorID: 80, toControlID: nil, mode: "select"),
                          "drag_select with from_id/to_id must parse with mode='select': \(String(describing: parsedDragSelect))")
+            precondition(AgentToolCall.parse(raw: #"{"tool":"click","anchor_id":80,"shift":true}"#) == .shiftClick(anchorID: 80, xPct: nil, yPct: nil),
+                         "click with shift:true must parse into shiftClick for cross-scroll selection")
             let mmLoop = VoiceAgentLoop()
             mmLoop.enableInlineMultimodalVision = true
             var mmStep = 0

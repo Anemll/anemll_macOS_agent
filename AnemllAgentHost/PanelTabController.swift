@@ -2793,6 +2793,60 @@ final class PanelTabController {
                 return "\(doubleClick ? "Double-clicked" : "Clicked") (\(Int(xPct.rounded()))%, \(Int(yPct.rounded()))%) in \(appName)."
             }
 
+        case .shiftClick(let anchorID, let xPct, let yPct):
+            let app = try verifyBoundForeground(snapshot: snapshot)
+            let pid = app.processIdentifier
+            let appName = app.localizedName ?? "app"
+            voice.releasePanelFocus?()
+            if !app.isActive {
+                if #available(macOS 14, *) { NSApp.yieldActivation(to: app) }
+                app.activate(options: [])
+            }
+            try await Task.sleep(for: .milliseconds(60))
+            pages.scene.refresh()
+            return try await ActionCoordinator.shared.perform {
+                guard let win = self.world.model.frontWindow, win.pid == pid else {
+                    throw VoiceFailure("No active \(appName) window found for Shift-click.")
+                }
+                if let expectedWin = snapshot.frontWindowID, win.id != expectedWin {
+                    throw VoiceFailure("Active window in \(appName) changed since observation. Re-observing.")
+                }
+                let pt: CGPoint
+                let label: String
+                if let aid = anchorID {
+                    guard let hit = ocr.first(where: { $0.id == aid }) else {
+                        throw VoiceFailure("Anchor #\(aid) is not in the current screen_text — call read_screen first.")
+                    }
+                    let endX = hit.x2.map { min(win.bounds.maxX - 2, CGFloat($0 + 4)) } ?? CGFloat(hit.x)
+                    pt = CGPoint(x: endX, y: CGFloat(hit.y))
+                    label = "“\(hit.text)”"
+                } else if let xp = xPct, let yp = yPct {
+                    pt = CGPoint(
+                        x: win.bounds.minX + (xp / 100.0) * win.bounds.width,
+                        y: win.bounds.minY + (yp / 100.0) * win.bounds.height
+                    )
+                    label = "(\(Int(xp.rounded()))%, \(Int(yp.rounded()))%)"
+                } else {
+                    throw VoiceFailure("Shift-click requires anchor_id or x_pct/y_pct.")
+                }
+                let exp = AgentPointer.exposure(pid: pid, bounds: win.bounds, id: win.id)
+                guard win.bounds.contains(pt), exp?.contains(CGRect(x: pt.x - 1, y: pt.y - 1, width: 2, height: 2)) == true else {
+                    throw VoiceFailure("Shift-click target \(label) is covered or outside \(appName).")
+                }
+                self.cursorOverlay?.indicateAction(to: .screen(pt, surface: .init(id: win.id, pid: pid)), activity: .press)
+                let beforePB = NSPasteboard.general.changeCount
+                let ok = ScreenAndInput.click(at: pt, flags: .maskShift)
+                guard ok else { throw VoiceFailure("Couldn’t Shift-click \(label) in \(appName).") }
+                try? await Task.sleep(for: .milliseconds(80))
+                let afterPB = NSPasteboard.general.changeCount
+                if afterPB != beforePB {
+                    let chars = NSPasteboard.general.string(forType: .string)?.count ?? 0
+                    CCTrace.event("agent.clipboard_drag", ["changed": 1, "chars": chars, "shift": 1])
+                    return "Extended selection to \(label) in \(appName) (clipboard auto-copied: \(chars) chars)."
+                }
+                return "Extended selection to \(label) in \(appName)."
+            }
+
         case .drag(let fx, let fy, let tx, let ty, let fromAnchorID, let fromControlID, let toAnchorID, let toControlID, let dragMode):
             let app = try verifyBoundForeground(snapshot: snapshot)
             let pid = app.processIdentifier

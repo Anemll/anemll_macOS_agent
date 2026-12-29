@@ -177,7 +177,7 @@ enum ScreenAndInput {
         return info
     }
 
-    static func click(at point: CGPoint, button: CGMouseButton = .left) -> Bool {
+    static func click(at point: CGPoint, button: CGMouseButton = .left, flags: CGEventFlags = []) -> Bool {
         let (downType, upType): (CGEventType, CGEventType) = switch button {
         case .left: (.leftMouseDown, .leftMouseUp)
         case .right: (.rightMouseDown, .rightMouseUp)
@@ -190,6 +190,10 @@ enum ScreenAndInput {
 
         down.setIntegerValueField(.mouseEventClickState, value: 1)
         up.setIntegerValueField(.mouseEventClickState, value: 1)
+        if !flags.isEmpty {
+            down.flags = flags
+            up.flags = flags
+        }
 
         down.post(tap: .cghidEventTap)
         usleep(10_000)
