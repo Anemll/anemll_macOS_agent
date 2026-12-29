@@ -1227,11 +1227,11 @@ struct AgenticLoopChecks {
 
         // Verify Forge vs standard OpenAI vs reasoning chat payloads.
         let forgeBody = String(data: try VoiceAgentLoop.buildChatPayload(messages: [["role": "user", "content": "hi"]], server: .m6b), encoding: .utf8)!
-        precondition(forgeBody.contains("chat_template_kwargs") && forgeBody.contains("\"max_tokens\":420"))
+        precondition(forgeBody.contains("chat_template_kwargs") && forgeBody.contains("\"max_tokens\":640"))
 
         CustomAPIStore.update(openAICfg, persist: false)
         let stdCustomBody = String(data: try VoiceAgentLoop.buildChatPayload(messages: [["role": "user", "content": "hi"]], server: .custom), encoding: .utf8)!
-        precondition(!stdCustomBody.contains("chat_template_kwargs") && stdCustomBody.contains("\"model\":\"gpt-4.1-mini\"") && stdCustomBody.contains("\"max_tokens\":420"))
+        precondition(!stdCustomBody.contains("chat_template_kwargs") && stdCustomBody.contains("\"model\":\"gpt-4.1-mini\"") && stdCustomBody.contains("\"max_tokens\":640"))
 
         CustomAPIStore.update(gpt5Cfg, persist: false)
         let reasoningBody = String(data: try VoiceAgentLoop.buildChatPayload(messages: [["role": "user", "content": "hi"]], server: .custom), encoding: .utf8)!
@@ -4177,6 +4177,60 @@ struct AgenticLoopChecks {
             _ = try await navLoop.run("open video", server: .m5, runtime: navRT, useLocalGemma: false)
             precondition(sawNoNavNote && navClickedAnchor == 24 && navOpened,
                          "Unchanged browser tab after OCR click must surface no-nav note and retry until real video link opens (note=\(sawNoNavNote), anchor=\(navClickedAnchor), opened=\(navOpened))")
+
+            // (8w) Conditional stopping criteria ("If you see video editor, stop earlier.") must NOT be
+            //      blocked by isImperativeNegation, while imperative "stop" / "please stop" remain blocked.
+            precondition(!VoiceControl.isImperativeNegation(
+                "scrub video 10%, analyze video, scrub another 10% at the time, continue to the ends. When you analyze video, check if you see video editor. If you see video editor, stop earlier."
+            ), "Positive multi-step instruction with conditional 'if you see ..., stop earlier' must NOT be blocked as negation")
+            precondition(!VoiceControl.isImperativeNegation("scroll down and stop when you see pricing"),
+                         "Conditional 'stop when ...' inside a positive instruction must pass negation guard")
+            precondition(VoiceControl.isImperativeNegation("stop"), "Bare 'stop' must remain blocked")
+            precondition(VoiceControl.isImperativeNegation("please stop now"), "'please stop now' must remain blocked")
+            precondition(VoiceControl.isImperativeNegation("stop scrolling immediately"), "Leading 'stop ...' must remain blocked")
+
+            // (8x) Pure structural multi-clause set_slider continuation (zero English word lists):
+            //      "scrub video 10%, analyze video, scrub another 10%..." MUST NOT stop on Step 1 set_slider(done:true),
+            //      while single-clause "scrub to the middle" still completes in 1 step.
+            precondition(VoiceAgentLoop.isEarlyStepForCompoundGoal(
+                call: .setSlider(percent: 10, target: "seek"),
+                utterance: "scrub video 10%, analyze video, scrub another 10% at the time, continue to the ends. When you analyze video, check if you see video editor. If you see video editor, stop earlier.",
+                actionsCompleted: 1
+            ), "Multi-clause iterative scrub+analyze must NOT terminate on Step 1 set_slider")
+            precondition(!VoiceAgentLoop.isEarlyStepForCompoundGoal(
+                call: .setSlider(percent: 50, target: "seek"),
+                utterance: "scrub to the middle",
+                actionsCompleted: 1
+            ), "Single-clause 'scrub to the middle' must still complete in 1 step")
+
+            // (8y) Iterative 12-subgoal plan headroom + per-control `controls_delta` optimization:
+            //      - parseValidatedPlan preserves up to 12 items (not truncated at 6).
+            //      - encodeDeltaJSON emits compact `controls_delta` when only a slider's value changes
+            //        on an otherwise identical control list (preventing 1,100-token/step bloat).
+            let twelveItems = (1...12).map { #"{"goal":"Step \#($0)","expect":"control_changed"}"# }.joined(separator: ",")
+            let parsed12 = VoiceAgentLoop.parseValidatedPlan(raw: #"{"tool":"set_slider","percent":10,"plan":[\#(twelveItems)]}"#)
+            precondition(parsed12?.count == 12, "parseValidatedPlan must keep up to 12 subgoals (got \(parsed12?.count ?? -1))")
+            let baseCtrls = (1...6).map { i in
+                AgentWorldSnapshot.ControlItem(
+                    id: "c\(i)", label: i == 1 ? "Seek slider" : "Button \(i)",
+                    role: i == 1 ? "AXSlider" : "AXButton",
+                    selectedValue: i == 1 ? "10%" : nil,
+                    x: 100 + i * 20, y: 400
+                )
+            }
+            let updatedCtrls = (1...6).map { i in
+                AgentWorldSnapshot.ControlItem(
+                    id: "c\(i)", label: i == 1 ? "Seek slider" : "Button \(i)",
+                    role: i == 1 ? "AXSlider" : "AXButton",
+                    selectedValue: i == 1 ? "20%" : nil,
+                    x: 100 + i * 20, y: 400
+                )
+            }
+            let snapBeforeSlider = AgentWorldSnapshot(frontApp: "Google Chrome", frontWindow: "YouTube", tabs: [], controls: baseCtrls, runningApps: [], installedApps: [], frontPID: 42, frontWindowID: 7)
+            let snapAfterSlider = AgentWorldSnapshot(frontApp: "Google Chrome", frontWindow: "YouTube", tabs: [], controls: updatedCtrls, runningApps: [], installedApps: [], frontPID: 42, frontWindowID: 7)
+            let sliderDelta = VoiceAgentLoop.encodeDeltaJSON(current: snapAfterSlider, previous: snapBeforeSlider)
+            precondition(sliderDelta.contains("\"controls_delta\"") && sliderDelta.contains("\"Seek slider\"") && !sliderDelta.contains("\"Button 6\""),
+                         "Single slider value update must emit compact controls_delta without re-sending unchanged buttons: \(sliderDelta)")
         }
 
         print("AgenticLoopChecks: instant layer, guided step-by-step Yes/No mode, imperative-only negation guard (incl. contrastive X-not-Y), rolling 24s audio window, in-player media verification, Installer/ModelManager + slim JeffV4 + SHA-256 + RAM profile, continuous salience-weighted World Model memory, request identity (35B new/continue/retry), question click-block, bare-homepage & multi-clause & residual-goal continuation, 20-step/16-vision iterative video scrub + un-gridded describe Vision + set_slider/drag/click_at + .noText local Vision, browser-aware open_url + press_key count, Jeff v4 hierarchical schema + EmbeddingGemma 2 hybrid semantic shortlist, SecretRedactor pixel masking, configurable URL API + Keychain/payload/fallback checks, focusedContainer verification, resume from verified step, privacy-safe StepRecord history, DeltaSnapshot cleared/coverage/jitter/window diffs, treeFingerprint + outcome-specific verification + Gemma step 5+ full-snapshot compaction + calm-settle + mismatch hooks, offline local Gemma 4 E2B planner fallback + Qwen-outage failover, window transition OCR reset, dynamic read_screen re-observation, Phase 2B balanced-Jeff fast-path (literal/semantic/escalation/confirm), append-only cross-turn KV prefix cache, Workflow-v2 (Qwen race, GoalChecklist, Blocked-State Guard, Artifact Identity, Wait loop, Jeff Sub-Goal Ranker, Active Menu Surface + Split Button + Bound Target Identity + WF5 Surface-Owner/Region + 36-Control Anchor Survival + Save Destination Guard + Cross-Surface Drag), Qwen activity indicator, post-confirmation continuation, parallel Jeff, Whisper hints, Safari active-tab verify, Order History & Delete safety, look_at_screen Vision + anti-hallucination gate, privacy gate, M5->M6B failover, safety gates, and 22-tool JSON loop passed")

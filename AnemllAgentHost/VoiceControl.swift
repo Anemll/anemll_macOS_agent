@@ -3123,12 +3123,27 @@ final class VoiceControl: ObservableObject {
                 || stripped.contains("press cancel")
                 || stripped.contains("hit cancel")
         )
+        // Allow "stop" when used as a conditional stopping criterion inside a positive multi-step
+        // instruction ("... if you see video editor, stop earlier", "scroll until ... and stop when ...")
+        // or an explicit UI control click ("click stop", "press the stop button"), while always
+        // blocking imperative abort commands ("stop", "please stop", "stop scrolling", "stop doing that").
+        let isConditionalOrUIStop = wordSet.contains("stop")
+            && words.count >= 4
+            && words.first != "stop"
+            && !(words.count >= 2 && words[1] == "stop" && ["please", "no", "hey", "ok", "okay", "wait"].contains(words[0]))
+            && (!wordSet.isDisjoint(with: ["if", "when", "until", "once", "button"])
+                || stripped.contains("click stop")
+                || stripped.contains("press stop")
+                || stripped.contains("hit stop"))
         var imperativeBlockers: Set<Substring> = [
             "don", "dont", "never", "without", "avoid", "stop", "cancel",
             "won", "wont", "shouldn", "shouldnt"
         ]
         if isUICancelCommand {
             imperativeBlockers.remove("cancel")
+        }
+        if isConditionalOrUIStop {
+            imperativeBlockers.remove("stop")
         }
         if !wordSet.isDisjoint(with: imperativeBlockers) { return true }
         // Standalone "no" or clause-leading "no ..." (after positive follow-up stripping above)
