@@ -14,6 +14,7 @@ final class CommandPanel: NSPanel {
     private var keyObservers: [NSObjectProtocol] = []
     private var idleCollapseTimer: DispatchWorkItem?
     private var panelHovering = false
+    private var manuallyCollapsed = false
     var autoCollapseDelay: TimeInterval = 6.0
     private let preferences: UserDefaults
     private static let placementKey = "CommandPanelPlacement"
@@ -51,6 +52,7 @@ final class CommandPanel: NSPanel {
         voice.closePanel = { [weak self] in
             self?.idleCollapseTimer?.cancel()
             self?.idleCollapseTimer = nil
+            self?.manuallyCollapsed = false
             self?.voice.setHUDCollapsed(false)
             self?.orderOut(nil)
         }
@@ -188,6 +190,7 @@ final class CommandPanel: NSPanel {
     func present(makeKey shouldMakeKey: Bool = true) {
         idleCollapseTimer?.cancel()
         idleCollapseTimer = nil
+        manuallyCollapsed = false
         voice.setHUDCollapsed(false)
         if !isVisible {
             restorePosition()
@@ -225,10 +228,11 @@ final class CommandPanel: NSPanel {
         refreshIdleCollapseTimer()
     }
 
-    func collapseToPill() {
+    func collapseToPill(manual: Bool = true) {
         idleCollapseTimer?.cancel()
         idleCollapseTimer = nil
         guard isVisible else { return }
+        manuallyCollapsed = manual
         if isKeyWindow {
             orderOut(nil)
             orderFrontRegardless()
@@ -243,6 +247,7 @@ final class CommandPanel: NSPanel {
     func expandFromPill(focusInput: Bool = true) {
         idleCollapseTimer?.cancel()
         idleCollapseTimer = nil
+        manuallyCollapsed = false
         guard isVisible else {
             present(makeKey: focusInput)
             return
@@ -276,13 +281,29 @@ final class CommandPanel: NSPanel {
         return true
     }
 
+    private func canStayManuallyCollapsed() -> Bool {
+        guard isVisible,
+              (voice.phase == .idle || voice.phase == .listening),
+              voice.transcript.isEmpty,
+              !voice.awaitingAnswer,
+              !voice.isAutoScrolling,
+              !voice.pushToTalkHolding,
+              voice.tabChoice == nil,
+              voice.feedbackID == nil else { return false }
+        return true
+    }
+
     func refreshIdleCollapseTimer() {
         idleCollapseTimer?.cancel()
         idleCollapseTimer = nil
         guard isVisible else { return }
         if voice.hudCollapsed {
-            // Any live activity (speaking, typing, running, confirmation) immediately unfolds the pill.
-            if !isIdleForCollapse(ignoreKeyAndHover: true) {
+            // If manually collapsed while listening passively, stay compact until speech arrives,
+            // an action runs, or confirmation is needed. If auto-collapsed, unfold on any activity.
+            let shouldUnfold = manuallyCollapsed
+                ? !canStayManuallyCollapsed()
+                : !isIdleForCollapse(ignoreKeyAndHover: true)
+            if shouldUnfold {
                 expandFromPill(focusInput: false)
             }
             return
@@ -295,7 +316,7 @@ final class CommandPanel: NSPanel {
                   self.voice.autoCollapseHUD,
                   !self.voice.hudCollapsed,
                   self.isIdleForCollapse(ignoreKeyAndHover: false) else { return }
-            self.collapseToPill()
+            self.collapseToPill(manual: false)
         }
         idleCollapseTimer = item
         DispatchQueue.main.asyncAfter(deadline: .now() + autoCollapseDelay, execute: item)
@@ -520,6 +541,7 @@ private struct CommandEntry: View {
         let latestNeedsAttention = voice.recentCommands.first.map { $0.status == "failed" || $0.status == "awaiting_clarification" } ?? false
         let lostConnection = voice.qwenTest && voice.qwenAvailability.unavailable
         let dotColor: Color = {
+            if listening { return .green }
             if lostConnection { return .red }
             if latestNeedsAttention { return .orange }
             if voice.qwenTest && voice.qwenAvailability == .online { return .green }
@@ -529,40 +551,54 @@ private struct CommandEntry: View {
             HStack(spacing: 6) {
                 Image(nsImage: NSApp.applicationIconImage)
                     .resizable().interpolation(.high).frame(width: 18, height: 18)
-                Circle()
-                    .fill(dotColor)
-                    .frame(width: 6.5, height: 6.5)
-                Text(latestNeedsAttention ? "Retry" : "ANEMLL")
+                if listening {
+                    HStack(spacing: 1.5) {
+                        ForEach(0..<3, id: \.self) { i in
+                            let factor = [0.6, 1.0, 0.7][i]
+                            Capsule().fill(.cyan).frame(width: 2, height: 3 + 10 * factor * voice.meter)
+                        }
+                    }
+                    .animation(.linear(duration: 0.08), value: voice.meter)
+                } else {
+                    Circle()
+                        .fill(dotColor)
+                        .frame(width: 6.5, height: 6.5)
+                }
+                Text(listening ? "Listening" : (latestNeedsAttention ? "Retry" : "ANEMLL"))
                     .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(latestNeedsAttention ? .orange : .white.opacity(0.92))
+                    .foregroundStyle(listening ? .green : (latestNeedsAttention ? .orange : .white.opacity(0.92)))
             }
             .padding(.leading, 8).padding(.vertical, 5)
             .overlay {
                 CollapsedPillDragSurface(onTap: { onExpand(true) })
             }
             Button {
-                onExpand(false)
-                voice.toggle()
+                if listening {
+                    voice.cancel()
+                } else {
+                    onExpand(false)
+                    voice.toggle()
+                }
             } label: {
-                Image(systemName: "mic.slash.fill")
+                Image(systemName: listening ? "mic.fill" : "mic.slash.fill")
                     .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(.red)
+                    .foregroundStyle(listening ? .green : .red)
                     .frame(width: 22, height: 22)
-                    .background(Color.red.opacity(overMic ? 0.30 : 0.16), in: Circle())
-                    .overlay(Circle().strokeBorder(Color.red.opacity(overMic ? 0.85 : 0.55), lineWidth: 0.9))
+                    .background((listening ? Color.green : Color.red).opacity(overMic ? 0.30 : 0.16), in: Circle())
+                    .overlay(Circle().strokeBorder((listening ? Color.green : Color.red).opacity(overMic ? 0.85 : 0.55), lineWidth: 0.9))
             }
             .buttonStyle(.plain)
             .onHover { overMic = $0 }
             .padding(.trailing, 5)
-            .help("Start listening")
-            .accessibilityLabel("Start listening")
+            .help(listening ? "Listening — click to mute microphone" : "Start listening")
+            .accessibilityLabel(listening ? "Listening, click to mute" : "Start listening")
             .accessibilityIdentifier("ANEMLL.hudCollapsedMic")
         }
         .frame(height: 32)
         .commandGlass(radius: 16)
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(lostConnection ? Color.red.opacity(0.75) : (latestNeedsAttention ? Color.orange.opacity(0.75) : Color.clear), lineWidth: 1.0)
+                .strokeBorder(listening ? Color.green.opacity(0.75) : (lostConnection ? Color.red.opacity(0.75) : (latestNeedsAttention ? Color.orange.opacity(0.75) : Color.clear)), lineWidth: 1.0)
         )
         .accessibilityIdentifier("ANEMLL.hudCollapsedPill")
     }
@@ -896,17 +932,7 @@ private struct CommandEntry: View {
                         .accessibilityIdentifier("ANEMLL.commandRun")
                         .disabled(voice.transcript.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
                     } else if !listening {
-                        Button { onCollapse() } label: {
-                            Image(systemName:"chevron.up")
-                                .font(.system(size:10.5,weight:.semibold))
-                                .foregroundStyle(.white.opacity(0.72))
-                                .frame(width:20,height:22)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .help("Collapse HUD to compact pill")
-                        .accessibilityLabel("Collapse HUD")
-                        .accessibilityIdentifier("ANEMLL.hudCollapse")
+                        collapseHUDButton
                         Button { voice.toggle() } label: {
                             Image(systemName:"mic.slash.fill").font(.system(size:14,weight:.semibold))
                                 .foregroundStyle(.red)
@@ -920,6 +946,7 @@ private struct CommandEntry: View {
                         .accessibilityLabel("Microphone muted, click to start listening")
                         .accessibilityIdentifier("ANEMLL.commandMic")
                     } else {
+                        collapseHUDButton
                         Button { voice.cancel() } label: {
                             Image(systemName:"mic.fill").font(.system(size:14,weight:.semibold))
                                 .foregroundStyle(.green)
@@ -947,6 +974,22 @@ private struct CommandEntry: View {
         .padding(.leading,8).padding(.trailing,6).padding(.vertical,5)
         .frame(width:error || listening || voice.qwenTest || voice.transcript.count > 24 ? 360 : 240)
         .commandGlass()
+    }
+
+    private var collapseHUDButton: some View {
+        Button { onCollapse() } label: {
+            Image(systemName: "chevron.up")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.85))
+                .frame(width: 24, height: 24)
+                .background(Color.white.opacity(0.10), in: Circle())
+                .overlay(Circle().strokeBorder(Color.white.opacity(0.20), lineWidth: 0.75))
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .help("Collapse HUD to compact pill")
+        .accessibilityLabel("Collapse HUD")
+        .accessibilityIdentifier("ANEMLL.hudCollapse")
     }
 
     private var listeningBadge: some View {
