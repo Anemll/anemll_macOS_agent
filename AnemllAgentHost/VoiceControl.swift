@@ -272,6 +272,8 @@ final class VoiceControl: ObservableObject {
     private var lastTurnWasPushToTalk = false
     @Published private(set) var previewOnly = false
     @Published private(set) var guidedMode = UserDefaults.standard.bool(forKey: "cc.guidedMode")
+    @Published private(set) var autoCollapseHUD: Bool = (UserDefaults.standard.object(forKey: "cc.autoCollapseHUD") as? Bool) ?? true
+    @Published var hudCollapsed = false
     @Published var expandRecentHistory = false
     @Published private(set) var focusInputRequest: UInt64 = 0
     private var clearTurn = false
@@ -306,6 +308,25 @@ final class VoiceControl: ObservableObject {
         UserDefaults.standard.set(enabled, forKey: "cc.guidedMode")
         CCTrace.event("voice.guided_mode", ["enabled": enabled ? 1 : 0])
         status = enabled ? "Guided Mode ON · Confirming every step" : "Guided Mode OFF"
+    }
+
+    func setAutoCollapseHUD(_ enabled: Bool) {
+        autoCollapseHUD = enabled
+        UserDefaults.standard.set(enabled, forKey: "cc.autoCollapseHUD")
+        if !enabled && hudCollapsed {
+            hudCollapsed = false
+        }
+        CCTrace.event("voice.hud_auto_collapse", ["enabled": enabled ? 1 : 0])
+    }
+
+    func setHUDCollapsed(_ collapsed: Bool) {
+        guard hudCollapsed != collapsed else { return }
+        hudCollapsed = collapsed
+        CCTrace.event("voice.hud_collapse", ["collapsed": collapsed ? 1 : 0])
+    }
+
+    func requestInputFocus() {
+        focusInputRequest &+= 1
     }
 
     func preview(_ action: String) -> String {

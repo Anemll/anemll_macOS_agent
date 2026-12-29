@@ -2350,9 +2350,9 @@ final class VoiceAgentLoop {
     - {"tool":"quit_app","name":"Safari","done":true} — quit an app
     - {"tool":"switch_space","direction":"main"|"left"|"right"|"mission_control","done":true}
     - {"tool":"click","target":"Sign In","control_id":"c3","done":true} — click a visible control from `controls` or `anchor_id` from `screen_text`
-    - {"tool":"click_at","x_pct":50,"y_pct":88} — click a window-relative percentage point (e.g. unlabeled video timeline/icon)
-    - {"tool":"drag","from_x_pct":15,"from_y_pct":88,"to_x_pct":50,"to_y_pct":88} — or cross-surface {"tool":"drag","from_anchor_id":501,"to_control_id":"c12"} / `to_anchor_id` (e.g. desktop icon to Finder folder)
-    - {"tool":"set_slider","percent":50,"target":"seek"} — set an exposed AXSlider / media seek bar directly to 0–100%
+    - {"tool":"click_at","x_pct":35,"y_pct":62} — click a window-relative percentage point ONLY after locating it via `look_at_screen` (never guess blind coordinates)
+    - {"tool":"drag","from_x_pct":15,"from_y_pct":50,"to_x_pct":50,"to_y_pct":50} — or cross-surface {"tool":"drag","from_anchor_id":501,"to_control_id":"c12"} / `to_anchor_id` (e.g. desktop icon to Finder folder)
+    - {"tool":"set_slider","percent":50,"target":"seek"} — set an exposed AXSlider / media seek bar directly to 0–100% (if unavailable, focus the player and use `press_key` `["5"]` for 50% or `["right"]`/`["left"]`)
     - {"tool":"type_text","text":"...","submit":false,"replace":false,"done":true}
     - {"tool":"press_key","keys":["cmd","l"],"count":1,"done":true}
     - {"tool":"press_menu","path":["View","Exit Full Screen"],"done":true}
@@ -2370,6 +2370,46 @@ final class VoiceAgentLoop {
     - If the user asks a question about open windows or tabs, answer directly using `reply` from `windows`/`tabs` — never click or open anything.
     - Include `"done":true` when one tool finishes the request; omit `"done":true` if another step is needed.
     """
+
+    /// Language-agnostic structural check for numeric media timestamps (e.g. "0:15", "1:10 / 2:20", "01:02:03").
+    static func isMediaTimestampLabel(_ raw: String) -> Bool {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard s.contains(":"), s.count >= 3, s.count <= 24 else { return false }
+        let allowed = CharacterSet.decimalDigits.union(CharacterSet(charactersIn: ":/ -"))
+        guard s.unicodeScalars.allSatisfy({ allowed.contains($0) }) else { return false }
+        let digits = s.unicodeScalars.filter { CharacterSet.decimalDigits.contains($0) }.count
+        return digits >= 2
+    }
+
+    /// Evaluates whether a visual locate result returned an unrelated/hallucinated label.
+    /// OCR-snapped numeric media timestamps (e.g. "0:15 / 2:20") are accepted cleanly; unsnapped
+    /// labels with zero lexical overlap against the visual query are rejected (and trigger
+    /// remote Vision escalation when returned by local Gemma Vision).
+    static func isUnrelatedVisualLabel(
+        label: String,
+        query: String,
+        utterance: String,
+        effectiveScope: String,
+        snapped: Bool,
+        xPct: Double,
+        yPct: Double
+    ) -> Bool {
+        let labelLower = label.lowercased()
+        let isPromptEcho = !label.isEmpty
+            && label.count >= 24
+            && utterance.lowercased().contains(String(labelLower.prefix(20)))
+        let isUnverifiedDesktopCenter = (effectiveScope == "desktop")
+            && !snapped
+            && abs(xPct - 50.0) < 0.5 && abs(yPct - 50.0) < 0.5
+        if isPromptEcho || isUnverifiedDesktopCenter { return true }
+        guard !label.isEmpty else { return false }
+        if snapped && isMediaTimestampLabel(label) { return false }
+        let hasSpecificQuery = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && query.caseInsensitiveCompare(utterance) != .orderedSame
+        if hasLexicalOverlap(query: query, label: label) { return false }
+        if !hasSpecificQuery && hasLexicalOverlap(query: utterance, label: label) { return false }
+        return true
+    }
 
     /// Compacts a world snapshot for the 4K-context in-process Gemma 4 E2B planner so
     /// Step 1 stays fast (~0.4–0.6 s) while preserving the active tab, input fields, and relevant targets.
@@ -2467,9 +2507,9 @@ final class VoiceAgentLoop {
     - {"tool":"switch_tab","index":2} | {"tool":"close_tab"} | {"tool":"close_window","app":"..."} | {"tool":"quit_app","name":"..."}
     - {"tool":"switch_space","direction":"main"|"left"|"right"|"mission_control"} — use `"main"` when `front_fullscreen:true`
     - {"tool":"click","target":"Home","double_click":false,"control_id":"c4"} — pass EITHER `control_id` (from `controls`) OR `anchor_id` (from `screen_text`), never both; `double_click:true` for list rows
-    - {"tool":"click_at","x_pct":50,"y_pct":88,"double_click":false} — window-relative % point (unlabeled controls/timeline)
-    - {"tool":"drag","from_x_pct":15,"from_y_pct":88,"to_x_pct":50,"to_y_pct":88} — or cross-surface {"tool":"drag","from_anchor_id":501,"to_control_id":"c12"} / `to_anchor_id` (e.g. desktop icon into Finder folder)
-    - {"tool":"set_slider","percent":50,"target":"seek"} — set exposed AXSlider 0..100%
+    - {"tool":"click_at","x_pct":35,"y_pct":62,"double_click":false} — window-relative % point ONLY after locating it via `look_at_screen` (never guess blind coordinates)
+    - {"tool":"drag","from_x_pct":15,"from_y_pct":50,"to_x_pct":50,"to_y_pct":50} — or cross-surface {"tool":"drag","from_anchor_id":501,"to_control_id":"c12"} / `to_anchor_id` (e.g. desktop icon into Finder folder)
+    - {"tool":"set_slider","percent":50,"target":"seek"} — set exposed AXSlider 0..100% (if no slider is exposed, prefer focused seek keys `press_key` `["5"]` for 50% / `["right"]`/`["left"]` over guessing coordinates)
     - {"tool":"type_text","text":"...","submit":false,"replace":false} — types into the currently focused field ONLY (click a field first if unfocused; `replace:true` ONLY in browser search/URL bars; never pass a `"target"` key)
     - {"tool":"press_key","keys":["cmd","l"],"count":1} — `count` 1..10 repeats cleanly (`["5"]`, `["right"]`, `["space"]`, `["cmd","p"]`)
     - {"tool":"press_menu","path":["View","Exit Full Screen"]} — prefer exact paths from `menus`
@@ -3229,6 +3269,7 @@ final class VoiceAgentLoop {
         var consecutiveVisionWithoutAction = 0
         var lastVisionRegion = ""
         var lastVisionFound = false
+        var lastVisionLocateFailedOnSurface = false
         // Separate raw uncompacted observation freshness (`previousRawSnapshot`) from projected
         // prompt delta encoding (`previousPromptSnapshot`) so compacting 36->28 controls NEVER
         // spuriously invalidates live OCR or visual anchors (#901) on a still screen!
@@ -3567,17 +3608,31 @@ final class VoiceAgentLoop {
             if let localEngine {
                 if let localFinding = try? await localEngine(frame, fullQuery, region) {
                     let check = resolveFinding(localFinding)
-                    // Accept local Gemma Vision when there is NO contradictory OCR text mismatch:
-                    // negative finding, scene check (no xy), unlabeled graphic control (.noText),
-                    // or OCR-snapped text control.
+                    // Accept local Gemma Vision when there is NO contradictory OCR text mismatch and
+                    // (for locate mode with a named label) the label isn't an unsnapped unrelated guess
+                    // (e.g. hallucinated "2:00:01" at default 50%,88%), which should escalate to remote VL!
+                    let localUnrelatedUnsnapped: Bool = {
+                        guard frame.verifyPoint != nil, !isDescribe, localFinding.found, check.hasXY, !check.snapped,
+                              let lx = localFinding.xPct, let ly = localFinding.yPct else { return false }
+                        return Self.isUnrelatedVisualLabel(
+                            label: localFinding.label,
+                            query: query,
+                            utterance: text,
+                            effectiveScope: effectiveScope,
+                            snapped: false,
+                            xPct: lx,
+                            yPct: ly
+                        )
+                    }()
                     let verifiedLocal = check.mismatch == nil
+                        && !localUnrelatedUnsnapped
                         && (!localFinding.found || !check.hasXY || localFinding.label.isEmpty || check.snapped || check.hadNoText || frame.verifyPoint == nil)
                     if verifiedLocal {
                         finding = localFinding
                         resolved = check
                         usedLocalVision = true
                     } else {
-                        CCTrace.event("agent.vision_local_fallback", ["step": step, "mismatch": check.mismatch != nil ? 1 : 0, "unsnapped": !check.snapped ? 1 : 0])
+                        CCTrace.event("agent.vision_local_fallback", ["step": step, "mismatch": check.mismatch != nil ? 1 : 0, "unsnapped": !check.snapped ? 1 : 0, "unrelated": localUnrelatedUnsnapped ? 1 : 0])
                     }
                 } else {
                     CCTrace.event("agent.vision_local_fallback", ["step": step, "error": 1])
@@ -3634,6 +3689,7 @@ final class VoiceAgentLoop {
                 "redacted": frame.redactedCount
             ])
             if let observed = mismatchObserved {
+                if !isDescribe { lastVisionLocateFailedOnSurface = true }
                 let safeList = observed.prefix(6).compactMap { QwenPrivacy.name($0) ?? String($0.prefix(32)) }.joined(separator: ", ")
                 return "Visual check rejected: “\(finding.label)” is NOT at that location — the visible text there actually reads [\(safeList)]. Do not click it; check whether the requested item is absent or in another window."
             }
@@ -3644,36 +3700,25 @@ final class VoiceAgentLoop {
             if finding.found, let xPct = finding.xPct, let yPct = finding.yPct {
                 let rawLabel = finding.label.isEmpty ? query : finding.label
                 let safeLabel = QwenPrivacy.name(rawLabel) ?? String(rawLabel.prefix(64))
-                // Strict target evidence:
-                // 1) Reject VLM prompt-echo hallucinations (returning the user utterance itself as label,
-                //    e.g. "PSE is still on deskotp, retry (focus: PSE document)"),
-                // 2) Reject unverified centered (50%, 50%) desktop guesses lacking OCR snap,
-                // 3) When planner supplied a specific visual `query`, require lexical overlap against
-                //    `query` itself (never letting incidental utterance words rescue an unrelated button).
-                let labelLower = finding.label.lowercased()
-                let isPromptEcho = !finding.label.isEmpty
-                    && finding.label.count >= 24
-                    && text.lowercased().contains(String(labelLower.prefix(20)))
-                let isUnverifiedDesktopCenter = (effectiveScope == "desktop")
-                    && !snapped
-                    && abs(xPct - 50.0) < 0.5 && abs(yPct - 50.0) < 0.5
-                let hasSpecificQuery = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    && query.caseInsensitiveCompare(text) != .orderedSame
-                let unrelatedLabel: Bool = {
-                    if isPromptEcho || isUnverifiedDesktopCenter { return true }
-                    guard !finding.label.isEmpty else { return false }
-                    if Self.hasLexicalOverlap(query: query, label: finding.label) { return false }
-                    if !hasSpecificQuery && Self.hasLexicalOverlap(query: text, label: finding.label) { return false }
-                    return true
-                }()
+                let unrelatedLabel = Self.isUnrelatedVisualLabel(
+                    label: finding.label,
+                    query: query,
+                    utterance: text,
+                    effectiveScope: effectiveScope,
+                    snapped: snapped,
+                    xPct: xPct,
+                    yPct: yPct
+                )
                 if unrelatedLabel {
                     lastVisionFound = false
+                    lastVisionLocateFailedOnSurface = true
                     CCTrace.event("agent.vision_unrelated_rejected", ["step": step, "scope": effectiveScope == "desktop" ? 1 : 0])
                     let scopeHint = effectiveScope == "window"
                         ? " Try read_screen, look_at_screen with scope:\"desktop\" if the item is on the desktop, or another region."
                         : " Use read_screen with scope:\"desktop\" for accurate desktop OCR instead."
                     return "Visual check did not locate “\(String(query.prefix(48)))” in \(effectiveScope)/\(region) — saw unrelated label “\(safeLabel)”. Do not click it.\(scopeHint)"
                 }
+                lastVisionLocateFailedOnSurface = false
                 let maxExistingID = max(lastOCR.map(\.id).max() ?? 900, lastDesktopOCR.map(\.id).max() ?? 900)
                 let anchorID = max(901, maxExistingID + 1)
                 let posPrefix = effectiveScope == "desktop" ? "desktop visual" : "visual"
@@ -3688,8 +3733,10 @@ final class VoiceAgentLoop {
                 return "Visual look found “\(safeLabel)” at anchor_id=\(anchorID) (\(Int(xPct.rounded()))%, \(Int(yPct.rounded()))%).\(note)"
             }
             if finding.found {
+                lastVisionLocateFailedOnSurface = false
                 return "Visual look: \(finding.reason.isEmpty ? finding.label : finding.reason)"
             }
+            lastVisionLocateFailedOnSurface = true
             if region == "full" {
                 let zoomHint = effectiveScope == "desktop"
                     ? " (You can call look_at_screen with scope:\"desktop\" and region:\"right\" or \"left\", or read_screen with scope:\"desktop\".)"
@@ -3752,6 +3799,7 @@ final class VoiceAgentLoop {
                     consecutiveVisionWithoutAction = 0
                     lastVisionRegion = ""
                     lastVisionFound = false
+                    lastVisionLocateFailedOnSurface = false
                     expandControlsOnSurface = false
                     failedActionSignatureCount.removeAll()
                 } else {
@@ -4774,6 +4822,24 @@ final class VoiceAgentLoop {
                             }
                         }
                     }
+                }
+                if case .clickAt = call, lastVisionLocateFailedOnSurface {
+                    let blindMsg = "Refused blind click_at: the previous visual lookup did not locate a valid target on this surface. Call look_at_screen on another region, or use set_slider / focused media seek keys (press_key [\"5\"] for 50%, [\"right\"]/[\"left\"]) instead of guessing coordinates."
+                    CCTrace.event("agent.blind_click_at_blocked", ["step": step])
+                    mutateTask(id: currentTaskID) {
+                        $0.steps.append(.init(step: step, tool: call.safeHistoryLabel, status: .contradicted, detail: "Blocked blind click_at after failed visual locate"))
+                    }
+                    if step < stepLimit {
+                        receipts.append(blindMsg)
+                        continue
+                    }
+                    mutateTask(id: currentTaskID) {
+                        $0.status = "awaiting_clarification"
+                        $0.pending = String(blindMsg.prefix(160))
+                        $0.summary = String(blindMsg.prefix(160))
+                    }
+                    recordMemory(goal: text, app: snapshot.frontApp, outcome: blindMsg)
+                    return .replied(blindMsg)
                 }
                 if case .drag(let fx, let fy, let tx, let ty, let fa, let fc, let ta, let tc) = call {
                     let samePct = (fa == nil && fc == nil && ta == nil && tc == nil) && hypot(fx - tx, fy - ty) < 2.0

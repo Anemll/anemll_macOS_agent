@@ -2918,23 +2918,54 @@ final class PanelTabController {
                 guard let win = self.world.model.frontWindow, win.pid == pid else {
                     throw VoiceFailure("No active \(appName) window found.")
                 }
-                guard let slider = Self.findExposedSlider(pid: pid, windowBounds: win.bounds, windowID: win.id, targetHint: targetHint) else {
-                    return "No exposed AXSlider found in \(appName); call look_at_screen to locate the timeline/progress bar and use click_at, drag, or press_key (e.g. \"5\" for 50% or \"right\"/\"left\")."
+                var slider = Self.findExposedSlider(pid: pid, windowBounds: win.bounds, windowID: win.id, targetHint: targetHint)
+                if slider == nil {
+                    // Chromium/Electron browsers lazily withhold their internal AXWebArea DOM tree
+                    // until AXEnhancedUserInterface / AXManualAccessibility is enabled on the app element.
+                    if snapshot.appProfile == "browser" || snapshot.appProfile == "electron" {
+                        let appEl = AXUIElementCreateApplication(pid)
+                        _ = AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+                        _ = AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+                    }
+                    // Auto-hiding media players (web/native video) often hide their seek slider until hovered.
+                    // Hover upper-center of the exposed window once to wake controls, then re-query AX.
+                    let hoverPt = CGPoint(
+                        x: win.bounds.minX + win.bounds.width * 0.42,
+                        y: win.bounds.minY + win.bounds.height * 0.42
+                    )
+                    if AgentPointer.exposure(pid: pid, bounds: win.bounds, id: win.id)?.contains(CGRect(x: hoverPt.x - 1, y: hoverPt.y - 1, width: 2, height: 2)) == true {
+                        _ = ScreenAndInput.move(to: hoverPt)
+                    }
+                    try? await Task.sleep(for: .milliseconds(200))
+                    slider = Self.findExposedSlider(pid: pid, windowBounds: win.bounds, windowID: win.id, targetHint: targetHint)
+                }
+                guard let slider else {
+                    throw VoiceFailure("No exposed AXSlider found in \(appName) — do not guess blind click_at coordinates; focus the player and use keyboard seek keys (press_key [\"5\"] for 50% or [\"right\"]/[\"left\"]) or call look_at_screen to locate the visible scrubber first.")
                 }
                 let clamped = max(0.0, min(100.0, percent))
                 let frac = clamped / 100.0
+                let beforeVal = Self.axNumericValue(slider.element, kAXValueAttribute)
                 var setViaAX = false
                 if let minV = slider.minVal, let maxV = slider.maxVal, maxV > minV {
                     var settable = DarwinBoolean(false)
                     if AXUIElementIsAttributeSettable(slider.element, kAXValueAttribute as CFString, &settable) == .success, settable.boolValue {
                         let newVal = minV + frac * (maxV - minV)
                         if AXUIElementSetAttributeValue(slider.element, kAXValueAttribute as CFString, NSNumber(value: newVal)) == .success {
-                            setViaAX = true
+                            try? await Task.sleep(for: .milliseconds(100))
+                            let afterVal = Self.axNumericValue(slider.element, kAXValueAttribute)
+                            if let b = beforeVal, let a = afterVal,
+                               abs(newVal - b) > max(0.01, (maxV - minV) * 0.01),
+                               abs(a - b) < max(0.001, (maxV - minV) * 0.002) {
+                                // ARIA web sliders often accept AXSetAttributeValue without actually seeking.
+                                setViaAX = false
+                            } else {
+                                setViaAX = true
+                            }
                         }
                     }
                 }
                 // Click the exact horizontal/vertical track coordinate so web players (YouTube/HTML5)
-                // that expose ARIA role="slider" without writable AXValue also seek cleanly.
+                // that expose ARIA role="slider" without effective AXValue writes also seek cleanly.
                 let trackPt: CGPoint
                 if slider.frame.width >= slider.frame.height {
                     let inset = min(6.0, slider.frame.width * 0.04)
@@ -2951,9 +2982,20 @@ final class PanelTabController {
                     guard ScreenAndInput.click(at: trackPt) else {
                         throw VoiceFailure("Couldn’t click slider track in \(appName).")
                     }
+                    try? await Task.sleep(for: .milliseconds(120))
                 }
                 self.world.invalidateWindow(pid: pid, windowID: win.id)
                 let label = slider.label.isEmpty ? "slider" : "“\(slider.label)”"
+                if let minV = slider.minVal, let maxV = slider.maxVal, maxV > minV,
+                   let afterVal = Self.axNumericValue(slider.element, kAXValueAttribute) {
+                    let actualPct = Int((((afterVal - minV) / (maxV - minV)) * 100.0).rounded())
+                    if let b = beforeVal,
+                       abs((minV + frac * (maxV - minV)) - b) > max(0.01, (maxV - minV) * 0.03),
+                       abs(afterVal - b) < max(0.001, (maxV - minV) * 0.002) {
+                        throw VoiceFailure("Clicked \(label) track in \(appName) but value stayed at \(actualPct)%. Focus the player and use keyboard seek keys (press_key [\"5\"] for 50% or [\"right\"]/[\"left\"]) or verify visually.")
+                    }
+                    return "Set \(label) to \(actualPct)% (requested \(Int(clamped.rounded()))%) in \(appName)."
+                }
                 return "Set \(label) to \(Int(clamped.rounded()))% in \(appName)."
             }
 
@@ -3237,6 +3279,12 @@ final class PanelTabController {
     /// Walks the active window's AX tree (bounded BFS) to locate an exposed `AXSlider`
     /// (media seek bar, timeline scrubber, volume/zoom slider), preferring a label match
     /// when `targetHint` is supplied, otherwise the widest horizontal slider.
+    private static func axNumericValue(_ el: AXUIElement, _ attr: String) -> Double? {
+        var v: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, attr as CFString, &v) == .success, let n = v as? NSNumber else { return nil }
+        return n.doubleValue
+    }
+
     private static func findExposedSlider(
         pid: pid_t,
         windowBounds: CGRect,
@@ -3256,11 +3304,6 @@ final class PanelTabController {
             let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
             return t.isEmpty ? nil : t
         }
-        func axNum(_ el: AXUIElement, _ attr: String) -> Double? {
-            var v: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(el, attr as CFString, &v) == .success, let n = v as? NSNumber else { return nil }
-            return n.doubleValue
-        }
         func axFrame(_ el: AXUIElement) -> CGRect? {
             var posRef: CFTypeRef?, sizeRef: CFTypeRef?
             guard AXUIElementCopyAttributeValue(el, kAXPositionAttribute as CFString, &posRef) == .success,
@@ -3274,29 +3317,52 @@ final class PanelTabController {
             return CGRect(origin: pt, size: sz)
         }
 
-        var queue: [AXUIElement] = [root]
-        var cursor = 0
+        let startTime = CACurrentMediaTime()
+        let timeBudget = 0.08
+        let budget = 2500
+        let skipRoles: Set<String> = ["AXMenuBar", "AXMenu", "AXMenuBarItem", "AXToolbar"]
+        // Two-queue priority BFS: inspect AXWebArea / AXScrollArea content before browser/app chrome.
+        var priorityQueue: [AXUIElement] = []
+        var normalQueue: [AXUIElement] = [root]
+        var pCursor = 0
+        var nCursor = 0
         var visited = 0
-        let budget = 500
         var found: [(element: AXUIElement, label: String, frame: CGRect, minVal: Double?, maxVal: Double?)] = []
 
-        while cursor < queue.count && visited < budget {
-            let el = queue[cursor]
-            cursor += 1
+        while visited < budget && (CACurrentMediaTime() - startTime) < timeBudget {
+            let el: AXUIElement
+            if pCursor < priorityQueue.count {
+                el = priorityQueue[pCursor]; pCursor += 1
+            } else if nCursor < normalQueue.count {
+                el = normalQueue[nCursor]; nCursor += 1
+            } else {
+                break
+            }
             visited += 1
             let role = axStr(el, kAXRoleAttribute) ?? ""
-            if role == "AXSlider", let frame = axFrame(el), windowBounds.intersects(frame) {
+            if skipRoles.contains(role) { continue }
+            let minV = Self.axNumericValue(el, kAXMinValueAttribute)
+            let maxV = Self.axNumericValue(el, kAXMaxValueAttribute)
+            let isSlider = role == "AXSlider" || (role == "AXValueIndicator" && minV != nil && maxV != nil)
+            if isSlider, let frame = axFrame(el), windowBounds.intersects(frame) {
                 let mid = CGPoint(x: frame.midX, y: frame.midY)
                 if exposure == nil || exposure?.contains(CGRect(x: mid.x - 1, y: mid.y - 1, width: 2, height: 2)) == true {
                     let label = axStr(el, kAXDescriptionAttribute) ?? axStr(el, kAXTitleAttribute) ?? axStr(el, kAXHelpAttribute) ?? ""
-                    found.append((el, label, frame, axNum(el, kAXMinValueAttribute), axNum(el, kAXMaxValueAttribute)))
+                    found.append((el, label, frame, minV, maxV))
                 }
             }
             var kidsRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &kidsRef) == .success,
                let kids = kidsRef as? [AXUIElement] {
-                for kid in kids where queue.count < budget {
-                    queue.append(kid)
+                let totalQueued = priorityQueue.count + normalQueue.count
+                for kid in kids where totalQueued < budget * 2 {
+                    let kRole = axStr(kid, kAXRoleAttribute) ?? ""
+                    if skipRoles.contains(kRole) { continue }
+                    if kRole == "AXWebArea" || kRole == "AXScrollArea" || kRole == "AXSlider" {
+                        priorityQueue.append(kid)
+                    } else {
+                        normalQueue.append(kid)
+                    }
                 }
             }
         }
