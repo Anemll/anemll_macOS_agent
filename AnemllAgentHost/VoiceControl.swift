@@ -3297,10 +3297,16 @@ final class VoiceControl: ObservableObject {
     /// "why it cannot ..."), additive contrasts ("not just ..."), and "No, <positive instruction>" corrections
     /// so the planner can recover from incomplete or wrong steps on any app or site.
     static func isImperativeNegation(_ text: String) -> Bool {
-        if VoiceCommand.isQuestion(text) { return false }
+        imperativeNegationReason(text) != nil
+    }
+
+    /// Returns the exact negation/abort word or phrase that blocked `text` before planning,
+    /// or `nil` when the utterance is allowed through (powers explicit `Why` & reply flagging).
+    static func imperativeNegationReason(_ text: String) -> String? {
+        if VoiceCommand.isQuestion(text) { return nil }
         let normAll = TabQuery.instructionWords(text)
         let leadWords = normAll.split(separator: " ")
-        guard !leadWords.isEmpty else { return false }
+        guard !leadWords.isEmpty else { return nil }
         let isPayloadEntry = leadWords.first.map {
             ["type", "write", "paste", "copy", "clipboard", "put", "say"].contains($0)
         } == true
@@ -3360,7 +3366,7 @@ final class VoiceControl: ObservableObject {
                 || stripped.contains("press stop")
                 || stripped.contains("hit stop"))
         var imperativeBlockers: Set<Substring> = [
-            "don", "dont", "never", "without", "avoid", "stop", "cancel",
+            "don", "dont", "never", "avoid", "stop", "cancel",
             "won", "wont", "shouldn", "shouldnt"
         ]
         if isUICancelCommand {
@@ -3369,22 +3375,29 @@ final class VoiceControl: ObservableObject {
         if isConditionalOrUIStop {
             imperativeBlockers.remove("stop")
         }
-        if !wordSet.isDisjoint(with: imperativeBlockers) { return true }
+        if let hit = words.first(where: { imperativeBlockers.contains($0) }) {
+            switch hit {
+            case "don", "dont": return "don't"
+            case "won", "wont": return "won't"
+            case "shouldn", "shouldnt": return "shouldn't"
+            default: return String(hit)
+            }
+        }
         // Standalone "no" or clause-leading "no ..." (after positive follow-up stripping above)
         // is a refusal, whereas mid-sentence "there is no sound" is descriptive.
-        if words == ["no"] || words.first == "no" { return true }
+        if words == ["no"] || words.first == "no" { return "no" }
         // Bare "not" is only an imperative prohibition when clause-initial ("not that", "not now")
         // or immediately following a modal/prohibition auxiliary ("do not", "please not", "should not"),
         // NOT in contrastive corrections like "it's all in podcast, not in all podcast" or "open Safari not Chrome".
-        if words.first == "not" { return true }
+        if words.first == "not" { return "not" }
         let prohibitionAux: Set<Substring> = [
             "do", "please", "better", "rather", "lets", "let",
             "should", "will", "would", "must", "shall"
         ]
         for i in 1..<words.count where words[i] == "not" {
-            if prohibitionAux.contains(words[i - 1]) { return true }
+            if prohibitionAux.contains(words[i - 1]) { return "\(words[i - 1]) not" }
         }
-        return false
+        return nil
     }
 
     private static func actionPromptVerb(for role: String?) -> String {
@@ -3782,7 +3795,7 @@ final class VoiceControl: ObservableObject {
                     // Universal imperative-only pre-loop negation guard (blocks "don't/do not/never/stop/cancel",
                     // allows past-tense failure feedback like "you didn't search ..." and explicit UI dialog
                     // dismissal like "cancel this dialog"). If auto-scroll is active, "stop" halts scrolling immediately.
-                    if Self.isImperativeNegation(text) {
+                    if let negTrigger = Self.imperativeNegationReason(text) {
                         if isAutoScrolling {
                             stopAutoScroll(reason: "Stopped scrolling.")
                             complete("Stopped scrolling.", status: "Stopped scrolling.")
@@ -3791,10 +3804,10 @@ final class VoiceControl: ObservableObject {
                         CCTrace.event("route.negation")
                         agentLoop.recordRejectedCommand(
                             utterance: text,
-                            reason: "Blocked before planning (negation/abort guard) — No matching action. Nothing changed. Use Edit to rephrase.",
+                            reason: "Blocked by negation guard (matched “\(negTrigger)”) before planning. Nothing changed — click Edit to rephrase.",
                             app: VoiceActions.foregroundApplication()?.localizedName ?? ""
                         )
-                        throw VoiceFailure("No matching action. Nothing changed.")
+                        throw VoiceFailure("No matching action — blocked by negation guard (“\(negTrigger)”). Nothing changed.")
                     }
                     stopOpinion()
                     qwen.reset()
@@ -4059,14 +4072,14 @@ final class VoiceControl: ObservableObject {
                 // Start in parallel with local reads. Only the local handler
                 // receives a command, confirmation or a reference to an app.
                 if !draft, !question,
-                   !Set(TabQuery.instructionWords(text).split(separator:" ")).isDisjoint(with:["not","no","never","don","dont","without","avoid","stop","cancel"]) {
+                   let negTrigger = Self.imperativeNegationReason(text) {
                     CCTrace.event("route.negation")
                     agentLoop.recordRejectedCommand(
                         utterance: text,
-                        reason: "Blocked before planning (negation/abort guard) — No matching action. Nothing changed. Use Edit to rephrase.",
+                        reason: "Blocked by negation guard (matched “\(negTrigger)”) before planning. Nothing changed — click Edit to rephrase.",
                         app: VoiceActions.foregroundApplication()?.localizedName ?? ""
                     )
-                    throw VoiceFailure("No matching action. Nothing changed.")
+                    throw VoiceFailure("No matching action — blocked by negation guard (“\(negTrigger)”). Nothing changed.")
                 }
                 let remote = consult(text,question:question && tabs == nil)
                 let canRead = !qwenTest || GemmaClassifier.hasWeights(folder)

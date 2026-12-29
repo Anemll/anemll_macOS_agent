@@ -4421,6 +4421,12 @@ struct AgenticLoopChecks {
             precondition(VoiceControl.isImperativeNegation("cancel that"), "Pure 'cancel that' must remain blocked")
             precondition(VoiceControl.isImperativeNegation("cancel that and don't open it"),
                          "Negated tail after cancel must remain blocked")
+            precondition(!VoiceControl.isImperativeNegation("press Command-V without pressing Return"),
+                         "Positive modifier 'without ...' must NOT be blocked as an imperative negation")
+            precondition(VoiceControl.imperativeNegationReason("don't delete it") == "don't",
+                         "Negation reason must flag exact matched word: \(String(describing: VoiceControl.imperativeNegationReason("don't delete it")))")
+            precondition(VoiceControl.imperativeNegationReason("do not quit Safari") == "do not",
+                         "Negation reason must flag exact matched phrase: \(String(describing: VoiceControl.imperativeNegationReason("do not quit Safari")))")
 
             // (8ab) Truncated blind describe JSON salvage + cross-turn session prefix reset when
             //       a front window disappears between turns (`readability == "no_window"`).
