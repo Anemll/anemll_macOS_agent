@@ -3383,6 +3383,50 @@ struct AgenticLoopChecks {
             precondition(crossDragDispatched, "Cross-surface drag from desktop #501 to window #1 must dispatch with both pools intact")
         }
 
+        // (8m) Pre-release polish: TCC-unreadable directory distinction in defaultVerifySavedFileOutcome
+        //      + long multi-object commands (> 7 words) bypass wasted single-click literal fast-path probing.
+        do {
+            let missingDir = FileManager.default.temporaryDirectory.appendingPathComponent("anemll-nonexistent-\(UUID().uuidString)", isDirectory: true)
+            let unreadable = VoiceAgentLoop.defaultVerifySavedFileOutcome(expectedName: "Untitled.pdf", folderHint: nil, since: Date().addingTimeInterval(-5), searchDirectories: [missingDir])
+            precondition(unreadable.artifact == nil && unreadable.readableDirectoryCount == 0,
+                         "Unreadable/denied directory must report readableDirectoryCount == 0 so TCC denial never causes a false missing-file error")
+
+            let emptyDir = FileManager.default.temporaryDirectory.appendingPathComponent("anemll-empty-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: emptyDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: emptyDir) }
+            let readableEmpty = VoiceAgentLoop.defaultVerifySavedFileOutcome(expectedName: "Untitled.pdf", folderHint: nil, since: Date().addingTimeInterval(-5), searchDirectories: [emptyDir])
+            precondition(readableEmpty.artifact == nil && readableEmpty.readableDirectoryCount == 1,
+                         "Readable empty directory must report readableDirectoryCount == 1 so true missing-file failures are caught")
+
+            let longLoop = VoiceAgentLoop()
+            longLoop.balancedJeffFastPathOverride = true
+            var localIntentCalled = false
+            var jeffCalled = false
+            longLoop.localPlanner = { _ in localIntentCalled = true; return #"{"intent":"activate","literal":false,"name":"","region":""}"# }
+            longLoop.parallelJeffChooser = { _, _, _, _ in jeffCalled = true; return JeffChooser.Choice(index: 0, confidence: 0.9, modelMilliseconds: 40) }
+            longLoop.transport = { _, _ in Data(#"{"choices":[{"message":{"content":"{\"tool\":\"done\",\"reply\":\"Checked.\"}"}}]}"#.utf8) }
+            let longRT = AgentToolRuntime(
+                observe: { _ in
+                    AgentWorldSnapshot(
+                        frontApp: "Finder", appProfile: "native", frontWindow: "Organized",
+                        environment: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: false),
+                        tabs: [],
+                        controls: [.init(id: "c1", label: "Misc", role: "AXIcon", container: "icon grid", owner: "window", x: 350, y: 170)],
+                        runningApps: ["Finder"], installedApps: [],
+                        frontPID: 604, frontWindowID: 6040, sceneRevision: 1
+                    )
+                },
+                readScreen: { _ in [] },
+                execute: { _, _, _ in "OK" },
+                confirm: { _, _ in true },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            _ = try await longLoop.run("there is PSE document on desktop move it to misc folder", server: .m5, runtime: longRT, useLocalGemma: false)
+            precondition(!localIntentCalled,
+                         "Long >7-word multi-object command must skip single-click literal fast-path probe")
+        }
+
         print("AgenticLoopChecks: instant layer, guided step-by-step Yes/No mode, imperative-only negation guard (incl. contrastive X-not-Y), rolling 24s audio window, in-player media verification, Installer/ModelManager + slim JeffV4 + SHA-256 + RAM profile, continuous salience-weighted World Model memory, request identity (35B new/continue/retry), question click-block, bare-homepage & multi-clause & residual-goal continuation, 20-step/16-vision iterative video scrub + un-gridded describe Vision + set_slider/drag/click_at + .noText local Vision, browser-aware open_url + press_key count, Jeff v4 hierarchical schema + EmbeddingGemma 2 hybrid semantic shortlist, SecretRedactor pixel masking, configurable URL API + Keychain/payload/fallback checks, focusedContainer verification, resume from verified step, privacy-safe StepRecord history, DeltaSnapshot cleared/coverage/jitter/window diffs, treeFingerprint + outcome-specific verification + Gemma step 5+ full-snapshot compaction + calm-settle + mismatch hooks, offline local Gemma 4 E2B planner fallback + Qwen-outage failover, window transition OCR reset, dynamic read_screen re-observation, Phase 2B balanced-Jeff fast-path (literal/semantic/escalation/confirm), append-only cross-turn KV prefix cache, Workflow-v2 (Qwen race, GoalChecklist, Blocked-State Guard, Artifact Identity, Wait loop, Jeff Sub-Goal Ranker, Active Menu Surface + Split Button + Bound Target Identity + WF5 Surface-Owner/Region + 36-Control Anchor Survival + Save Destination Guard + Cross-Surface Drag), Qwen activity indicator, post-confirmation continuation, parallel Jeff, Whisper hints, Safari active-tab verify, Order History & Delete safety, look_at_screen Vision + anti-hallucination gate, privacy gate, M5->M6B failover, safety gates, and 22-tool JSON loop passed")
     }
 }

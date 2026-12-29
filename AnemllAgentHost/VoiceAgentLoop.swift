@@ -1662,6 +1662,23 @@ final class VoiceAgentLoop {
         since: Date,
         searchDirectories: [URL]? = nil
     ) -> VerifiedFileArtifact? {
+        defaultVerifySavedFileOutcome(
+            expectedName: expectedName,
+            folderHint: folderHint,
+            since: since,
+            searchDirectories: searchDirectories
+        ).artifact
+    }
+
+    /// Detailed variant returning how many candidate folders were actually readable by `FileManager`
+    /// so macOS TCC permission denials (`readableDirectoryCount == 0`) are distinguished from true
+    /// missing-file failures (`readableDirectoryCount > 0 && artifact == nil`).
+    static func defaultVerifySavedFileOutcome(
+        expectedName: String?,
+        folderHint: String?,
+        since: Date,
+        searchDirectories: [URL]? = nil
+    ) -> (artifact: VerifiedFileArtifact?, readableDirectoryCount: Int) {
         let fm = FileManager.default
         let home = fm.homeDirectoryForCurrentUser
         let dirs: [URL]
@@ -1669,7 +1686,7 @@ final class VoiceAgentLoop {
             dirs = searchDirectories
         } else if let hint = folderHint?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !hint.isEmpty {
             switch hint {
-            case "downloads": dirs = [home.appendingPathComponent("Downloads", isDirectory: true)]
+            case "downloads", "download": dirs = [home.appendingPathComponent("Downloads", isDirectory: true)]
             case "desktop": dirs = [home.appendingPathComponent("Desktop", isDirectory: true)]
             case "documents": dirs = [home.appendingPathComponent("Documents", isDirectory: true)]
             default:
@@ -1702,9 +1719,11 @@ final class VoiceAgentLoop {
         let exactName = (!normExpected.isEmpty && !normExpected.hasPrefix(".")) ? normExpected : nil
 
         var best: VerifiedFileArtifact? = nil
+        var readableCount = 0
         let keys: [URLResourceKey] = [.isRegularFileKey, .contentModificationDateKey, .creationDateKey, .fileSizeKey]
         for dir in dirs {
             guard let urls = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]) else { continue }
+            readableCount += 1
             for url in urls {
                 guard let vals = try? url.resourceValues(forKeys: Set(keys)),
                       vals.isRegularFile == true else { continue }
@@ -1727,7 +1746,7 @@ final class VoiceAgentLoop {
                 }
             }
         }
-        return best
+        return (best, readableCount)
     }
 
     /// Evaluates whether a step's post-action observation concretely satisfies a subgoal's bound `ExpectedEffect`.
@@ -3255,21 +3274,22 @@ final class VoiceAgentLoop {
         }
 
         func inferFolderHintFromUtterance(_ utterance: String) -> String? {
-            let lower = utterance.lowercased()
-            for folder in ["Downloads", "Desktop", "Documents"] {
-                if lower.contains(folder.lowercased()) { return folder }
-            }
+            let tokens = Set(VoiceEndpoint.words(utterance).split(separator: " ").map(String.init))
+            if tokens.contains("downloads") || tokens.contains("download") { return "Downloads" }
+            if tokens.contains("desktop") { return "Desktop" }
+            if tokens.contains("documents") { return "Documents" }
             return nil
         }
 
-        func checkDiskArtifact(expectedName: String?, folderHint: String?) async -> VerifiedFileArtifact? {
+        func checkDiskArtifact(expectedName: String?, folderHint: String?) async -> (artifact: VerifiedFileArtifact?, unreadableByPermission: Bool) {
             if let custom = runtime.verifySavedFile {
-                return await custom(expectedName, folderHint, taskStartDate)
+                return (await custom(expectedName, folderHint, taskStartDate), false)
             }
             if enableFilesystemArtifactVerification && runtime.settleDelay > .zero {
-                return Self.defaultVerifySavedFile(expectedName: expectedName, folderHint: folderHint, since: taskStartDate)
+                let res = Self.defaultVerifySavedFileOutcome(expectedName: expectedName, folderHint: folderHint, since: taskStartDate)
+                return (res.artifact, res.artifact == nil && res.readableDirectoryCount == 0)
             }
-            return nil
+            return (nil, false)
         }
 
         func ocrSignature(_ items: [AgentWorldSnapshot.OCRItem]) -> String {
@@ -3316,7 +3336,9 @@ final class VoiceAgentLoop {
         }
 
         func isFastPathEligible(request: String, snapshot: AgentWorldSnapshot) -> Bool {
+            let wordCount = VoiceEndpoint.words(request).split(separator: " ").count
             guard isBalancedJeffFastPathEnabled,
+                  wordCount > 0, wordCount <= 7,
                   snapshot.environment.readability == "readable",
                   !snapshot.controls.isEmpty,
                   !VoiceCommand.isQuestion(request),
@@ -5157,14 +5179,19 @@ final class VoiceAgentLoop {
                         let expectedFile = lastSheetTypedText ?? parsedTarget.expectedName
                         let folderHint = parsedTarget.folderHint ?? utteranceFolderHint
                         if expectedFile != nil || folderHint != nil {
-                            verifiedDiskFile = await checkDiskArtifact(expectedName: expectedFile, folderHint: folderHint)
-                            if verifiedDiskFile == nil && (runtime.verifyRetryDelay > .zero || runtime.settleDelay > .zero) {
+                            var diskCheck = await checkDiskArtifact(expectedName: expectedFile, folderHint: folderHint)
+                            if diskCheck.artifact == nil && !diskCheck.unreadableByPermission && (runtime.verifyRetryDelay > .zero || runtime.settleDelay > .zero) {
                                 let waitDelay = runtime.verifyRetryDelay > .zero ? runtime.verifyRetryDelay : .milliseconds(350)
                                 try? await Task.sleep(for: waitDelay)
-                                verifiedDiskFile = await checkDiskArtifact(expectedName: expectedFile, folderHint: folderHint)
+                                diskCheck = await checkDiskArtifact(expectedName: expectedFile, folderHint: folderHint)
                             }
+                            verifiedDiskFile = diskCheck.artifact
                             if verifiedDiskFile != nil {
                                 missingDiskSaveName = nil
+                            } else if diskCheck.unreadableByPermission {
+                                missingDiskSaveName = nil
+                                receipts.append("Save dialog closed (folder access unavailable to verify on disk).")
+                                CCTrace.event("agent.artifact_disk_unreadable", ["step": step])
                             } else {
                                 missingDiskSaveName = expectedFile ?? pendingFileGoal?.target ?? "requested file"
                                 receipts.append("Save dialog closed, but “\(missingDiskSaveName!)” was NOT found on disk. Do NOT claim the file was saved; inform the user it could not be verified.")
