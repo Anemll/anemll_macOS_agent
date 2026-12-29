@@ -216,7 +216,7 @@ final class PanelTabController {
                   let lines = try? await DisplayReading.visibleLines(stamp) else { return [] }
             return lines.prefix(128).map { line in
                 DesktopWorldModel.OCRAnchor(text:String(line.text.prefix(135)),x:line.x+line.w/2,
-                                            y:line.y+line.h/2,confidence:line.confidence)
+                                            y:line.y+line.h/2,w:line.w,confidence:line.confidence)
             }
         }
         voice.worldResolve = { [weak self] text, isQuestion in
@@ -1704,22 +1704,27 @@ final class PanelTabController {
         let originX = Int(win.bounds.minX.rounded())
         let originY = Int(win.bounds.minY.rounded())
         let size = win.bounds.size
-        let allItems: [(text: String, pos: String, x: Int, y: Int)] = anchors.compactMap { anchor in
+        let allItems: [(text: String, pos: String, x: Int, y: Int, x1: Int?, x2: Int?)] = anchors.compactMap { anchor in
             guard !SecretRedactor.containsSensitiveSecret(anchor.text),
                   let safeText = QwenPrivacy.name(anchor.text) ?? (anchor.text.count <= 80 && !anchor.text.contains("@") ? anchor.text : nil) else {
                 return nil
             }
             let pos = Self.spatialPosition(x: anchor.x, y: anchor.y, in: size)
-            return (text: safeText, pos: pos, x: originX + anchor.x, y: originY + anchor.y)
+            let cx = originX + anchor.x
+            let cy = originY + anchor.y
+            let x1 = anchor.w > 0 ? (cx - anchor.w / 2) : nil
+            let x2 = anchor.w > 0 ? (cx + anchor.w / 2) : nil
+            return (text: safeText, pos: pos, x: cx, y: cy, x1: x1, x2: x2)
         }
-        let selected: [(text: String, pos: String, x: Int, y: Int)]
-        if allItems.count <= 48 {
+        let ocrCap = 96
+        let selected: [(text: String, pos: String, x: Int, y: Int, x1: Int?, x2: Int?)]
+        if allItems.count <= ocrCap {
             selected = allItems
         } else {
             // Rank against current + recent utterance while preserving short left-edge
             // UI labels (e.g. sidebar lists) so terminal prose never crowds them out.
             let words: [Substring] = VoiceEndpoint.words(utterance).split(separator: " ").filter { $0.count >= 2 }
-            func score(_ item: (text: String, pos: String, x: Int, y: Int)) -> Int {
+            func score(_ item: (text: String, pos: String, x: Int, y: Int, x1: Int?, x2: Int?)) -> Int {
                 let terms = VoiceEndpoint.words(item.text).split(separator: " ")
                 var best = 0
                 for term in terms where term.count >= 2 {
@@ -1736,12 +1741,12 @@ final class PanelTabController {
                 return best
             }
             let scored: [(idx: Int, score: Int)] = allItems.enumerated().map { (idx: $0.offset, score: score($0.element)) }
-            let top = scored.sorted { $0.score == $1.score ? $0.idx < $1.idx : $0.score > $1.score }.prefix(48)
+            let top = scored.sorted { $0.score == $1.score ? $0.idx < $1.idx : $0.score > $1.score }.prefix(ocrCap)
             let indices: [Int] = top.map(\.idx).sorted()
             selected = indices.map { allItems[$0] }
         }
         let numbered: [AgentWorldSnapshot.OCRItem] = selected.enumerated().map { idx, item in
-            .init(id: idx + 1, text: item.text, pos: item.pos, x: item.x, y: item.y)
+            .init(id: idx + 1, text: item.text, pos: item.pos, x: item.x, y: item.y, x1: item.x1, x2: item.x2)
         }
         CCTrace.event("agent.ocr", ["items": numbered.count, "raw": allItems.count])
         return numbered
@@ -2788,7 +2793,7 @@ final class PanelTabController {
                 return "\(doubleClick ? "Double-clicked" : "Clicked") (\(Int(xPct.rounded()))%, \(Int(yPct.rounded()))%) in \(appName)."
             }
 
-        case .drag(let fx, let fy, let tx, let ty, let fromAnchorID, let fromControlID, let toAnchorID, let toControlID):
+        case .drag(let fx, let fy, let tx, let ty, let fromAnchorID, let fromControlID, let toAnchorID, let toControlID, let dragMode):
             let app = try verifyBoundForeground(snapshot: snapshot)
             let pid = app.processIdentifier
             let appName = app.localizedName ?? "app"
@@ -2807,14 +2812,26 @@ final class PanelTabController {
                 let deskBounds = CGDisplayBounds(CGMainDisplayID())
                 let deskExp = AgentPointer.desktopExposure(displayBounds: deskBounds)
                 let winExp = win.flatMap { AgentPointer.exposure(pid: pid, bounds: $0.bounds, id: $0.id) }
-                func resolveEndpoint(anchorID: Int?, controlID: String?, pctX: Double, pctY: Double, roleName: String) throws -> (point: CGPoint, label: String, onDesktop: Bool) {
+                let isTextSelectDrag = (dragMode == "select")
+                    || (fromAnchorID != nil && toAnchorID != nil
+                        && appName.caseInsensitiveCompare("Finder") != .orderedSame
+                        && !(ocr.first(where: { $0.id == fromAnchorID })?.scope == "desktop")
+                        && !(ocr.first(where: { $0.id == toAnchorID })?.scope == "desktop"))
+                func resolveEndpoint(anchorID: Int?, controlID: String?, pctX: Double, pctY: Double, roleName: String, edge: String) throws -> (point: CGPoint, label: String, onDesktop: Bool) {
                     if let aid = anchorID {
                         guard let hit = ocr.first(where: { $0.id == aid }) else {
                             throw VoiceFailure("Drag \(roleName) anchor #\(aid) is not in the current turn’s screen_text — call read_screen (scope:\"window\" or \"desktop\") or use a live control_id from controls, then retry drag.")
                         }
-                        let pt = CGPoint(x: hit.x, y: hit.y)
-                        let ptRect = CGRect(x: pt.x - 1, y: pt.y - 1, width: 2, height: 2)
                         let isDesk = (hit.scope == "desktop") || (hit.pos?.hasPrefix("desktop") == true)
+                        var pt = CGPoint(x: hit.x, y: hit.y)
+                        if isTextSelectDrag, !isDesk, let win {
+                            if edge == "start", let x1 = hit.x1 {
+                                pt.x = max(win.bounds.minX + 2, CGFloat(x1 - 2))
+                            } else if edge == "end", let x2 = hit.x2 {
+                                pt.x = min(win.bounds.maxX - 2, CGFloat(x2 + 4))
+                            }
+                        }
+                        let ptRect = CGRect(x: pt.x - 1, y: pt.y - 1, width: 2, height: 2)
                         if isDesk {
                             guard deskExp.contains(ptRect) else {
                                 throw VoiceFailure("Desktop drag \(roleName) “\(hit.text)” is covered. Re-observing.")
@@ -2850,13 +2867,12 @@ final class PanelTabController {
                     return (pt, "(\(Int(pctX.rounded()))%, \(Int(pctY.rounded()))%)", false)
                 }
 
-                let src = try resolveEndpoint(anchorID: fromAnchorID, controlID: fromControlID, pctX: fx, pctY: fy, roleName: "source")
-                let dst = try resolveEndpoint(anchorID: toAnchorID, controlID: toControlID, pctX: tx, pctY: ty, roleName: "destination")
-                // Generic AX icon-container refinement: when dragging onto an OCR caption (e.g. a folder
-                // name sitting below its folder icon in icon view or on the desktop), inspect the enclosing
-                // AX icon container at that point and target the icon graphic center if it's a compact icon/cell.
+                let src = try resolveEndpoint(anchorID: fromAnchorID, controlID: fromControlID, pctX: fx, pctY: fy, roleName: "source", edge: "start")
+                let dst = try resolveEndpoint(anchorID: toAnchorID, controlID: toControlID, pctX: tx, pctY: ty, roleName: "destination", edge: "end")
+                // Generic AX icon-container refinement (skipped for text-selection drags): when dragging
+                // onto an OCR caption below a folder icon, target the icon graphic center.
                 let refinedEnd: CGPoint = {
-                    guard toAnchorID != nil, AXIsProcessTrusted() else { return dst.point }
+                    guard !isTextSelectDrag, toAnchorID != nil, AXIsProcessTrusted() else { return dst.point }
                     let sys = AXUIElementCreateSystemWide()
                     AXUIElementSetMessagingTimeout(sys, 0.08)
                     var hitEl: AXUIElement?
@@ -2907,15 +2923,18 @@ final class PanelTabController {
                 try? await Task.sleep(for: .milliseconds(120))
                 let dragStart = src.point
                 let dragEnd = refinedEnd
+                let hoverMs = isTextSelectDrag ? 0 : 340
                 let ok = await Task.detached(priority: .userInitiated) {
-                    ScreenAndInput.drag(from: dragStart, to: dragEnd, steps: 24, hoverMs: 340)
+                    ScreenAndInput.drag(from: dragStart, to: dragEnd, steps: 24, hoverMs: hoverMs)
                 }.value
                 if let win, !dst.onDesktop {
                     self.cursorOverlay?.indicateAction(to: .screen(refinedEnd, surface: .init(id: win.id, pid: pid)), activity: .press)
                 }
                 guard ok else { throw VoiceFailure("Couldn’t drag “\(src.label)” to “\(dst.label)”.") }
                 if let win { self.world.invalidateWindow(pid: pid, windowID: win.id) }
-                return "Dragged “\(src.label)” to “\(dst.label)”."
+                return isTextSelectDrag
+                    ? "Drag-selected from “\(src.label)” to “\(dst.label)” in \(appName)."
+                    : "Dragged “\(src.label)” to “\(dst.label)”."
             }
 
         case .setSlider(let percent, let targetHint):
@@ -3078,6 +3097,8 @@ final class PanelTabController {
                         throw VoiceFailure(violation)
                     }
                 }
+                let isCopyCombo = repeatCount == 1 && AgentToolCall.canonicalKeys(keys) == ["cmd", "c"]
+                let beforePasteboardCount = isCopyCombo ? NSPasteboard.general.changeCount : 0
                 for i in 0..<repeatCount {
                     guard Self.sendHotkey(keys) else {
                         throw VoiceFailure("Unsupported or failed key combination: \(keys.joined(separator: "+")).")
@@ -3088,6 +3109,16 @@ final class PanelTabController {
                 }
                 if let win = self.world.model.frontWindow, win.pid == pid {
                     self.world.invalidateWindow(pid: pid, windowID: win.id)
+                }
+                if isCopyCombo {
+                    try? await Task.sleep(for: .milliseconds(120))
+                    let afterCount = NSPasteboard.general.changeCount
+                    let changed = afterCount != beforePasteboardCount
+                    let copiedChars = changed ? (NSPasteboard.general.string(forType: .string)?.count ?? 0) : 0
+                    CCTrace.event("agent.clipboard_copy", ["changed": changed ? 1 : 0, "chars": copiedChars])
+                    return changed
+                        ? "Pressed cmd+c in \(appName) (clipboard updated: \(copiedChars) chars)."
+                        : "Pressed cmd+c in \(appName) (clipboard unchanged — selection may be empty)."
                 }
                 let suffix = repeatCount > 1 ? " ×\(repeatCount)" : ""
                 return "Pressed \(keys.joined(separator: "+"))\(suffix) in \(appName)."

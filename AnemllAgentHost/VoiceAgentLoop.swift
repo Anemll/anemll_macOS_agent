@@ -224,17 +224,21 @@ struct AgentWorldSnapshot: Codable, Equatable, Sendable {
         let pos: String?
         /// Explicit perception surface: "window", "menu", or "desktop".
         let scope: String?
-        // Screen coordinates kept on host for verified clicking; omitted from LLM JSON.
+        // Screen coordinates kept on host for verified clicking & line-edge drag selection; omitted from LLM JSON.
         let x: Int
         let y: Int
+        let x1: Int?
+        let x2: Int?
 
-        init(id: Int = 0, text: String, pos: String? = nil, scope: String? = nil, x: Int, y: Int) {
+        init(id: Int = 0, text: String, pos: String? = nil, scope: String? = nil, x: Int, y: Int, x1: Int? = nil, x2: Int? = nil) {
             self.id = id
             self.text = text
             self.pos = pos
             self.scope = scope
             self.x = x
             self.y = y
+            self.x1 = x1
+            self.x2 = x2
         }
 
         enum CodingKeys: String, CodingKey {
@@ -249,6 +253,8 @@ struct AgentWorldSnapshot: Codable, Equatable, Sendable {
             scope = try c.decodeIfPresent(String.self, forKey: .scope)
             x = 0
             y = 0
+            x1 = nil
+            x2 = nil
         }
 
         func encode(to encoder: Encoder) throws {
@@ -592,7 +598,8 @@ enum AgentToolCall: Equatable, Sendable {
         fromAnchorID: Int? = nil,
         fromControlID: String? = nil,
         toAnchorID: Int? = nil,
-        toControlID: String? = nil
+        toControlID: String? = nil,
+        mode: String? = nil
     )
     case setSlider(percent: Double, target: String? = nil)
     case typeText(text: String, submit: Bool, replace: Bool = false)
@@ -760,7 +767,7 @@ enum AgentToolCall: Equatable, Sendable {
             guard let xPct = pctVal("x_pct"), let yPct = pctVal("y_pct") else { return nil }
             let dbl = (obj["double_click"] as? Bool) ?? false
             return .clickAt(xPct: xPct, yPct: yPct, doubleClick: dbl)
-        case "drag":
+        case "drag", "drag_select":
             func pctVal(_ key: String) -> Double? {
                 let v = (obj[key] as? Double) ?? (obj[key] as? Int).map(Double.init) ?? (obj[key] as? String).flatMap(Double.init)
                 guard let v, v.isFinite, (0.0...100.0).contains(v) else { return nil }
@@ -769,9 +776,11 @@ enum AgentToolCall: Equatable, Sendable {
             func intVal(_ key: String) -> Int? {
                 (obj[key] as? Int) ?? (obj[key] as? String).flatMap(Int.init)
             }
-            let fromAnchor = intVal("from_anchor_id")
+            let explicitMode = (tool == "drag_select") ? "select" : str("mode")?.lowercased()
+            let cleanMode = (explicitMode == "select" || explicitMode == "move") ? explicitMode : nil
+            let fromAnchor = intVal("from_anchor_id") ?? intVal("from_id")
             let fromControl = str("from_control_id")
-            let toAnchor = intVal("to_anchor_id")
+            let toAnchor = intVal("to_anchor_id") ?? intVal("to_id")
             let toControl = str("to_control_id")
             let hasFromRef = fromAnchor != nil || fromControl != nil
             let hasToRef = toAnchor != nil || toControl != nil
@@ -786,12 +795,13 @@ enum AgentToolCall: Equatable, Sendable {
                 return .drag(
                     fromXPct: fx, fromYPct: fy, toXPct: tx, toYPct: ty,
                     fromAnchorID: fromAnchor, fromControlID: fromControl,
-                    toAnchorID: toAnchor, toControlID: toControl
+                    toAnchorID: toAnchor, toControlID: toControl,
+                    mode: cleanMode
                 )
             }
             guard let fx = pctVal("from_x_pct"), let fy = pctVal("from_y_pct"),
                   let tx = pctVal("to_x_pct"), let ty = pctVal("to_y_pct") else { return nil }
-            return .drag(fromXPct: fx, fromYPct: fy, toXPct: tx, toYPct: ty)
+            return .drag(fromXPct: fx, fromYPct: fy, toXPct: tx, toYPct: ty, mode: cleanMode)
         case "set_slider", "scrub_media":
             let rawPct = (obj["percent"] as? Double) ?? (obj["percent"] as? Int).map(Double.init)
                 ?? (obj["pct"] as? Double) ?? (obj["pct"] as? Int).map(Double.init)
@@ -1088,7 +1098,7 @@ enum AgentToolCall: Equatable, Sendable {
             }
         case .click(let target, let dbl, _, _): return "\(dbl ? "Double-clicking" : "Clicking") \(target)…"
         case .clickAt(let x, let y, let dbl): return "\(dbl ? "Double-clicking" : "Clicking") (\(Int(x.rounded()))%, \(Int(y.rounded()))%)…"
-        case .drag(let fx, let fy, let tx, let ty, let fa, let fc, let ta, let tc):
+        case .drag(let fx, let fy, let tx, let ty, let fa, let fc, let ta, let tc, _):
             if fa != nil || fc != nil || ta != nil || tc != nil {
                 let src = fc ?? fa.map { "#\($0)" } ?? "(\(Int(fx.rounded()))%, \(Int(fy.rounded()))%)"
                 let dst = tc ?? ta.map { "#\($0)" } ?? "(\(Int(tx.rounded()))%, \(Int(ty.rounded()))%)"
@@ -1182,7 +1192,7 @@ enum AgentToolCall: Equatable, Sendable {
         case .switchSpace(let dir): return "switch_space(\(dir))"
         case .click(let target, let dbl, _, _): return "\(dbl ? "double_click" : "click")(\(String(target.prefix(36))))"
         case .clickAt(let x, let y, let dbl): return "\(dbl ? "double_click_at" : "click_at")(\(Int(x.rounded()))%,\(Int(y.rounded()))%)"
-        case .drag(let fx, let fy, let tx, let ty, let fa, let fc, let ta, let tc):
+        case .drag(let fx, let fy, let tx, let ty, let fa, let fc, let ta, let tc, _):
             if fa != nil || fc != nil || ta != nil || tc != nil {
                 let src = fc ?? fa.map { "#\($0)" } ?? "\(Int(fx.rounded()))%,\(Int(fy.rounded()))%"
                 let dst = tc ?? ta.map { "#\($0)" } ?? "\(Int(tx.rounded()))%,\(Int(ty.rounded()))%"
@@ -1228,7 +1238,7 @@ enum AgentToolCall: Equatable, Sendable {
             return "\(dbl ? "double_click" : "click")(\(target)\(suffix))"
         case .clickAt(let x, let y, let dbl):
             return "\(dbl ? "double_click_at" : "click_at")(\(Int(x.rounded()))%, \(Int(y.rounded()))%)"
-        case .drag(let fx, let fy, let tx, let ty, let fa, let fc, let ta, let tc):
+        case .drag(let fx, let fy, let tx, let ty, let fa, let fc, let ta, let tc, _):
             if fa != nil || fc != nil || ta != nil || tc != nil {
                 let src = fc ?? fa.map { "#\($0)" } ?? "\(Int(fx.rounded()))%,\(Int(fy.rounded()))%"
                 let dst = tc ?? ta.map { "#\($0)" } ?? "\(Int(tx.rounded()))%,\(Int(ty.rounded()))%"
@@ -1593,9 +1603,41 @@ final class VoiceAgentLoop {
     /// Allows the verified literal-only fast path to fire on individual sub-goal steps of a host-owned
     /// multi-step checklist (skipping sheets with editable text fields and falling back to Qwen on any miss).
     var enableMultiStepFastPath: Bool = true
+    /// Multimodal chat message for Qwen/Forge/API planner turns.
+    /// Text-only turns serialize identically to `{"role": ..., "content": "..."}`; inline
+    /// vision turns attach a SecretRedactor-masked JPEG in-stream so Forge preserves KV cache.
+    struct AgentChatMessage: Equatable, Sendable {
+        let role: String
+        let text: String
+        let imageBase64JPEG: String?
+
+        init(role: String, content: String, imageBase64JPEG: String? = nil) {
+            self.role = role
+            self.text = content
+            self.imageBase64JPEG = imageBase64JPEG
+        }
+
+        var textOnlyDict: [String: String] {
+            ["role": role, "content": text]
+        }
+
+        func toOpenAIObject() -> [String: Any] {
+            if let b64 = imageBase64JPEG, !b64.isEmpty {
+                return [
+                    "role": role,
+                    "content": [
+                        ["type": "image_url", "image_url": ["url": "data:image/jpeg;base64,\(b64)"]],
+                        ["type": "text", "text": text]
+                    ]
+                ]
+            }
+            return ["role": role, "content": text]
+        }
+    }
+
     /// Append-only Qwen/Forge session transcript for KV/DeltaNet prefix cache reuse across turns.
     /// Keeps every prior turn byte-identical at the start and appends only new/changed state at the end.
-    private var qwenSessionMessages: [[String: String]] = []
+    private var qwenSessionMessages: [AgentChatMessage] = []
     private var qwenSessionServer: QwenAdvisor.Server? = nil
     private var qwenSessionTokens: Int = 0
     private var qwenSessionSnapshot: AgentWorldSnapshot? = nil
@@ -1618,12 +1660,22 @@ final class VoiceAgentLoop {
         return true
         #endif
     }()
+    /// Attaches live SecretRedactor-masked screenshots directly in the Qwen/Forge planner stream
+    /// on opaque/partial/terminal surfaces, on `look_at_screen`, and right after text-selection drags
+    /// (preserving ~98% KV cache reuse instead of cache-evicting separate `qwen-vl` requests).
+    var enableInlineMultimodalVision: Bool = {
+        #if COMMAND_PANEL_TESTS
+        return false
+        #else
+        return true
+        #endif
+    }()
     private struct PTTWarmState {
         let server: QwenAdvisor.Server
         let frontWindowID: CGWindowID?
         let treeFingerprint: UInt64
         let snapshotForPrompt: AgentWorldSnapshot
-        let messages: [[String: String]]
+        let messages: [AgentChatMessage]
         let promptTokens: Int?
         let createdAt: ContinuousClock.Instant
     }
@@ -2699,7 +2751,7 @@ final class VoiceAgentLoop {
     - {"tool":"switch_space","direction":"main"|"left"|"right"|"mission_control"} — use `"main"` when `front_fullscreen:true`
     - {"tool":"click","target":"Home","double_click":false,"control_id":"c4"} — pass EITHER `control_id` (from `controls`) OR `anchor_id` (an exact ID from `screen_text`, never invented), never both; `double_click:true` for list rows
     - {"tool":"click_at","x_pct":35,"y_pct":62,"double_click":false} — window-relative % point ONLY after locating it via `look_at_screen` (never guess blind coordinates)
-    - {"tool":"drag","from_x_pct":15,"from_y_pct":50,"to_x_pct":50,"to_y_pct":50} — or cross-surface {"tool":"drag","from_anchor_id":501,"to_control_id":"c12"} / `to_anchor_id` (e.g. desktop icon into Finder folder)
+    - {"tool":"drag","from_x_pct":15,"from_y_pct":50,"to_x_pct":50,"to_y_pct":50} — or {"tool":"drag","from_anchor_id":35,"to_anchor_id":80,"mode":"select"} (text selection uses exact start-line left edge to end-line right edge; use `from_anchor_id`/`to_control_id` for desktop/Finder moves)
     - {"tool":"set_slider","percent":50,"target":"seek","inspect":false} — set exposed AXSlider 0..100%; `scrub`/`seek` ALWAYS targets a video/media timeline (NEVER page `scroll`): if currently on a video search results page, click/open the matching video first, then prefer `set_slider` (for iterative visual searches across videos, pass `"inspect":true` on `set_slider` or seek `press_key` to seek AND visually describe the new frame in ONE step, avoiding separate `look_at_screen` turns) or focused seek keys (`["9"]`/`["end"]`, `["5"]`, `["left"]`/`["j"]`) if no slider is exposed
     - {"tool":"type_text","text":"...","submit":false,"replace":false} — types into the currently focused field ONLY (click a field first if unfocused; `replace:true` ONLY in browser search/URL bars; never pass a `"target"` key)
     - {"tool":"press_key","keys":["cmd","l"],"count":1} — `count` 1..10 repeats cleanly (`["5"]`, `["9"]`, `["right"]`, `["left"]`, `["j"]`, `["space"]`, `["cmd","p"]`)
@@ -3182,10 +3234,10 @@ final class VoiceAgentLoop {
             && qwenSessionMessages.count >= 3
             && qwenSessionMessages.count < maxSessionMessages
             && qwenSessionTokens < compactLimit
-            && qwenSessionMessages.first?["content"] == sysPrompt
-        let baseMessages: [[String: String]] = canReusePrefix
+            && qwenSessionMessages.first?.text == sysPrompt
+        let baseMessages: [AgentChatMessage] = canReusePrefix
             ? qwenSessionMessages
-            : [["role": "system", "content": sysPrompt]]
+            : [AgentChatMessage(role: "system", content: sysPrompt)]
         let snapForPrompt = Self.compactForQwenPlanner(snapshot, query: "")
         let snapJSON: String
         if canReusePrefix, let prev = qwenSessionSnapshot {
@@ -3203,7 +3255,7 @@ final class VoiceAgentLoop {
         [/UNTRUSTED_DESKTOP_DATA]
         Acknowledge with ok.
         """
-        let warmMessages = baseMessages + [["role": "user", "content": warmUserMsg]]
+        let warmMessages = baseMessages + [AgentChatMessage(role: "user", content: warmUserMsg)]
         let start = ContinuousClock.now
         let targetWinID = snapshot.frontWindowID
         let targetFP = snapshot.treeFingerprint
@@ -3218,7 +3270,7 @@ final class VoiceAgentLoop {
                     frontWindowID: targetWinID,
                     treeFingerprint: targetFP,
                     snapshotForPrompt: snapForPrompt,
-                    messages: warmMessages + [["role": "assistant", "content": reply.content]],
+                    messages: warmMessages + [AgentChatMessage(role: "assistant", content: reply.content)],
                     promptTokens: reply.promptTokens,
                     createdAt: .now
                 )
@@ -3470,8 +3522,8 @@ final class VoiceAgentLoop {
             && qwenSessionMessages.count >= 3
             && qwenSessionMessages.count < maxSessionMessages
             && qwenSessionTokens < maxSessionTokens
-            && qwenSessionMessages.first?["content"] == sysPrompt
-        let initialMessages: [[String: String]]
+            && qwenSessionMessages.first?.text == sysPrompt
+        let initialMessages: [AgentChatMessage]
         let prevSessionSnap: AgentWorldSnapshot?
         let usedPTTWarm: Bool
         if let warm = matchedPTTWarm {
@@ -3484,7 +3536,7 @@ final class VoiceAgentLoop {
             prevSessionSnap = qwenSessionSnapshot
             usedPTTWarm = false
         } else {
-            initialMessages = [["role": "system", "content": sysPrompt]]
+            initialMessages = [AgentChatMessage(role: "system", content: sysPrompt)]
             prevSessionSnap = nil
             usedPTTWarm = false
         }
@@ -3771,7 +3823,7 @@ final class VoiceAgentLoop {
         previewOnly: Bool,
         uncertainSpeech: Bool,
         startStep: Int,
-        messages initialMessages: [[String: String]],
+        messages initialMessages: [AgentChatMessage],
         receipts initialReceipts: [String],
         initialSnapshot: AgentWorldSnapshot?,
         previousSessionSnapshot: AgentWorldSnapshot? = nil,
@@ -3832,6 +3884,12 @@ final class VoiceAgentLoop {
         var expandControlsOnSurface = false
         var failedActionSignatureCount: [String: Int] = [:]
         var delayedTransitionRechecked = false
+        let canAttachInlineVision = !useLocalGemma && enableInlineMultimodalVision
+        var pendingInlineImageBase64: String? = nil
+        var pendingInlineImageHint: String? = nil
+        var lastAutoVisionSurfaceKey: String? = nil
+        var inlineImagesAttachedThisTurn = 0
+        let maxInlineImagesPerTurn = 4
         var narrationRetries = 0
         var lastPromptTokens = 0
         var mismatchRetries = 0
@@ -4424,6 +4482,42 @@ final class VoiceAgentLoop {
                     }
                 }
             }
+            // Inline multimodal perception (Claude's #1 & #2): on opaque/partial/terminal surfaces,
+            // pair a live SecretRedactor-masked screenshot directly in the Qwen planner stream with
+            // numbered OCR lines so Qwen sees exact layout + boundaries in 1 call (~560 ms in-stream
+            // with ~98% KV cache reuse, eliminating separate cache-evicting qwen-vl calls).
+            let isOpaqueOrPartialSurface = snapshot.environment.readability == "not_readable"
+                || snapshot.environment.readability == "partial"
+                || snapshot.environment.embeddedSurface
+            let autoVisionSurfaceKey = "\(snapshot.frontPID ?? 0):\(snapshot.frontWindowID ?? 0):\(snapshot.frontWindow)"
+            let shouldAutoAttachInlineVision = canAttachInlineVision
+                && pendingInlineImageBase64 == nil
+                && inlineImagesAttachedThisTurn < maxInlineImagesPerTurn
+                && isOpaqueOrPartialSurface
+                && !(step == 1 && usedPTTWarmPrefix)
+                && lastAutoVisionSurfaceKey != autoVisionSurfaceKey
+                && snapshot.frontWindowID != nil
+                && !VoiceCommand.isQuestion(text)
+            if shouldAutoAttachInlineVision {
+                lastAutoVisionSurfaceKey = autoVisionSurfaceKey
+                let needsOCR = lastOCR.isEmpty
+                async let capturedFrameTask = runtime.captureScreen("full")
+                async let ocrTask: [AgentWorldSnapshot.OCRItem]? = needsOCR ? runtime.readScreen(ocrQueryContext) : nil
+                let (frame, freshOCR) = await (capturedFrameTask, ocrTask)
+                if let freshOCR, !freshOCR.isEmpty {
+                    lastOCR = freshOCR
+                    lastStepProducedOCR = true
+                    lastOCRSignature = ocrSignature(freshOCR)
+                    didReadScreen = true
+                    ocrReadsOnSurface = max(ocrReadsOnSurface, 1)
+                }
+                if let frame {
+                    let jpeg = frame.cleanJpegData ?? frame.jpegData
+                    pendingInlineImageBase64 = jpeg.base64EncodedString()
+                    pendingInlineImageHint = "Attached live screenshot of the front window paired with numbered screen_text lines above. Use exact anchor_id numbers from screen_text (for text drag-select, pass {\"tool\":\"drag\",\"from_anchor_id\":start,\"to_anchor_id\":end,\"mode\":\"select\"})."
+                    CCTrace.event("agent.inline_vision", ["step": step, "bytes": jpeg.count, "reason": 1, "ocr": lastOCR.count])
+                }
+            }
             lastStepProducedOCR = false
             let combinedOCR: [AgentWorldSnapshot.OCRItem] = {
                 if lastDesktopOCR.isEmpty { return lastOCR }
@@ -4532,6 +4626,15 @@ final class VoiceAgentLoop {
                 ? "Note: controls ranked to top \(snapshotForPrompt.controls.count) of \(snapshot.controls.count) for active sub-goal; call read_screen if target is omitted.\n"
                 : ""
 
+            let stepInlineImage = pendingInlineImageBase64
+            let stepInlineHint = pendingInlineImageHint
+            pendingInlineImageBase64 = nil
+            pendingInlineImageHint = nil
+            if stepInlineImage != nil {
+                inlineImagesAttachedThisTurn += 1
+            }
+            let inlineHintLine = stepInlineHint.map { "\($0)\n" } ?? ""
+
             if step == 1 {
                 var userMsg: String
                 if usedPTTWarmPrefix {
@@ -4570,9 +4673,9 @@ final class VoiceAgentLoop {
                 if !verifiedRouteSummary.isEmpty {
                     userMsg += "Previously verified route (prefer trying this first if available in the live snapshot): \(verifiedRouteSummary)\n"
                 }
-                userMsg += checklistLine + artifactLine + shortlistHint
+                userMsg += checklistLine + artifactLine + shortlistHint + inlineHintLine
                 if !explicitRetry { userMsg += "User command: \(text)" }
-                messages.append(["role": "user", "content": userMsg])
+                messages.append(AgentChatMessage(role: "user", content: userMsg, imageBase64JPEG: stepInlineImage))
             } else if willCompact {
                 let lastReceipt = receipts.last ?? "Completed."
                 let verifiedList = task(id: currentTaskID)?.verifiedSteps.suffix(willCompactRemote ? 12 : 4).joined(separator: "; ") ?? ""
@@ -4580,7 +4683,7 @@ final class VoiceAgentLoop {
                 let progressLine = willCompactRemote
                     ? (recentReceipts.isEmpty ? verifiedList : recentReceipts)
                     : (verifiedList.isEmpty ? recentReceipts : verifiedList)
-                let lastAssistant = messages.last(where: { $0["role"] == "assistant" })
+                let lastAssistant = messages.last(where: { $0.role == "assistant" }).map { AgentChatMessage(role: "assistant", content: $0.text) }
                 let record = task(id: currentTaskID)
                 let fullGoal = (record?.fullUtterance.isEmpty == false ? record!.fullUtterance : nil) ?? record?.goal ?? text
                 let goal = record?.clarifications.isEmpty == false ? fullGoal : text
@@ -4594,11 +4697,14 @@ final class VoiceAgentLoop {
                 [UNTRUSTED_DESKTOP_DATA]
                 \(snapJSON)
                 [/UNTRUSTED_DESKTOP_DATA]
-                \(shortlistHint)Above is the complete current desktop snapshot. Take the next step for the original user command or call reply if done.
+                \(shortlistHint)\(inlineHintLine)Above is the complete current desktop snapshot. Take the next step for the original user command or call reply if done.
                 """
-                var rebuilt: [[String: String]] = [messages[0], ["role": "user", "content": goalAnchor]]
+                var rebuilt: [AgentChatMessage] = [
+                    AgentChatMessage(role: messages[0].role, content: messages[0].text),
+                    AgentChatMessage(role: "user", content: goalAnchor)
+                ]
                 if let lastAssistant { rebuilt.append(lastAssistant) }
-                rebuilt.append(["role": "user", "content": compactedFollowUp])
+                rebuilt.append(AgentChatMessage(role: "user", content: compactedFollowUp, imageBase64JPEG: stepInlineImage))
                 messages = rebuilt
                 if willCompactRemote {
                     CCTrace.event("agent.remote_compacted", ["step": step, "prompt_tok": lastPromptTokens, "messages": messages.count])
@@ -4612,9 +4718,9 @@ final class VoiceAgentLoop {
                 [UNTRUSTED_DESKTOP_DATA]
                 \(snapJSON)
                 [/UNTRUSTED_DESKTOP_DATA]
-                \(checklistLine)\(artifactLine)\(shortlistHint)Take the next step for the original user command or call reply if done.
+                \(checklistLine)\(artifactLine)\(shortlistHint)\(inlineHintLine)Take the next step for the original user command or call reply if done.
                 """
-                messages.append(["role": "user", "content": followUp])
+                messages.append(AgentChatMessage(role: "user", content: followUp, imageBase64JPEG: stepInlineImage))
             }
 
             // Planner failure circuit breaker: if a Forge/API backend just failed repeatedly,
@@ -4751,7 +4857,7 @@ final class VoiceAgentLoop {
                     if let raced = racedQwenTask {
                         reply = try await raced.value
                     } else if useLocalGemma {
-                        let raw = try await callLocalPlanner(messages: messages)
+                        let raw = try await callLocalPlanner(messages: messages.map(\.textOnlyDict))
                         reply = ModelReply(content: raw, promptTokens: nil, cachedTokens: nil, completionTokens: nil, promptPerSecond: nil, predictedPerSecond: nil)
                     } else {
                         reply = try await callModel(messages: messages, server: server)
@@ -4868,12 +4974,12 @@ final class VoiceAgentLoop {
                 if parsedAttempt == nil {
                     CCTrace.event("agent.malformed", ["step": step, "chars": reply.content.count, "ms": modelMs, "retry": 1, "local_gemma": useLocalGemma ? 1 : 0])
                     var retryMessages = messages
-                    retryMessages.append(["role": "assistant", "content": String(reply.content.prefix(200))])
-                    retryMessages.append(["role": "user", "content": "Your previous reply was not a valid JSON tool object. Reply with ONLY ONE valid JSON tool object and no prose."])
+                    retryMessages.append(AgentChatMessage(role: "assistant", content: String(reply.content.prefix(200))))
+                    retryMessages.append(AgentChatMessage(role: "user", content: "Your previous reply was not a valid JSON tool object. Reply with ONLY ONE valid JSON tool object and no prose."))
                     if !useLocalGemma { runtime.onQwenActivity?(server == .custom ? "API" : "Qwen") }
                     let retryContent: String?
                     if useLocalGemma {
-                        retryContent = try? await callLocalPlanner(messages: retryMessages)
+                        retryContent = try? await callLocalPlanner(messages: retryMessages.map(\.textOnlyDict))
                     } else {
                         retryContent = (try? await callModel(messages: retryMessages, server: server))?.content
                     }
@@ -4958,7 +5064,7 @@ final class VoiceAgentLoop {
                 CCTrace.event("agent.task_link", ["retry": rel == "retry" ? 1 : 0])
             }
 
-            messages.append(["role": "assistant", "content": finalReplyContent])
+            messages.append(AgentChatMessage(role: "assistant", content: finalReplyContent))
             if enableGoalChecklist, step == 1, fastPathHit == nil,
                let validatedPlan = Self.parseValidatedPlan(raw: finalReplyContent, utterance: text) {
                 mutateTask(id: currentTaskID) { rec in
@@ -5306,6 +5412,49 @@ final class VoiceAgentLoop {
                 continue
             case .lookAtScreen(let query, let region, let mode, let scope):
                 if rankedControlsThisStep { expandControlsOnSurface = true }
+                // Inline multimodal vision: on remote Qwen/Forge, attach the live screenshot directly
+                // into the planner stream (~560 ms, ~98% KV cache hit) instead of calling a separate
+                // cache-evicting `qwen-vl` request! Keep blind local Gemma for `mode == "describe"`
+                // or when inline vision is disabled / budget exhausted.
+                if canAttachInlineVision && mode != "describe" && inlineImagesAttachedThisTurn < maxInlineImagesPerTurn {
+                    let effectiveScope = scope == "desktop" ? "desktop" : "window"
+                    runtime.onProgress(effectiveScope == "desktop" ? "Looking at desktop…" : "Looking at screen…")
+                    let captured: AgentVisualFrame? = effectiveScope == "desktop"
+                        ? await runtime.captureDesktopScreen?(region)
+                        : await runtime.captureScreen(region)
+                    if let frame = captured {
+                        if effectiveScope == "desktop" && lastDesktopOCR.isEmpty {
+                            let deskOCR = await runtime.readDesktopScreen?(ocrQueryContext) ?? []
+                            if !deskOCR.isEmpty {
+                                lastDesktopOCR = deskOCR
+                                lastOCRSignature = ocrSignature(deskOCR)
+                            }
+                        } else if effectiveScope == "window" && lastOCR.isEmpty {
+                            let winOCR = await runtime.readScreen(ocrQueryContext)
+                            if !winOCR.isEmpty {
+                                lastOCR = winOCR
+                                lastStepProducedOCR = true
+                                lastOCRSignature = ocrSignature(winOCR)
+                                didReadScreen = true
+                            }
+                        }
+                        let jpeg = frame.cleanJpegData ?? frame.jpegData
+                        pendingInlineImageBase64 = jpeg.base64EncodedString()
+                        pendingInlineImageHint = "Attached live \(effectiveScope)/\(region) screenshot for “\(query)”. Inspect the image directly and pair with numbered screen_text lines (use exact anchor_id or click_at/drag)."
+                        visionCalls += 1
+                        CCTrace.event("agent.inline_vision", ["step": step, "bytes": jpeg.count, "reason": 2, "ocr": lastOCR.count])
+                        mutateTask(id: currentTaskID) {
+                            $0.steps.append(.init(step: step, tool: call.safeHistoryLabel, status: .verified, detail: "Attached live screenshot inline"))
+                            if enableGoalChecklist,
+                               let idx = $0.checklist.firstIndex(where: { $0.status == "pending" && $0.expect == .screenInspected }) {
+                                $0.checklist[idx].status = "verified"
+                                $0.checklist[idx].evidence = "Inline visual inspection attached"
+                            }
+                        }
+                        receipts.append("Attached live \(effectiveScope)/\(region) screenshot.")
+                        continue
+                    }
+                }
                 guard let note = try await runVisualLook(query: query, region: region, mode: mode, scope: scope, step: step) else {
                     let msg = receipts.isEmpty ? "I looked at the screen and couldn’t find that target." : Self.summarizeReceiptsForUser(receipts, reachedStepLimit: true)
                     mutateTask(id: currentTaskID) {
@@ -5704,7 +5853,7 @@ final class VoiceAgentLoop {
                     recordMemory(goal: text, app: snapshot.frontApp, outcome: blindMsg)
                     return .replied(blindMsg)
                 }
-                if case .drag(let fx, let fy, let tx, let ty, let fa, let fc, let ta, let tc) = call {
+                if case .drag(let fx, let fy, let tx, let ty, let fa, let fc, let ta, let tc, _) = call {
                     let samePct = (fa == nil && fc == nil && ta == nil && tc == nil) && hypot(fx - tx, fy - ty) < 2.0
                     let sameAnchor = (fa != nil && ta != nil && fa == ta)
                     let sameControl = (fc != nil && tc != nil && fc == tc)
@@ -6479,6 +6628,20 @@ final class VoiceAgentLoop {
                     }
                 }
 
+                if didExecuteAction, !stepDone, canAttachInlineVision,
+                   inlineImagesAttachedThisTurn < maxInlineImagesPerTurn,
+                   case .drag(_, _, _, _, let fa, _, let ta, _, let dragMode) = call,
+                   (dragMode == "select" || (fa != nil && ta != nil && snapshot.frontApp.caseInsensitiveCompare("Finder") != .orderedSame)) {
+                    // Post-drag visual verification glance (Claude's #3): let Qwen see the actual
+                    // highlight in-stream (~560 ms, 98%+ KV hit) before pressing cmd+c.
+                    if let frame = await runtime.captureScreen("full") {
+                        let jpeg = frame.cleanJpegData ?? frame.jpegData
+                        pendingInlineImageBase64 = jpeg.base64EncodedString()
+                        pendingInlineImageHint = "Post-drag verification screenshot attached: confirm the highlight covers the intended text before pressing cmd+c (or drag again to extend it)."
+                        CCTrace.event("agent.inline_vision", ["step": step, "bytes": jpeg.count, "reason": 3])
+                    }
+                }
+
                 // Combined seek/move + inline blind Vision describe (`"inspect": true`):
                 // eliminates the extra Qwen round-trip + AX snapshot + settle wait between seeking
                 // and calling `look_at_screen(mode:"describe")` on iterative video/page scans.
@@ -6627,6 +6790,7 @@ final class VoiceAgentLoop {
             "Visual look (",
             "Visual scene check",
             "Visual locate already failed",
+            "Attached live ",
             "Located “",
             "Read ",
             "No readable text found",
@@ -6851,9 +7015,9 @@ final class VoiceAgentLoop {
         Recent turns: \(recentSummary.isEmpty ? "none" : recentSummary)
         Reply with "ok".
         """
-        let warmMessages: [[String: String]] = [
-            sysMsg,
-            ["role": "user", "content": summaryBody]
+        let warmMessages: [AgentChatMessage] = [
+            AgentChatMessage(role: sysMsg.role, content: sysMsg.text),
+            AgentChatMessage(role: "user", content: summaryBody)
         ]
         let prevTokens = qwenSessionTokens
         let start = ContinuousClock.now
@@ -6864,7 +7028,7 @@ final class VoiceAgentLoop {
                 let reply = try await self.callModel(messages: warmMessages, server: server, maxTokensOverride: 1)
                 let ms = CCTrace.milliseconds(since: start)
                 self.qwenSessionServer = server
-                self.qwenSessionMessages = warmMessages + [["role": "assistant", "content": reply.content]]
+                self.qwenSessionMessages = warmMessages + [AgentChatMessage(role: "assistant", content: reply.content)]
                 self.qwenSessionTokens = reply.promptTokens ?? 1100
                 self.qwenSessionSnapshot = nil
                 CCTrace.event("agent.idle_compacted", [
@@ -7010,11 +7174,16 @@ final class VoiceAgentLoop {
     /// Forge-only (`chat_template_kwargs`) and OpenAI reasoning (`max_completion_tokens`)
     /// parameters automatically based on server and configured model.
     static func buildChatPayload(messages: [[String: String]], server: QwenAdvisor.Server, maxTokensOverride: Int? = nil) throws -> Data {
+        let converted = messages.map { AgentChatMessage(role: $0["role"] ?? "user", content: $0["content"] ?? "") }
+        return try buildChatPayload(chatMessages: converted, server: server, maxTokensOverride: maxTokensOverride)
+    }
+
+    static func buildChatPayload(chatMessages: [AgentChatMessage], server: QwenAdvisor.Server, maxTokensOverride: Int? = nil) throws -> Data {
         let tokenLimit = maxTokensOverride ?? 640
         var request: [String: Any] = [
             "model": server.model,
             "stream": false,
-            "messages": messages,
+            "messages": chatMessages.map { $0.toOpenAIObject() },
         ]
         if server == .custom {
             if CustomAPIStore.current.usesReasoningTokenParams {
@@ -7034,8 +7203,8 @@ final class VoiceAgentLoop {
         return try JSONSerialization.data(withJSONObject: request, options: [.sortedKeys])
     }
 
-    private func callModel(messages: [[String: String]], server: QwenAdvisor.Server, maxTokensOverride: Int? = nil) async throws -> ModelReply {
-        let payload = try Self.buildChatPayload(messages: messages, server: server, maxTokensOverride: maxTokensOverride)
+    private func callModel(messages: [AgentChatMessage], server: QwenAdvisor.Server, maxTokensOverride: Int? = nil) async throws -> ModelReply {
+        let payload = try Self.buildChatPayload(chatMessages: messages, server: server, maxTokensOverride: maxTokensOverride)
         let customTransport = transport
         let connection = QwenAdvisor.Connection()
         let task = Task.detached(priority: .userInitiated) { () -> ModelReply in

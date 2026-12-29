@@ -101,7 +101,16 @@ struct DesktopWorldModel: Sendable {
         let text: String
         let x: Int
         let y: Int
+        let w: Int
         let confidence: Float
+
+        init(text: String, x: Int, y: Int, w: Int = 0, confidence: Float) {
+            self.text = text
+            self.x = x
+            self.y = y
+            self.w = w
+            self.confidence = confidence
+        }
     }
 
     struct WindowNode: Equatable, Sendable {
