@@ -1546,7 +1546,7 @@ final class VoiceControl: ObservableObject {
 
     /// Pre-loop stop/speed/direction handler while Doom Scroll is active.
     /// Runs before `isImperativeNegation` so saying "stop" immediately halts scrolling.
-    private func handleAutoScrollVoice(_ text: String, isPartial: Bool) -> Bool {
+    func handleAutoScrollVoice(_ text: String, isPartial: Bool) -> Bool {
         guard isAutoScrolling else { return false }
         let words = VoiceEndpoint.words(text)
         guard !words.isEmpty else { return false }
@@ -1566,12 +1566,18 @@ final class VoiceControl: ObservableObject {
             return true
         }
         guard !isPartial else { return false }
-        let fasterPhrases: Set<String> = ["faster", "scroll faster", "go faster", "speed up", "bit faster", "a bit faster"]
+        let fasterPhrases: Set<String> = [
+            "fast", "faster", "scroll fast", "scroll faster", "go fast", "go faster",
+            "speed up", "bit faster", "a bit faster", "more fast", "too slow"
+        ]
         if fasterPhrases.contains(words) {
             _ = adjustAutoScroll(action: "faster")
             return true
         }
-        let slowerPhrases: Set<String> = ["slower", "scroll slower", "go slower", "slow down", "bit slower", "a bit slower"]
+        let slowerPhrases: Set<String> = [
+            "slow", "slower", "scroll slow", "scroll slower", "go slow", "go slower",
+            "slow down", "bit slower", "a bit slower", "more slow", "too fast", "way too fast"
+        ]
         if slowerPhrases.contains(words) {
             _ = adjustAutoScroll(action: "slower")
             return true
@@ -1597,6 +1603,14 @@ final class VoiceControl: ObservableObject {
         answerPending(text: optionIndex == 0 ? "first" : "second")
     }
 
+    #if COMMAND_PANEL_TESTS
+    func testConfigurePendingInVoiceSession(perform: @escaping @MainActor () async throws -> String) {
+        panelOpen = true
+        voiceSession = true
+        ask([.init(name: "Test Action", resolve: perform)])
+    }
+    #endif
+
     private func answerPending(text: String) {
         guard awaitingAnswer, phase != .interpreting, phase != .finishing else { return }
         listeningForPendingAnswer = false
@@ -1610,7 +1624,7 @@ final class VoiceControl: ObservableObject {
                 phase: text == "no" ? .reply : .processing
             )
         }
-        process(text, id: generation, readOnly: false)
+        process(text, id: generation, readOnly: false, fromUI: true)
     }
 
     // Reads can offer a button. Only an explicit switch request can also
@@ -2264,6 +2278,39 @@ final class VoiceControl: ObservableObject {
         }
         guard let reading else { return }
         let text = reading.transcript
+        // While Doom Scroll is active, handle stop/speed/direction voice controls immediately
+        // as soon as Whisper finishes (before requestPause 1.2s and before isAmbientNoiseBlip
+        // can discard a crisp ~0.25s "Stop" or "slow" utterance at 35-45% confidence).
+        if isAutoScrolling && !reading.isSilenceHallucination && reading.confidence >= 0.20,
+           handleAutoScrollVoice(text, isPartial: false) {
+            transcript = ""
+            if voiceSession || autoScrollListening { nextUtterance() }
+            return
+        }
+        // Borderline Whisper confidence (42%-54%, e.g. "Doom scroll" at 53%): if the transcript
+        // is an EXACT match for our tiny zero-LLM instant command table, accept it in one pass
+        // instead of rejecting and making the user repeat it 2-3 times.
+        if !verified, !draftInProgress, pending == nil,
+           let fastBorderline = Self.borderlineInstantCommand(
+                text: text,
+                reading: reading,
+                voicedSeconds: captured?.voicedSeconds ?? 0,
+                timing: timing
+           ) {
+            guard !level.snapshot.heardMoreSpeech(than: timing) else { return }
+            stopAudio()
+            guard !level.captureFailed, !level.snapshot.heardMoreSpeech(than: timing) else {
+                transcript = ""
+                fail("Speech continued. Please repeat the whole command.")
+                return
+            }
+            CCTrace.event("whisper.borderline_instant", [
+                "confidence_pct": reading.confidence.isFinite ? Int(min(1, max(0, reading.confidence)) * 100) : 0,
+                "launch": fastBorderline.readOnly ? 0 : 1,
+            ])
+            process(text, id: generation, readOnly: fastBorderline.readOnly)
+            return
+        }
         if !verified, !draftInProgress, pending == nil, !reading.isSilenceHallucination,
            (0.40...1).contains(reading.confidence), (0..<0.35).contains(reading.silence),
            !reading.reliable || offerApp != nil, SpeechChoice.eligible(text),
@@ -2449,6 +2496,32 @@ final class VoiceControl: ObservableObject {
         let found = (try? VoiceActions.application(name)) != nil
         checkedLaunch = (name,found)
         return found
+    }
+
+    /// Accepts borderline Whisper confidence (0.42–0.54) in a single pass ONLY when the
+    /// transcript exactly matches the bounded zero-LLM instant command table (e.g. "Doom scroll",
+    /// "Swipe left", "scroll up", "open rex") so users don't have to repeat exact commands 3 times.
+    static func borderlineInstantCommand(
+        text: String,
+        reading: WhisperReading,
+        voicedSeconds: Double,
+        timing: VoiceEndpoint,
+        resolveInstant: ((String) -> AgentToolCall?)? = nil
+    ) -> (call: AgentToolCall, readOnly: Bool)? {
+        guard !reading.isSilenceHallucination,
+              (0.42..<0.55).contains(reading.confidence),
+              (0..<0.40).contains(reading.silence),
+              voicedSeconds >= 0.25,
+              VoiceCommand.usableText(text),
+              !VoiceCommand.isMute(text),
+              !VoiceCommand.isDictation(text),
+              let instant = resolveInstant?(text) ?? VoiceAgentLoop.instantCommandBeforeObserve(text) else {
+            return nil
+        }
+        if case .openApp = instant {
+            return timing.quiet >= 0.65 ? (instant, false) : nil
+        }
+        return timing.quiet >= 0.45 ? (instant, true) : nil
     }
 
     /// Cuts the artificial 0.75–0.87 s post-Whisper wait while preserving `VoiceEndpoint`'s
@@ -3341,7 +3414,7 @@ final class VoiceControl: ObservableObject {
 
     private func process(_ text: String, id: UUID, readOnly: Bool = false, clip: SpeechClip? = nil,
                          browserOffer: BrowserInput? = nil, launchOffer: DesktopDirectory.AppEntry? = nil,
-                         uncertainASR: Bool = false, fromPushToTalk: Bool = false) {
+                         uncertainASR: Bool = false, fromPushToTalk: Bool = false, fromUI: Bool = false) {
         logText(whisperInput ? "speech.command" : "panel.command",text)
         listeningForPendingAnswer = false
         if isAutoScrolling && handleAutoScrollVoice(text, isPartial: false) {
@@ -3387,7 +3460,7 @@ final class VoiceControl: ObservableObject {
                 }
             }
         }
-        let typed = !whisperInput && !voiceSession && !readOnly
+        let typed = fromUI || (!whisperInput && !voiceSession && !readOnly)
         let answeringPending = (pending != nil && pending?.answer(text) != nil)
         clearSpokenTurn = whisperInput && (
             (verified && (reading?.confidence ?? 0) >= (answeringPending ? 0.55 : 0.70)) ||

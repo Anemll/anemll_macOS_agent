@@ -2484,7 +2484,17 @@ final class VoiceAgentLoop {
             let keepIdx = scored.prefix(maxControls).map(\.idx).sorted()
             s.controls = keepIdx.map { s.controls[$0] }
         }
-        if s.menus.count > 10 { s.menus = Array(s.menus.prefix(10)) }
+        if s.menus.count > 12 {
+            var kept = [String]()
+            for menu in s.menus where kept.count < 12 {
+                let mw = VoiceEndpoint.words(menu)
+                if qWords.contains(where: { mw.contains($0) }) { kept.append(menu) }
+            }
+            for menu in s.menus where kept.count < 12 && !kept.contains(menu) {
+                kept.append(menu)
+            }
+            s.menus = kept
+        }
         if s.windows.count > 10 { s.windows = Array(s.windows.prefix(10)) }
         if s.runningApps.count > 16 { s.runningApps = Array(s.runningApps.prefix(16)) }
         if s.installedApps.count > 16 {
@@ -2660,7 +2670,14 @@ final class VoiceAgentLoop {
                 || hasLexicalOverlap(query: utterance, label: target)
             guard aligned,
                   uncoveredCount(coveredBy: [resolvedLabel, target, before.frontApp, before.frontWindow]) <= 1 else { return false }
-            return verifyOutcome(call: call, expect: .dialogOrChange, before: before, after: after, stepDone: true).verified
+            if verifyOutcome(call: call, expect: .dialogOrChange, before: before, after: after, stepDone: true).verified {
+                return true
+            }
+            // Single-page web app navigation (e.g. clicking "Profile" or "Chat" on X.com):
+            // the clicked sidebar link stays visible while the page DOM updates with new controls.
+            // Never accept AX degradation (`after.axPartial`) or zero newly added controls.
+            let addedControls = after.controlSignatureSet.subtracting(before.controlSignatureSet)
+            return !after.axPartial && after.treeFingerprint != before.treeFingerprint && !addedControls.isEmpty
         default:
             return false
         }
@@ -2944,7 +2961,23 @@ final class VoiceAgentLoop {
                 return true
             }
             return clauses >= 2 && actionsCompleted <= 1
-        case .pressMenu:
+        case .pressMenu(let path):
+            // If the selected menu leaf directly matches the target in the utterance and is not a
+            // dialog opener (e.g. Connections > m6 for "Using Screen Sharing, stored connection connect to M6"),
+            // trust Qwen's `done: true` instead of forcing an extra compound_continue step.
+            if let leaf = path.last {
+                let leafNorm = VoiceEndpoint.words(leaf)
+                let dialogOpeners: Set<String> = [
+                    "print", "save", "save as", "export", "export as pdf", "open", "open file", "new connection"
+                ]
+                let uttWords = Set(VoiceEndpoint.words(utterance).split(separator: " ").map(String.init))
+                let leafWords = leafNorm.split(separator: " ").map(String.init)
+                let leafMatched = hasLexicalOverlap(query: utterance, label: leaf)
+                    || leafWords.contains(where: { $0.count >= 2 && uttWords.contains($0) })
+                if !leafNorm.isEmpty, !dialogOpeners.contains(leafNorm), leafMatched {
+                    return false
+                }
+            }
             return clauses >= 2 && actionsCompleted <= 1
         case .click, .switchTab:
             // On a multi-clause command, an early single click/tab switch on step 1 cannot
@@ -4507,16 +4540,17 @@ final class VoiceAgentLoop {
                 if !didExecuteAction,
                    !VoiceCommand.isQuestion(text),
                    step < stepLimit {
-                    let opaqueOrPartial = snapshot.environment.readability != "readable" || snapshot.environment.embeddedSurface
+                    let isOpaqueSurface = snapshot.environment.readability == "not_readable"
+                        || snapshot.environment.embeddedSurface
                     let missingClaim = Self.looksLikeMissingTargetClaim(answer)
-                    if opaqueOrPartial, visionCalls == 1, lastVisionRegion == "window:full", !lastVisionFound,
+                    if isOpaqueSurface, visionCalls == 1, lastVisionRegion == "window:full", !lastVisionFound,
                        let note = try await runVisualLook(query: text, region: "left", step: step),
                        !note.contains("unavailable or blocked") {
                         CCTrace.event("agent.auto_vision_zoom", ["step": step])
                         receipts.append(note)
                         continue
                     }
-                    if (opaqueOrPartial || missingClaim), !didReadScreen {
+                    if (isOpaqueSurface || missingClaim), !didReadScreen {
                         didReadScreen = true
                         runtime.onProgress("Reading screen…")
                         lastOCR = await runtime.readScreen(ocrQueryContext)
@@ -4528,7 +4562,7 @@ final class VoiceAgentLoop {
                             continue
                         }
                     }
-                    if opaqueOrPartial, visionCalls == 0, lastOCR.isEmpty,
+                    if isOpaqueSurface, visionCalls == 0, lastOCR.isEmpty,
                        let note = try await runVisualLook(query: text, step: step),
                        !note.contains("unavailable or blocked") {
                         CCTrace.event("agent.auto_vision", ["step": step])
@@ -4615,16 +4649,17 @@ final class VoiceAgentLoop {
                 if !didExecuteAction,
                    !VoiceCommand.isQuestion(text),
                    step < stepLimit {
-                    let opaqueOrPartial = snapshot.environment.readability != "readable" || snapshot.environment.embeddedSurface
+                    let isOpaqueSurface = snapshot.environment.readability == "not_readable"
+                        || snapshot.environment.embeddedSurface
                     let missingClaim = Self.looksLikeMissingTargetClaim(question)
-                    if opaqueOrPartial, visionCalls == 1, lastVisionRegion == "window:full", !lastVisionFound,
+                    if isOpaqueSurface, visionCalls == 1, lastVisionRegion == "window:full", !lastVisionFound,
                        let note = try await runVisualLook(query: text, region: "left", step: step),
                        !note.contains("unavailable or blocked") {
                         CCTrace.event("agent.auto_vision_zoom", ["step": step])
                         receipts.append(note)
                         continue
                     }
-                    if (opaqueOrPartial || missingClaim), !didReadScreen {
+                    if (isOpaqueSurface || missingClaim), !didReadScreen {
                         didReadScreen = true
                         runtime.onProgress("Reading screen…")
                         lastOCR = await runtime.readScreen(ocrQueryContext)
@@ -4636,7 +4671,7 @@ final class VoiceAgentLoop {
                             continue
                         }
                     }
-                    if opaqueOrPartial, visionCalls == 0, lastOCR.isEmpty,
+                    if isOpaqueSurface, visionCalls == 0, lastOCR.isEmpty,
                        let note = try await runVisualLook(query: text, step: step),
                        !note.contains("unavailable or blocked") {
                         CCTrace.event("agent.auto_vision", ["step": step])

@@ -3765,6 +3765,146 @@ struct AgenticLoopChecks {
                          "Partial-match multi-word app 'Anemll chat' must not be promoted when exact visible control 'Chat' exists")
         }
 
+        // (8q) Doom Scroll immediate voice controls ("slow"/"fast"/"don't scroll"/"stop"),
+        //      clicking Yes/No UI buttons while hands-free voiceSession is active,
+        //      borderline instant commands ("Doom scroll" at 47-53%), query-preserving menu compaction
+        //      (Screen Sharing Connections > m6), SPA click single-intent completion, press_menu done,
+        //      and no auto-OCR/Vision cascade on clarifying replies over partial pages with controls.
+        do {
+            let uiSuite = "com.anemll.tests.doom-yes-\(UUID().uuidString)"
+            let uiDefaults = UserDefaults(suiteName: uiSuite)!
+            defer { uiDefaults.removePersistentDomain(forName: uiSuite) }
+            let vc = VoiceControl(whisper: nil, labelWorker: nil, preferences: uiDefaults, currentEditor: { nil }) { _, _ in
+                return "ok"
+            }
+            var emittedReplies: [String] = []
+            vc.showReply = { text in emittedReplies.append(text) }
+
+            // 1. Clicking Yes button via answerPending(approve: true) during active voiceSession
+            //    MUST resolve the pending action instead of failing with "Unclear answer."
+            var pendingExecuted = false
+            vc.testConfigurePendingInVoiceSession {
+                pendingExecuted = true
+                return "Confirmed action executed."
+            }
+            precondition(vc.awaitingAnswer, "Pending confirmation must be armed")
+            vc.answerPending(approve: true)
+            for _ in 0..<40 where !pendingExecuted {
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            precondition(pendingExecuted, "Clicking Yes during active voiceSession must execute pending action (replies: \(emittedReplies))")
+            precondition(!emittedReplies.contains(where: { $0.contains("Unclear answer") }),
+                         "Clicking Yes must never reply 'Unclear answer. Nothing changed.'")
+
+            // 2. Doom Scroll voice controls: "slow", "fast", "don't scroll", "stop"
+            _ = vc.startAutoScroll(pid: 1, appName: "Safari", windowBounds: nil, direction: "down", speed: "medium")
+            precondition(vc.isAutoScrolling, "Doom Scroll must be active")
+            precondition(vc.handleAutoScrollVoice("slow", isPartial: false), "'slow' must adjust Doom Scroll speed instead of routing to Qwen")
+            precondition(vc.status.contains("Slow"), "Expected status containing Slow after saying 'slow', got \(vc.status)")
+            precondition(vc.handleAutoScrollVoice("fast", isPartial: false), "'fast' must speed up Doom Scroll")
+            precondition(vc.status.contains("Medium"), "Expected status containing Medium after saying 'fast', got \(vc.status)")
+            precondition(vc.handleAutoScrollVoice("don't scroll", isPartial: false), "'don't scroll' must stop active Doom Scroll")
+            precondition(!vc.isAutoScrolling, "Doom Scroll must stop after 'don't scroll'")
+
+            _ = vc.startAutoScroll(pid: 1, appName: "Safari", windowBounds: nil, direction: "down", speed: "medium")
+            precondition(vc.handleAutoScrollVoice("Stop", isPartial: false), "'Stop' must stop active Doom Scroll")
+            precondition(!vc.isAutoScrolling, "Doom Scroll must stop after 'Stop'")
+
+            // 3. Borderline Whisper confidence (42-54%) accepts exact instant commands in one pass
+            var ep48 = VoiceEndpoint()
+            ep48.add(seconds: 0.40, voiced: true)
+            ep48.add(seconds: 0.48, voiced: false)
+            let rDoom53 = WhisperReading(id: "d1", transcript: "Doom scroll", confidence: 0.53, silence: 0.05)
+            precondition(VoiceControl.borderlineInstantCommand(text: "Doom scroll", reading: rDoom53, voicedSeconds: 0.40, timing: ep48) != nil,
+                         "Exact instant 'Doom scroll' at 53% confidence must be accepted in one pass")
+            let rNoise46 = WhisperReading(id: "d2", transcript: "anemll, forge, Safari", confidence: 0.46, silence: 0.05)
+            precondition(VoiceControl.borderlineInstantCommand(text: "anemll, forge, Safari", reading: rNoise46, voicedSeconds: 0.40, timing: ep48) == nil,
+                         "Non-instant low-confidence noise must still be rejected")
+
+            // 4. compactForQwenPlanner preserves query-matching menu items (e.g. Connections > m6)
+            let manyMenus = (1...20).map { "File > Item \($0)" } + ["Connections > m6", "Connections > m4p"]
+            let ssSnap = AgentWorldSnapshot(
+                frontApp: "Screen Sharing", appProfile: "remote_desktop", frontWindow: "All Connections",
+                environment: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: false),
+                tabs: [], controls: [], menus: manyMenus, runningApps: ["Screen Sharing"], installedApps: [],
+                frontPID: 820, frontWindowID: 8200, sceneRevision: 1
+            )
+            let ssCompact = VoiceAgentLoop.compactForQwenPlanner(ssSnap, query: "using screen share connect to M6")
+            precondition(ssCompact.menus.contains("Connections > m6"),
+                         "compactForQwenPlanner must preserve query-matching menu 'Connections > m6' in top 12 menus")
+
+            // 5. press_menu matching utterance target does NOT force compound_continue; Print still does
+            precondition(!VoiceAgentLoop.isEarlyStepForCompoundGoal(
+                call: .pressMenu(path: ["Connections", "m6"]),
+                utterance: "Using Screen Sharing, stored connection connect to M6",
+                actionsCompleted: 1
+            ), "press_menu(['Connections', 'm6']) matching target 'M6' must trust done:true")
+            precondition(VoiceAgentLoop.isEarlyStepForCompoundGoal(
+                call: .pressMenu(path: ["File", "Print..."]),
+                utterance: "Open File menu, print document as PDF",
+                actionsCompleted: 1
+            ), "Dialog opener press_menu(['File', 'Print...']) must still force continuation")
+
+            // 6. SPA click single-intent auto-complete ("click on my profile" where Profile stays in sidebar
+            //    and page DOM updates with a new control + new treeFingerprint)
+            let spaBefore = AgentWorldSnapshot(
+                frontApp: "Safari", appProfile: "browser", frontWindow: "Home / X",
+                environment: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: false),
+                tabs: [.init(index: 1, title: "Home / X", active: true)],
+                controls: [
+                    .init(id: "c37", label: "Profile", role: "AXLink", container: "web page", owner: "window", x: 60, y: 400),
+                    .init(id: "c38", label: "Home", role: "AXLink", container: "web page", owner: "window", x: 60, y: 200)
+                ],
+                runningApps: ["Safari"], installedApps: [],
+                frontPID: 821, frontWindowID: 8210, sceneRevision: 1
+            )
+            let spaAfter = AgentWorldSnapshot(
+                frontApp: "Safari", appProfile: "browser", frontWindow: "Home / X",
+                environment: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: false),
+                tabs: [.init(index: 1, title: "Home / X", active: true)],
+                controls: [
+                    .init(id: "c37", label: "Profile", role: "AXLink", container: "web page", owner: "window", x: 60, y: 400),
+                    .init(id: "c90", label: "Edit profile", role: "AXButton", container: "web page", owner: "window", x: 700, y: 260)
+                ],
+                runningApps: ["Safari"], installedApps: [],
+                frontPID: 821, frontWindowID: 8210, sceneRevision: 2
+            )
+            precondition(VoiceAgentLoop.shouldAutoCompleteSingleIntent(
+                call: .click(target: "Profile", doubleClick: false, anchorID: nil, controlID: "c37"),
+                utterance: "click on my profile", before: spaBefore, after: spaAfter,
+                stepVerified: true, hasPendingChecklist: false, isQuestion: false, actionsCompleted: 1
+            ), "Verified SPA click with new control + treeFingerprint change must auto-complete in 1 call")
+
+            // 7. Clarifying .reply on a partial-AX web page with visible controls must NOT auto-escalate to OCR/Vision
+            let noCascadeLoop = VoiceAgentLoop()
+            var noCascadeCalls = 0
+            var ocrRanOnClarify = false
+            noCascadeLoop.transport = { _, _ in
+                noCascadeCalls += 1
+                return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"reply\",\"text\":\"Could you clarify what you want to slow down?\",\"done\":true}"}}]}"#.utf8)
+            }
+            let noCascadeRT = AgentToolRuntime(
+                observe: { _ in
+                    AgentWorldSnapshot(
+                        frontApp: "Safari", appProfile: "browser", frontWindow: "Home / X",
+                        environment: .init(readability: "partial", embeddedSurface: false, hasSheetOrDialog: false),
+                        tabs: [.init(index: 1, title: "Home / X", active: true)],
+                        controls: [.init(id: "c1", label: "Home", role: "AXLink", container: "web page", owner: "window", x: 60, y: 200)],
+                        runningApps: ["Safari"], installedApps: [],
+                        frontPID: 822, frontWindowID: 8220, sceneRevision: 1
+                    )
+                },
+                readScreen: { _ in ocrRanOnClarify = true; return [.init(id: 1, text: "Home", x: 60, y: 200)] },
+                execute: { _, _, _ in "OK" },
+                confirm: { _, _ in true },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            _ = try await noCascadeLoop.run("slow", server: .m5, runtime: noCascadeRT, useLocalGemma: false)
+            precondition(noCascadeCalls == 1 && !ocrRanOnClarify,
+                         "Clarifying reply on partial-AX page with visible controls must finish in 1 call without OCR/Vision cascade (calls=\(noCascadeCalls), ocr=\(ocrRanOnClarify))")
+        }
+
         print("AgenticLoopChecks: instant layer, guided step-by-step Yes/No mode, imperative-only negation guard (incl. contrastive X-not-Y), rolling 24s audio window, in-player media verification, Installer/ModelManager + slim JeffV4 + SHA-256 + RAM profile, continuous salience-weighted World Model memory, request identity (35B new/continue/retry), question click-block, bare-homepage & multi-clause & residual-goal continuation, 20-step/16-vision iterative video scrub + un-gridded describe Vision + set_slider/drag/click_at + .noText local Vision, browser-aware open_url + press_key count, Jeff v4 hierarchical schema + EmbeddingGemma 2 hybrid semantic shortlist, SecretRedactor pixel masking, configurable URL API + Keychain/payload/fallback checks, focusedContainer verification, resume from verified step, privacy-safe StepRecord history, DeltaSnapshot cleared/coverage/jitter/window diffs, treeFingerprint + outcome-specific verification + Gemma step 5+ full-snapshot compaction + calm-settle + mismatch hooks, offline local Gemma 4 E2B planner fallback + Qwen-outage failover, window transition OCR reset, dynamic read_screen re-observation, Phase 2B balanced-Jeff fast-path (literal/semantic/escalation/confirm), append-only cross-turn KV prefix cache, Workflow-v2 (Qwen race, GoalChecklist, Blocked-State Guard, Artifact Identity, Wait loop, Jeff Sub-Goal Ranker, Active Menu Surface + Split Button + Bound Target Identity + WF5 Surface-Owner/Region + 36-Control Anchor Survival + Save Destination Guard + Cross-Surface Drag), Qwen activity indicator, post-confirmation continuation, parallel Jeff, Whisper hints, Safari active-tab verify, Order History & Delete safety, look_at_screen Vision + anti-hallucination gate, privacy gate, M5->M6B failover, safety gates, and 22-tool JSON loop passed")
     }
 }
