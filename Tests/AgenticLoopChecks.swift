@@ -3982,6 +3982,133 @@ struct AgenticLoopChecks {
                 utterance: "Click on my profile", before: partialBefore, after: partialAfter,
                 stepVerified: true, hasPendingChecklist: false, isQuestion: false, actionsCompleted: 1
             ), "Dense partial_ax=1 SPA click with newly added control must auto-complete in 1 call")
+
+            // (8s) Live Chrome fixes:
+            //  1) Vision locate returning found=true with y_pct=nil triggers immediate OCR fallback so
+            //     Qwen receives clickable screen_text anchors instead of guessing nonexistent IDs.
+            //  2) Unrequested browser override ("browser":"Safari") while Google Chrome is active is
+            //     stripped so open_url stays in Chrome unless the user explicitly named Safari.
+            let noXYLoop = VoiceAgentLoop()
+            var noXYStep = 0
+            var noXYOCRCalled = false
+            var noXYClickedAnchor = 0
+            noXYLoop.transport = { _, _ in
+                noXYStep += 1
+                if noXYStep == 1 {
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"look_at_screen\",\"query\":\"Chat\",\"region\":\"full\",\"mode\":\"locate\",\"done\":false}"}}]}"#.utf8)
+                }
+                return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"click\",\"target\":\"Chat\",\"anchor_id\":7,\"done\":true}"}}]}"#.utf8)
+            }
+            noXYLoop.localVision = { _, _, _ in
+                AgentVisualFinding(found: true, label: "Chat", xPct: 100.0, yPct: nil, reason: "Chat is visible on the left")
+            }
+            let noXYRT = AgentToolRuntime(
+                observe: { _ in
+                    AgentWorldSnapshot(
+                        frontApp: "Google Chrome", appProfile: "browser", frontWindow: "Home / X",
+                        environment: .init(readability: "partial", embeddedSurface: false, hasSheetOrDialog: false),
+                        tabs: [.init(index: 1, title: "Home / X", active: true)],
+                        controls: [], runningApps: ["Google Chrome"], installedApps: [],
+                        frontPID: 826, frontWindowID: 8260, sceneRevision: 1
+                    )
+                },
+                readScreen: { _ in
+                    noXYOCRCalled = true
+                    return [.init(id: 7, text: "Chat", x: 157, y: 318)]
+                },
+                captureScreen: { _ in
+                    AgentVisualFrame(
+                        jpegData: Data([0xFF, 0xD8]), width: 1200, height: 800,
+                        bounds: CGRect(x: 0, y: 0, width: 1200, height: 800),
+                        windowID: 8260, pid: 826, appName: "Google Chrome", redactedCount: 0
+                    )
+                },
+                execute: { call, _, _ in
+                    if case .click(_, _, let aid, _) = call { noXYClickedAnchor = aid ?? 0 }
+                    return "Clicked Chat"
+                },
+                confirm: { _, _ in true },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            _ = try await noXYLoop.run("click on chat", server: .m5, runtime: noXYRT, useLocalGemma: false)
+            precondition(noXYOCRCalled && noXYClickedAnchor == 7,
+                         "Vision locate with nil y_pct must fall back to OCR so Qwen clicks anchor #7 (ocr=\(noXYOCRCalled), clicked=\(noXYClickedAnchor))")
+
+            let chromeBrowserLoop = VoiceAgentLoop()
+            var receivedBrowser: String? = "UNSET"
+            chromeBrowserLoop.transport = { _, _ in
+                return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"open_url\",\"url\":\"https://www.youtube.com\",\"browser\":\"Safari\",\"done\":true}"}}]}"#.utf8)
+            }
+            let chromeRT = AgentToolRuntime(
+                observe: { _ in
+                    AgentWorldSnapshot(
+                        frontApp: "Google Chrome", appProfile: "browser", frontWindow: "New Tab",
+                        environment: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: false),
+                        tabs: [.init(index: 1, title: "New Tab", active: true)],
+                        controls: [], runningApps: ["Google Chrome"], installedApps: [],
+                        frontPID: 827, frontWindowID: 8270, sceneRevision: 1
+                    )
+                },
+                readScreen: { _ in [] },
+                execute: { call, _, _ in
+                    if case .openURL(_, let b) = call { receivedBrowser = b }
+                    return "Opened YouTube"
+                },
+                confirm: { _, _ in true },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            _ = try await chromeBrowserLoop.run("open youtube, search for skydive", server: .m5, runtime: chromeRT, useLocalGemma: false)
+            precondition(receivedBrowser == nil,
+                         "Unrequested browser:'Safari' while Chrome is active must be cleared to nil (got \(String(describing: receivedBrowser)))")
+
+            // (8t) Iterative visual-stopping condition ("... until you see ..."):
+            //      press_key(["left"], count: 5, done: true) MUST NOT stop without look_at_screen(mode:"describe")!
+            let untilLoop = VoiceAgentLoop()
+            var untilStep = 0
+            var describeCalled = false
+            untilLoop.transport = { _, _ in
+                untilStep += 1
+                switch untilStep {
+                case 1:
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"press_key\",\"keys\":[\"left\"],\"count\":5,\"done\":true}"}}]}"#.utf8)
+                case 2:
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"look_at_screen\",\"query\":\"video editor full screen\",\"region\":\"full\",\"mode\":\"describe\",\"done\":false}"}}]}"#.utf8)
+                default:
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"reply\",\"text\":\"Found the full-screen video editor.\",\"done\":true}"}}]}"#.utf8)
+                }
+            }
+            untilLoop.localVision = { _, _, _ in
+                describeCalled = true
+                return AgentVisualFinding(found: true, label: "video editor", xPct: nil, yPct: nil, reason: "Full-screen video editor timeline is now visible.")
+            }
+            let untilRT = AgentToolRuntime(
+                observe: { _ in
+                    AgentWorldSnapshot(
+                        frontApp: "Google Chrome", appProfile: "browser", frontWindow: "Meet Skydive in ChatGPT - YouTube",
+                        environment: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: false),
+                        tabs: [.init(index: 1, title: "Meet Skydive in ChatGPT - YouTube", active: true)],
+                        controls: [], runningApps: ["Google Chrome"], installedApps: [],
+                        frontPID: 828, frontWindowID: 8280, sceneRevision: 1
+                    )
+                },
+                readScreen: { _ in [] },
+                captureScreen: { _ in
+                    AgentVisualFrame(
+                        jpegData: Data([0xFF, 0xD8]), width: 1200, height: 800,
+                        bounds: CGRect(x: 0, y: 0, width: 1200, height: 800),
+                        windowID: 8280, pid: 828, appName: "Google Chrome", redactedCount: 0
+                    )
+                },
+                execute: { _, _, _ in "Pressed left ×5" },
+                confirm: { _, _ in true },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            let untilOutcome = try await untilLoop.run("scrab backwards until you see video editor full screen", server: .m5, runtime: untilRT, useLocalGemma: false)
+            precondition(describeCalled && untilStep == 3,
+                         "Iterative 'until you see ...' must block premature done:true on press_key and force visual describe (describe=\(describeCalled), steps=\(untilStep), outcome=\(untilOutcome))")
         }
 
         print("AgenticLoopChecks: instant layer, guided step-by-step Yes/No mode, imperative-only negation guard (incl. contrastive X-not-Y), rolling 24s audio window, in-player media verification, Installer/ModelManager + slim JeffV4 + SHA-256 + RAM profile, continuous salience-weighted World Model memory, request identity (35B new/continue/retry), question click-block, bare-homepage & multi-clause & residual-goal continuation, 20-step/16-vision iterative video scrub + un-gridded describe Vision + set_slider/drag/click_at + .noText local Vision, browser-aware open_url + press_key count, Jeff v4 hierarchical schema + EmbeddingGemma 2 hybrid semantic shortlist, SecretRedactor pixel masking, configurable URL API + Keychain/payload/fallback checks, focusedContainer verification, resume from verified step, privacy-safe StepRecord history, DeltaSnapshot cleared/coverage/jitter/window diffs, treeFingerprint + outcome-specific verification + Gemma step 5+ full-snapshot compaction + calm-settle + mismatch hooks, offline local Gemma 4 E2B planner fallback + Qwen-outage failover, window transition OCR reset, dynamic read_screen re-observation, Phase 2B balanced-Jeff fast-path (literal/semantic/escalation/confirm), append-only cross-turn KV prefix cache, Workflow-v2 (Qwen race, GoalChecklist, Blocked-State Guard, Artifact Identity, Wait loop, Jeff Sub-Goal Ranker, Active Menu Surface + Split Button + Bound Target Identity + WF5 Surface-Owner/Region + 36-Control Anchor Survival + Save Destination Guard + Cross-Surface Drag), Qwen activity indicator, post-confirmation continuation, parallel Jeff, Whisper hints, Safari active-tab verify, Order History & Delete safety, look_at_screen Vision + anti-hallucination gate, privacy gate, M5->M6B failover, safety gates, and 22-tool JSON loop passed")

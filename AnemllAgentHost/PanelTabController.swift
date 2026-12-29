@@ -2940,7 +2940,7 @@ final class PanelTabController {
                     slider = Self.findExposedSlider(pid: pid, windowBounds: win.bounds, windowID: win.id, targetHint: targetHint)
                 }
                 guard let slider else {
-                    throw VoiceFailure("No exposed AXSlider found in \(appName) — do not guess blind click_at coordinates; focus the player and use keyboard seek keys (press_key [\"5\"] for 50% or [\"right\"]/[\"left\"]) or call look_at_screen to locate the visible scrubber first.")
+                    throw VoiceFailure("No exposed AXSlider found in \(appName) — do not guess blind click_at coordinates; use keyboard seek keys directly via press_key: [\"0\"] for start, [\"5\"] for 50%, [\"9\"] or [\"end\"] for end, [\"left\"]/[\"j\"] to seek back, [\"right\"]/[\"l\"] to seek forward (prefer press_key over look_at_screen).")
                 }
                 let clamped = max(0.0, min(100.0, percent))
                 let frac = clamped / 100.0

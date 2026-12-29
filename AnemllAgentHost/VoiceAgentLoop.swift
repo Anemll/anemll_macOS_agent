@@ -2529,20 +2529,20 @@ final class VoiceAgentLoop {
 
     Output ONLY ONE valid JSON object calling ONE tool (no markdown/prose):
     - {"tool":"open_app","name":"Safari"} — activate/launch a local Mac app in `running_apps`/`installed_apps`
-    - {"tool":"open_url","url":"https://x.com","browser":"Safari"} — open any website or search URL in active/optional `browser`; if a requested site/service is NOT an exact app in `running_apps`/`installed_apps`, call `open_url` (never stretch to a different app or say no app is installed); never invent unknown domains — use a Google/YouTube search URL
+    - {"tool":"open_url","url":"https://x.com"} — open any website or search URL in the active browser (pass optional `"browser":"..."` ONLY if the user explicitly names a different browser); if a requested site/service is NOT an exact app in `running_apps`/`installed_apps`, call `open_url` (never stretch to a different app or say no app is installed); never invent unknown domains — use a Google/YouTube search URL
     - {"tool":"switch_tab","index":2} | {"tool":"close_tab"} | {"tool":"close_window","app":"..."} | {"tool":"quit_app","name":"..."}
     - {"tool":"switch_space","direction":"main"|"left"|"right"|"mission_control"} — use `"main"` when `front_fullscreen:true`
-    - {"tool":"click","target":"Home","double_click":false,"control_id":"c4"} — pass EITHER `control_id` (from `controls`) OR `anchor_id` (from `screen_text`), never both; `double_click:true` for list rows
+    - {"tool":"click","target":"Home","double_click":false,"control_id":"c4"} — pass EITHER `control_id` (from `controls`) OR `anchor_id` (an exact ID from `screen_text`, never invented), never both; `double_click:true` for list rows
     - {"tool":"click_at","x_pct":35,"y_pct":62,"double_click":false} — window-relative % point ONLY after locating it via `look_at_screen` (never guess blind coordinates)
     - {"tool":"drag","from_x_pct":15,"from_y_pct":50,"to_x_pct":50,"to_y_pct":50} — or cross-surface {"tool":"drag","from_anchor_id":501,"to_control_id":"c12"} / `to_anchor_id` (e.g. desktop icon into Finder folder)
-    - {"tool":"set_slider","percent":50,"target":"seek"} — set exposed AXSlider 0..100% (if no slider is exposed, prefer focused seek keys `press_key` `["5"]` for 50% / `["right"]`/`["left"]` over guessing coordinates)
+    - {"tool":"set_slider","percent":50,"target":"seek"} — set exposed AXSlider 0..100%; `scrub`/`seek` ALWAYS targets a video/media timeline (NEVER page `scroll`): if currently on a video search results page, click/open the matching video first, then use `set_slider` or focused seek keys (`["9"]`/`["end"]` for end, `["5"]` for middle, `["left"]`/`["j"]` to seek back) + `look_at_screen(mode:"describe")`
     - {"tool":"type_text","text":"...","submit":false,"replace":false} — types into the currently focused field ONLY (click a field first if unfocused; `replace:true` ONLY in browser search/URL bars; never pass a `"target"` key)
-    - {"tool":"press_key","keys":["cmd","l"],"count":1} — `count` 1..10 repeats cleanly (`["5"]`, `["right"]`, `["space"]`, `["cmd","p"]`)
+    - {"tool":"press_key","keys":["cmd","l"],"count":1} — `count` 1..10 repeats cleanly (`["5"]`, `["9"]`, `["right"]`, `["left"]`, `["j"]`, `["space"]`, `["cmd","p"]`)
     - {"tool":"press_menu","path":["View","Exit Full Screen"]} — prefer exact paths from `menus`
     - {"tool":"scroll","direction":"up"|"down"|"left"|"right","amount":"small"|"half"|"page"|"top"|"bottom"}
-    - {"tool":"auto_scroll","action":"start"|"stop"|"faster"|"slower","direction":"down"|"up","speed":"slow"|"medium"|"fast"}
+    - {"tool":"auto_scroll","action":"start"|"stop"|"faster"|"slower","direction":"down"|"up","speed":"slow"|"medium"|"fast"} — continuous/doom scroll (use for "doom scroll", "auto scroll", or ASR typos like "doom scrol")
     - {"tool":"clipboard_set","text":"..."} | {"tool":"wait","seconds":1.0}
-    - {"tool":"read_screen","scope":"window"|"desktop"} — fast accurate OCR (`window` = front window + active menus/sheets; `desktop` = exposed desktop icons/files outside all windows — ALWAYS prefer `read_screen(scope:"desktop")` before `look_at_screen(scope:"desktop")`)
+    - {"tool":"read_screen","scope":"window"|"desktop"} — fast ~150 ms accurate OCR (`window` = front window + active menus/sheets; `desktop` = exposed desktop icons/files outside all windows — ALWAYS prefer `read_screen` BEFORE `look_at_screen` when locating a named text button/link or desktop item)
     - {"tool":"look_at_screen","query":"...","region":"full"|"left"|"right"|"top"|"bottom"|"center","mode":"locate"|"describe","scope":"window"|"desktop"} — local Vision (`locate` returns `anchor_id`; `describe` inspects scenes/video frames; use `scope:"desktop"` for icons/files on the exposed desktop outside windows)
     - {"tool":"ask_user","question":"..."} | {"tool":"reply","text":"..."} | {"tool":"ignore"}
 
@@ -2573,6 +2573,7 @@ final class VoiceAgentLoop {
               !hasPendingChecklist,
               !isQuestion,
               !hasCompoundSequencing(utterance),
+              !hasVisualStoppingCondition(utterance),
               substantiveClauseCount(in: utterance) <= 1,
               !isEarlyStepForCompoundGoal(call: call, utterance: utterance, actionsCompleted: actionsCompleted),
               !after.environment.hasSheetOrDialog,
@@ -2937,6 +2938,14 @@ final class VoiceAgentLoop {
             of: #"(?i)^(?:what|what['’]s|where|where['’]s|when|which|whose|who|who['’]s|how many|how much|is |are |does |did |do you see|explain|tell me|describe|summarize|list )\b"#,
             options: .regularExpression
         ) != nil
+    }
+
+    /// True when the utterance states an iterative stopping condition ("until you see ...",
+    /// "until it shows ...", "until we reach ..."). A seek/scroll/key action alone can NEVER
+    /// satisfy such a goal without inspecting the resulting screen via `look_at_screen` / `read_screen`.
+    static func hasVisualStoppingCondition(_ utterance: String) -> Bool {
+        let words = VoiceEndpoint.words(utterance).split(separator: " ")
+        return words.contains("until")
     }
 
     /// Prevents early navigation (`open_app` / `open_url` / dialog openers / early `click` / `switch_tab`)
@@ -3921,6 +3930,37 @@ final class VoiceAgentLoop {
                 return "Visual look found “\(safeLabel)” at anchor_id=\(anchorID) (\(Int(xPct.rounded()))%, \(Int(yPct.rounded()))%).\(note)"
             }
             if finding.found {
+                if mode == "locate" && !didReadScreen {
+                    // Vision saw the target in locate mode but omitted usable x/y coordinates (e.g. y_pct=nil):
+                    // run fast Apple Vision OCR immediately so Qwen receives real clickable anchor_ids!
+                    if effectiveScope == "desktop" {
+                        if desktopOCRReadsOnSurface == 0 {
+                            desktopOCRReadsOnSurface += 1
+                            let deskOCR = await runtime.readDesktopScreen?(ocrQueryContext) ?? []
+                            if !deskOCR.isEmpty {
+                                didReadScreen = true
+                                lastDesktopOCR = deskOCR
+                                lastOCRSignature = ocrSignature(deskOCR)
+                                CCTrace.event("agent.vision_noxy_ocr", ["step": step, "items": deskOCR.count, "scope": 1])
+                            }
+                        }
+                    } else {
+                        didReadScreen = true
+                        lastOCR = await runtime.readScreen(ocrQueryContext)
+                        lastStepProducedOCR = !lastOCR.isEmpty
+                        lastOCRSignature = ocrSignature(lastOCR)
+                        ocrReadsOnSurface += 1
+                        if !lastOCR.isEmpty {
+                            CCTrace.event("agent.vision_noxy_ocr", ["step": step, "items": lastOCR.count, "scope": 0])
+                        }
+                    }
+                    let count = effectiveScope == "desktop" ? lastDesktopOCR.count : lastOCR.count
+                    if count > 0 {
+                        lastVisionLocateFailedOnSurface = true
+                        let desc = finding.reason.isEmpty ? finding.label : finding.reason
+                        return "Visual look saw “\(desc)” without exact coordinates; read \(count) live screen_text anchors — click the matching anchor_id from screen_text (never invent an anchor_id)."
+                    }
+                }
                 lastVisionLocateFailedOnSurface = false
                 return "Visual look: \(finding.reason.isEmpty ? finding.label : finding.reason)"
             }
@@ -4453,7 +4493,17 @@ final class VoiceAgentLoop {
                 promptTokens = reply.promptTokens
                 cachedTokens = reply.cachedTokens
             }
-            let call = parsedStep.call
+            let call: AgentToolCall = {
+                if case .openURL(let url, let reqBrowser) = parsedStep.call,
+                   let reqBrowser, !reqBrowser.isEmpty,
+                   snapshot.appProfile == "browser",
+                   !Self.hasLexicalOverlap(query: text, label: reqBrowser) {
+                    // User did not ask to switch browsers while a browser is already active:
+                    // drop unrequested browser override so URLs stay in the active browser.
+                    return .openURL(url: url, browser: nil)
+                }
+                return parsedStep.call
+            }()
             var stepDone = parsedStep.done
             let expect = parsedStep.expect
 
@@ -5851,6 +5901,23 @@ final class VoiceAgentLoop {
                             CCTrace.event("agent.single_intent_complete", ["step": step])
                             stepDone = true
                         }
+                    }
+                }
+
+                // Iterative visual-condition guard ("... until you see/find ..."):
+                // a motion/seek action (press_key/set_slider/scroll/click_at) cannot complete an
+                // "until ..." visual search on its own — force visual inspection of the new frame.
+                if stepDone, step < stepLimit, Self.hasVisualStoppingCondition(text) {
+                    let isMotionAction: Bool = {
+                        switch call {
+                        case .pressKey, .setSlider, .scroll, .clickAt, .drag: return true
+                        default: return false
+                        }
+                    }()
+                    if isMotionAction {
+                        CCTrace.event("agent.until_verify_continue", ["step": step])
+                        receipts.append("You have not visually verified the requested scene yet. Call look_at_screen(mode:\"describe\") now to check the current frame; if it is not shown yet, keep seeking and describing until you see it.")
+                        stepDone = false
                     }
                 }
 
