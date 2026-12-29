@@ -3686,7 +3686,7 @@ struct AgenticLoopChecks {
 
             // 3. shouldAutoCompleteSingleIntent for Escape & Full screen (via green Zoom button)
             let beforeZoom = AgentWorldSnapshot(
-                frontApp: "Screen Sharing", appProfile: "remote_desktop", frontWindow: "m6.local",
+                frontApp: "Screen Sharing", appProfile: "remote_desktop", frontWindow: "remote-mac.local",
                 frontFullscreen: false, spaceEpoch: 2,
                 environment: .init(readability: "not_readable", embeddedSurface: true, hasSheetOrDialog: false),
                 tabs: [],
@@ -3695,7 +3695,7 @@ struct AgenticLoopChecks {
                 frontPID: 810, frontWindowID: 8100, sceneRevision: 1
             )
             let afterZoom = AgentWorldSnapshot(
-                frontApp: "Screen Sharing", appProfile: "remote_desktop", frontWindow: "m6.local",
+                frontApp: "Screen Sharing", appProfile: "remote_desktop", frontWindow: "remote-mac.local",
                 frontFullscreen: true, spaceEpoch: 3,
                 environment: .init(readability: "not_readable", embeddedSurface: true, hasSheetOrDialog: false),
                 tabs: [], controls: [], runningApps: ["Screen Sharing"], installedApps: [],
