@@ -2499,16 +2499,19 @@ final class VoiceAgentLoop {
         if s.runningApps.count > 16 { s.runningApps = Array(s.runningApps.prefix(16)) }
         if s.installedApps.count > 16 {
             let exactVisibleLabels = Set(s.controls.map { VoiceEndpoint.words($0.label) }.filter { !$0.isEmpty })
+            let firstWord = VoiceEndpoint.words(query).split(separator: " ").first.map { String($0) }
+            let isExplicitClickQuery = firstWord == "click" || firstWord == "tap" || firstWord == "press"
             var kept = [String]()
             for app in s.installedApps where kept.count < 16 {
                 let aw = VoiceEndpoint.words(app)
                 let appWords = aw.split(separator: " ")
                 let matchedWords = qWords.filter { aw.contains($0) }
                 guard !matchedWords.isEmpty else { continue }
-                // If an active visible control already has the exact label (e.g. "Chat"),
-                // do not promote a partial-match multi-word app (e.g. "Anemll chat") ahead of it.
+                // If an active visible control already has the exact label (e.g. "Chat") OR the user
+                // explicitly said "click/tap/press ..." targeting on-screen UI, do not promote a
+                // partial-match multi-word app (e.g. "Anemll chat") ahead of standard apps.
                 let isExactAppMatch = qWords.contains(where: { aw == String($0) }) || matchedWords.count >= 2 || appWords.count == 1
-                let blockedByExactControl = !isExactAppMatch && matchedWords.allSatisfy { exactVisibleLabels.contains(String($0)) }
+                let blockedByExactControl = !isExactAppMatch && (isExplicitClickQuery || matchedWords.allSatisfy { exactVisibleLabels.contains(String($0)) })
                 if !blockedByExactControl { kept.append(app) }
             }
             for app in s.installedApps where kept.count < 16 && !kept.contains(app) {
@@ -2545,7 +2548,7 @@ final class VoiceAgentLoop {
 
     Critical Rules:
     1. Opaque/nested surfaces (`readability:"not_readable"` or `embedded_surface:true`, e.g. Screen Sharing/VM/web canvas): when the user says click/select/find `<X>` without explicitly naming another Mac app to switch to, `<X>` is INSIDE the active window — ALWAYS call `read_screen` or `look_at_screen` first, NEVER `open_app` or `switch_space` (even if a local/covered window in `windows` is named `<X>`).
-    2. Explicit container app & visibility: if the user explicitly names another Mac app to use ("in Safari…", "using Screen Sharing…"), call `open_app` first. Prefer an exact visible control in `controls` (e.g. `"Chat"`) over launching a partial-match multi-word app in `installed_apps`. `freshness:"remembered"` or `"covered"`/`"minimized"`/`"another Space"` windows are NOT live — answer with `"Last I saw…"` or `open_app` first.
+    2. Explicit container app & visibility: if the user explicitly names another Mac app to use ("in Safari…", "using Screen Sharing…"), call `open_app` first. Prefer an exact visible control in `controls` (e.g. `"Chat"`) over launching a partial-match multi-word app in `installed_apps`; when the user says `"click"` on a target not in `controls`, call `read_screen` (OCR) instead of `open_app`. `freshness:"remembered"` or `"covered"`/`"minimized"`/`"another Space"` windows are NOT live — answer with `"Last I saw…"` or `open_app` first.
     3. Website search: on sites with a `web page` search field (`Search`), click its `control_id` first or call `open_url` with the site's search URL (`done:true`) — never click Safari's toolbar `Smart Search Field` or `"Ask YouTube"`, and never call `type_text` without clicking/focusing the field first.
     4. Questions, abstention & corrections: never mutate on pure information questions (`reply`/`read_screen`/`look_at_screen` only). If a requested control, menu, section, or file is absent on a readable screen, call `read_screen` or `reply`/`ask_user` — NEVER click a different substitute section, setting, or older file to guess. On a user correction ("I meant X"), call the corrected tool immediately (no prose narration).
     5. Completion, structured plans & tasks: set `"done":true` ONLY when this single tool completes the ENTIRE request (never on dialog openers like `cmd+p`/Print/Save or intermediate steps inside an open sheet; NEVER narrate a future action inside `reply` — call the next tool directly!). For multi-step requests, include `"plan":[{"goal":"...","expect":"app_active|window_or_tab_changed|dialog_opened|dialog_closed|file_created|control_changed|screen_inspected","target":"..."}]` (2-6 subgoals) on Step 1; optional `"expect":"app_change"|"window_change"|"space_change"|"dialog_or_change"|"dialog_resolved"` or `{"kind":"title_contains"|"control_visible"|"focus_in_region","target":"..."}`. For `Open tasks:`, set `"task_relation":"continue"|"retry","task_id":"tN"` only when continuing/retrying that task (omit for new commands; never reuse old `control_id`/tab indexes from prior turns). For video frame searches, iteratively seek + `look_at_screen(mode:"describe")` across timestamps before replying. Never invent `file://`/`javascript:` URLs. Start your reply immediately with `{` — zero prose before or after the JSON object.
@@ -2675,9 +2678,12 @@ final class VoiceAgentLoop {
             }
             // Single-page web app navigation (e.g. clicking "Profile" or "Chat" on X.com):
             // the clicked sidebar link stays visible while the page DOM updates with new controls.
-            // Never accept AX degradation (`after.axPartial`) or zero newly added controls.
+            // Never accept AX degradation (newly partial with zero added controls), while allowing
+            // dense pages that were already partial (`before.axPartial == true`) and produced new controls.
             let addedControls = after.controlSignatureSet.subtracting(before.controlSignatureSet)
-            return !after.axPartial && after.treeFingerprint != before.treeFingerprint && !addedControls.isEmpty
+            let axDegraded = (after.axPartial && !before.axPartial && addedControls.isEmpty)
+                || (after.environment.readability != before.environment.readability && addedControls.isEmpty && after.controls.count < before.controls.count)
+            return !axDegraded && after.treeFingerprint != before.treeFingerprint && !addedControls.isEmpty
         default:
             return false
         }
@@ -3435,6 +3441,7 @@ final class VoiceAgentLoop {
         }
 
         var lastOCR = [AgentWorldSnapshot.OCRItem]()
+        var lastStepProducedOCR = false
         var lastDesktopOCR = [AgentWorldSnapshot.OCRItem]()
         var receipts = initialReceipts
         var didReadScreen = false
@@ -3908,6 +3915,7 @@ final class VoiceAgentLoop {
                     lastDesktopOCR.append(visualAnchor)
                 } else {
                     lastOCR.append(visualAnchor)
+                    lastStepProducedOCR = true
                 }
                 let note = finding.reason.isEmpty ? "" : " \(finding.reason)"
                 return "Visual look found “\(safeLabel)” at anchor_id=\(anchorID) (\(Int(xPct.rounded()))%, \(Int(yPct.rounded()))%).\(note)"
@@ -3941,6 +3949,7 @@ final class VoiceAgentLoop {
             } else if !didReadScreen {
                 didReadScreen = true
                 lastOCR = await runtime.readScreen(ocrQueryContext)
+                lastStepProducedOCR = !lastOCR.isEmpty
                 lastOCRSignature = ocrSignature(lastOCR)
                 ocrReadsOnSurface += 1
                 if !lastOCR.isEmpty {
@@ -3988,17 +3997,19 @@ final class VoiceAgentLoop {
                     expandControlsOnSurface = false
                     failedActionSignatureCount.removeAll()
                 } else {
-                    if snapshot.treeFingerprint != prev.treeFingerprint || snapshot.frontWindow != prev.frontWindow {
+                    if snapshot.frontWindow != prev.frontWindow || (!lastStepProducedOCR && snapshot.treeFingerprint != prev.treeFingerprint) {
                         // Active window's own AX tree or title changed: discard stale window OCR coordinates.
                         lastOCR = []
                         unchangedConsecutiveOCRReads = 0
                         expandControlsOnSurface = false
-                    } else if snapshot.sceneRevision != prev.sceneRevision {
-                        // Same window saw a dynamic scene revision update: allow fresh OCR re-read.
+                    } else if snapshot.sceneRevision != prev.sceneRevision || snapshot.treeFingerprint != prev.treeFingerprint {
+                        // Same window saw a dynamic scene/DOM update right after OCR/Vision: keep freshly
+                        // located anchors for this click step while still allowing fresh OCR re-read if needed.
                         unchangedConsecutiveOCRReads = 0
                     }
                 }
             }
+            lastStepProducedOCR = false
             let combinedOCR: [AgentWorldSnapshot.OCRItem] = {
                 if lastDesktopOCR.isEmpty { return lastOCR }
                 if lastOCR.isEmpty { return lastDesktopOCR }
@@ -4554,6 +4565,7 @@ final class VoiceAgentLoop {
                         didReadScreen = true
                         runtime.onProgress("Reading screen…")
                         lastOCR = await runtime.readScreen(ocrQueryContext)
+                lastStepProducedOCR = !lastOCR.isEmpty
                         lastOCRSignature = ocrSignature(lastOCR)
                         ocrReadsOnSurface += 1
                         if !lastOCR.isEmpty {
@@ -4663,6 +4675,7 @@ final class VoiceAgentLoop {
                         didReadScreen = true
                         runtime.onProgress("Reading screen…")
                         lastOCR = await runtime.readScreen(ocrQueryContext)
+                lastStepProducedOCR = !lastOCR.isEmpty
                         lastOCRSignature = ocrSignature(lastOCR)
                         ocrReadsOnSurface += 1
                         if !lastOCR.isEmpty {
@@ -4750,6 +4763,7 @@ final class VoiceAgentLoop {
                     unchangedConsecutiveOCRReads = 0
                 }
                 lastOCR = freshOCR
+                lastStepProducedOCR = !lastOCR.isEmpty
                 lastOCRSignature = freshSig
                 ocrReadsOnSurface += 1
                 didReadScreen = true

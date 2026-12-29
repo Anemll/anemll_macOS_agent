@@ -3903,6 +3903,85 @@ struct AgenticLoopChecks {
             _ = try await noCascadeLoop.run("slow", server: .m5, runtime: noCascadeRT, useLocalGemma: false)
             precondition(noCascadeCalls == 1 && !ocrRanOnClarify,
                          "Clarifying reply on partial-AX page with visible controls must finish in 1 call without OCR/Vision cascade (calls=\(noCascadeCalls), ocr=\(ocrRanOnClarify))")
+
+            // (8r) Pass 5 fixes: explicit "Click on chat" never promotes partial-match "Anemll chat" even when
+            //      "Chat" is absent from AX controls; fresh OCR/Vision anchors survive live web treeFingerprint
+            //      jitter on the immediately following click step; and dense partial_ax=1 SPA clicks finish in 1 call.
+            let noChatControlsSnap = AgentWorldSnapshot(
+                frontApp: "Google Chrome", appProfile: "browser", frontWindow: "Home / X",
+                environment: .init(readability: "partial", embeddedSurface: false, hasSheetOrDialog: false),
+                tabs: [], controls: [.init(id: "c1", label: "Home", role: "AXLink", container: "web page", owner: "window", x: 60, y: 200)],
+                runningApps: ["Google Chrome"], installedApps: (1...18).map { "App\($0)" } + ["Anemll chat"],
+                frontPID: 823, frontWindowID: 8230, sceneRevision: 1
+            )
+            let clickCompact = VoiceAgentLoop.compactForQwenPlanner(noChatControlsSnap, query: "Click on chat")
+            precondition(clickCompact.installedApps.first != "Anemll chat",
+                         "Explicit 'Click on chat' must never promote partial-match multi-word app 'Anemll chat' even when 'Chat' is not in AX controls")
+
+            // Fresh OCR anchor survival across live X.com DOM jitter (changing treeFingerprint, same window title)
+            let jitterLoop = VoiceAgentLoop()
+            var jitterStep = 0
+            var jitterObs = 0
+            var clickedAnchor1 = false
+            jitterLoop.transport = { _, _ in
+                jitterStep += 1
+                if jitterStep == 1 {
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"read_screen\",\"scope\":\"window\",\"done\":false}"}}]}"#.utf8)
+                }
+                return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"click\",\"target\":\"Chat\",\"anchor_id\":1,\"done\":true}"}}]}"#.utf8)
+            }
+            let jitterRT = AgentToolRuntime(
+                observe: { _ in
+                    jitterObs += 1
+                    return AgentWorldSnapshot(
+                        frontApp: "Google Chrome", appProfile: "browser", frontWindow: "Home / X",
+                        environment: .init(readability: "partial", embeddedSurface: false, hasSheetOrDialog: false),
+                        tabs: [.init(index: 1, title: "Home / X", active: true)],
+                        controls: [.init(id: "c1", label: "Live post \(jitterObs)", role: "AXStaticText", container: "web page", owner: "window", x: 400, y: 200)],
+                        runningApps: ["Google Chrome"], installedApps: [],
+                        frontPID: 824, frontWindowID: 8240, sceneRevision: jitterObs
+                    )
+                },
+                readScreen: { _ in [.init(id: 1, text: "Chat", x: 157, y: 318)] },
+                execute: { call, _, _ in
+                    if case .click(_, _, let aid, _) = call, aid == 1 { clickedAnchor1 = true }
+                    return "Clicked Chat"
+                },
+                confirm: { _, _ in true },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            _ = try await jitterLoop.run("Click on chat", server: .m5, runtime: jitterRT, useLocalGemma: false)
+            precondition(clickedAnchor1, "Fresh OCR/Vision anchor #1 must survive live DOM treeFingerprint jitter on the next click step")
+
+            // Dense partial_ax=1 SPA click ("Click on my profile" on X.com) auto-completes in 1 call
+            let partialBefore = AgentWorldSnapshot(
+                frontApp: "Google Chrome", appProfile: "browser", frontWindow: "Home / X",
+                environment: .init(readability: "partial", embeddedSurface: false, hasSheetOrDialog: false),
+                tabs: [.init(index: 1, title: "Home / X", active: true)],
+                controls: [
+                    .init(id: "c29", label: "Profile", role: "AXLink", container: "web page", owner: "window", x: 60, y: 400),
+                    .init(id: "c30", label: "Home", role: "AXLink", container: "web page", owner: "window", x: 60, y: 200)
+                ],
+                runningApps: ["Google Chrome"], installedApps: [],
+                frontPID: 825, frontWindowID: 8250, sceneRevision: 1
+            )
+            let partialAfter = AgentWorldSnapshot(
+                frontApp: "Google Chrome", appProfile: "browser", frontWindow: "Home / X",
+                environment: .init(readability: "partial", embeddedSurface: false, hasSheetOrDialog: false),
+                tabs: [.init(index: 1, title: "Home / X", active: true)],
+                controls: [
+                    .init(id: "c29", label: "Profile", role: "AXLink", container: "web page", owner: "window", x: 60, y: 400),
+                    .init(id: "c91", label: "Edit profile", role: "AXButton", container: "web page", owner: "window", x: 700, y: 260)
+                ],
+                runningApps: ["Google Chrome"], installedApps: [],
+                frontPID: 825, frontWindowID: 8250, sceneRevision: 2
+            )
+            precondition(VoiceAgentLoop.shouldAutoCompleteSingleIntent(
+                call: .click(target: "Profile", doubleClick: false, anchorID: nil, controlID: "c29"),
+                utterance: "Click on my profile", before: partialBefore, after: partialAfter,
+                stepVerified: true, hasPendingChecklist: false, isQuestion: false, actionsCompleted: 1
+            ), "Dense partial_ax=1 SPA click with newly added control must auto-complete in 1 call")
         }
 
         print("AgenticLoopChecks: instant layer, guided step-by-step Yes/No mode, imperative-only negation guard (incl. contrastive X-not-Y), rolling 24s audio window, in-player media verification, Installer/ModelManager + slim JeffV4 + SHA-256 + RAM profile, continuous salience-weighted World Model memory, request identity (35B new/continue/retry), question click-block, bare-homepage & multi-clause & residual-goal continuation, 20-step/16-vision iterative video scrub + un-gridded describe Vision + set_slider/drag/click_at + .noText local Vision, browser-aware open_url + press_key count, Jeff v4 hierarchical schema + EmbeddingGemma 2 hybrid semantic shortlist, SecretRedactor pixel masking, configurable URL API + Keychain/payload/fallback checks, focusedContainer verification, resume from verified step, privacy-safe StepRecord history, DeltaSnapshot cleared/coverage/jitter/window diffs, treeFingerprint + outcome-specific verification + Gemma step 5+ full-snapshot compaction + calm-settle + mismatch hooks, offline local Gemma 4 E2B planner fallback + Qwen-outage failover, window transition OCR reset, dynamic read_screen re-observation, Phase 2B balanced-Jeff fast-path (literal/semantic/escalation/confirm), append-only cross-turn KV prefix cache, Workflow-v2 (Qwen race, GoalChecklist, Blocked-State Guard, Artifact Identity, Wait loop, Jeff Sub-Goal Ranker, Active Menu Surface + Split Button + Bound Target Identity + WF5 Surface-Owner/Region + 36-Control Anchor Survival + Save Destination Guard + Cross-Surface Drag), Qwen activity indicator, post-confirmation continuation, parallel Jeff, Whisper hints, Safari active-tab verify, Order History & Delete safety, look_at_screen Vision + anti-hallucination gate, privacy gate, M5->M6B failover, safety gates, and 22-tool JSON loop passed")
