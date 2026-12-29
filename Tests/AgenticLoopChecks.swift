@@ -4333,6 +4333,70 @@ struct AgenticLoopChecks {
             rejLoop.recordRejectedCommand(utterance: "don't scroll", reason: "Blocked before planning — No matching action.", app: "Google Chrome")
             precondition(rejLoop.recentTasks.count == 1 && rejLoop.recentTasks[0].status == "blocked" && rejLoop.recentTasks[0].utterance == "don't scroll",
                          "Rejected 'No matching action' command must be saved in recentTasks with status='blocked'")
+
+            // (8aa) Combined seek+inspect (`"inspect":true` on set_slider/press_key/scroll) and
+            //       fuzzy 1-call `open_app` auto-completion ("Open Not" -> Notes).
+            precondition(AgentToolCall.parseInspectFlag(raw: #"{"tool":"set_slider","percent":10,"inspect":true}"#))
+            precondition(!AgentToolCall.parseInspectFlag(raw: #"{"tool":"set_slider","percent":10}"#))
+
+            var inlineStep = 0
+            var inlineVisionCalls = 0
+            var sawInlineVisionInPrompt = false
+            var sawFalseMatchTag = false
+            let inlineLoop = VoiceAgentLoop()
+            inlineLoop.localVision = { _, _, _ in
+                inlineVisionCalls += 1
+                return inlineVisionCalls == 1
+                    ? AgentVisualFinding(found: true, label: "", xPct: nil, yPct: nil, reason: "Sky and clouds.")
+                    : AgentVisualFinding(found: true, label: "", xPct: nil, yPct: nil, reason: "Gmail compose window.")
+            }
+            inlineLoop.transport = { body, _ in
+                inlineStep += 1
+                let s = String(data: body, encoding: .utf8) ?? ""
+                if s.contains("Gmail compose window.") { sawInlineVisionInPrompt = true }
+                if s.contains("(MATCH)") { sawFalseMatchTag = true }
+                switch inlineStep {
+                case 1:
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"set_slider\",\"percent\":10,\"target\":\"seek\",\"inspect\":true,\"done\":false}"}}]}"#.utf8)
+                case 2:
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"set_slider\",\"percent\":20,\"target\":\"seek\",\"inspect\":true,\"done\":false}"}}]}"#.utf8)
+                default:
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"reply\",\"text\":\"Found Gmail at 20%.\",\"done\":true}"}}]}"#.utf8)
+                }
+            }
+            let inlineRT = AgentToolRuntime(
+                observe: { _ in AgentWorldSnapshot(frontApp: "Google Chrome", frontWindow: "YouTube", tabs: [], controls: [], runningApps: [], installedApps: []) },
+                readScreen: { _ in [] },
+                captureScreen: { _ in
+                    AgentVisualFrame(jpegData: Data([0xFF, 0xD8]), width: 1200, height: 800,
+                                     bounds: CGRect(x: 0, y: 0, width: 1200, height: 800), windowID: 1, pid: 1, appName: "Google Chrome")
+                },
+                execute: { _, _, _ in "Set slider" },
+                confirm: { _, _ in true },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            let inlineOut = try await inlineLoop.run("scrub 10% at a time until you see Gmail", server: .m5, runtime: inlineRT, useLocalGemma: false)
+            precondition(inlineStep == 3 && inlineVisionCalls == 2 && sawInlineVisionInPrompt && !sawFalseMatchTag,
+                         "Combined seek+inspect must complete 2-frame search in 3 Qwen calls without blind (MATCH) tag (steps=\(inlineStep), vis=\(inlineVisionCalls), saw=\(sawInlineVisionInPrompt), falseMatch=\(sawFalseMatchTag))")
+            if case .replied(let r) = inlineOut {
+                precondition(r.contains("20%"), "Expected early-stop reply at 20%, got: \(r)")
+            } else {
+                preconditionFailure("Expected replied outcome from inline seek+inspect")
+            }
+
+            let notesBefore = AgentWorldSnapshot(frontApp: "Google Chrome", frontWindow: "X", tabs: [], controls: [], runningApps: ["Google Chrome"], installedApps: ["Notes"])
+            let notesAfter = AgentWorldSnapshot(frontApp: "Notes", frontWindow: "Notes", tabs: [], controls: [], runningApps: ["Notes", "Google Chrome"], installedApps: ["Notes"])
+            precondition(VoiceAgentLoop.shouldAutoCompleteSingleIntent(
+                call: .openApp(name: "Notes"), utterance: "Open Not",
+                before: notesBefore, after: notesAfter,
+                stepVerified: true, hasPendingChecklist: false, isQuestion: false, actionsCompleted: 1
+            ), "Fuzzy ASR 'Open Not' -> Notes must auto-complete in 1 call")
+            precondition(!VoiceAgentLoop.shouldAutoCompleteSingleIntent(
+                call: .openApp(name: "Notes"), utterance: "Open Notes and write a shopping list",
+                before: notesBefore, after: notesAfter,
+                stepVerified: true, hasPendingChecklist: false, isQuestion: false, actionsCompleted: 1
+            ), "Compound 'Open Notes and ...' must NOT auto-complete on step 1")
         }
 
         print("AgenticLoopChecks: instant layer, guided step-by-step Yes/No mode, imperative-only negation guard (incl. contrastive X-not-Y), rolling 24s audio window, in-player media verification, Installer/ModelManager + slim JeffV4 + SHA-256 + RAM profile, continuous salience-weighted World Model memory, request identity (35B new/continue/retry), question click-block, bare-homepage & multi-clause & residual-goal continuation, 20-step/16-vision iterative video scrub + un-gridded describe Vision + set_slider/drag/click_at + .noText local Vision, browser-aware open_url + press_key count, Jeff v4 hierarchical schema + EmbeddingGemma 2 hybrid semantic shortlist, SecretRedactor pixel masking, configurable URL API + Keychain/payload/fallback checks, focusedContainer verification, resume from verified step, privacy-safe StepRecord history, DeltaSnapshot cleared/coverage/jitter/window diffs, treeFingerprint + outcome-specific verification + Gemma step 5+ full-snapshot compaction + calm-settle + mismatch hooks, offline local Gemma 4 E2B planner fallback + Qwen-outage failover, window transition OCR reset, dynamic read_screen re-observation, Phase 2B balanced-Jeff fast-path (literal/semantic/escalation/confirm), append-only cross-turn KV prefix cache, Workflow-v2 (Qwen race, GoalChecklist, Blocked-State Guard, Artifact Identity, Wait loop, Jeff Sub-Goal Ranker, Active Menu Surface + Split Button + Bound Target Identity + WF5 Surface-Owner/Region + 36-Control Anchor Survival + Save Destination Guard + Cross-Surface Drag), Qwen activity indicator, post-confirmation continuation, parallel Jeff, Whisper hints, Safari active-tab verify, Order History & Delete safety, look_at_screen Vision + anti-hallucination gate, privacy gate, M5->M6B failover, safety gates, and 22-tool JSON loop passed")

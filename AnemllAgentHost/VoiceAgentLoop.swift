@@ -639,6 +639,20 @@ enum AgentToolCall: Equatable, Sendable {
         return (call, done, expect, taskRelation, taskID)
     }
 
+    /// Optional `"inspect": true` modifier on `set_slider` / `press_key` / `scroll` so iterative
+    /// visual searches seek and run blind Vision `describe` in a single planner turn.
+    static func parseInspectFlag(raw: String) -> Bool {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.hasPrefix("```") {
+            if let nl = text.firstIndex(of: "\n") { text = String(text[text.index(after: nl)...]) }
+            if let endFence = text.range(of: "```", options: .backwards) { text = String(text[..<endFence.lowerBound]) }
+        }
+        guard let start = text.firstIndex(of: "{"), let end = text.lastIndex(of: "}"), start < end,
+              let data = String(text[start...end]).data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+        return (obj["inspect"] as? Bool) ?? false
+    }
+
     /// Strict JSON parser for a single model tool call. Accepts raw JSON or
     /// JSON inside markdown code fences; rejects malformed or unknown tools.
     static func parse(raw: String) -> AgentToolCall? {
@@ -2577,7 +2591,7 @@ final class VoiceAgentLoop {
     - {"tool":"click","target":"Home","double_click":false,"control_id":"c4"} — pass EITHER `control_id` (from `controls`) OR `anchor_id` (an exact ID from `screen_text`, never invented), never both; `double_click:true` for list rows
     - {"tool":"click_at","x_pct":35,"y_pct":62,"double_click":false} — window-relative % point ONLY after locating it via `look_at_screen` (never guess blind coordinates)
     - {"tool":"drag","from_x_pct":15,"from_y_pct":50,"to_x_pct":50,"to_y_pct":50} — or cross-surface {"tool":"drag","from_anchor_id":501,"to_control_id":"c12"} / `to_anchor_id` (e.g. desktop icon into Finder folder)
-    - {"tool":"set_slider","percent":50,"target":"seek"} — set exposed AXSlider 0..100%; `scrub`/`seek` ALWAYS targets a video/media timeline (NEVER page `scroll`): if currently on a video search results page, click/open the matching video first, then prefer `set_slider` (for iterative visual searches across long videos, step percentages e.g. `85 → 70 → 55` + `look_at_screen(mode:"describe")`) or focused seek keys (`["9"]`/`["end"]`, `["5"]`, `["left"]`/`["j"]`) if no slider is exposed
+    - {"tool":"set_slider","percent":50,"target":"seek","inspect":false} — set exposed AXSlider 0..100%; `scrub`/`seek` ALWAYS targets a video/media timeline (NEVER page `scroll`): if currently on a video search results page, click/open the matching video first, then prefer `set_slider` (for iterative visual searches across videos, pass `"inspect":true` on `set_slider` or seek `press_key` to seek AND visually describe the new frame in ONE step, avoiding separate `look_at_screen` turns) or focused seek keys (`["9"]`/`["end"]`, `["5"]`, `["left"]`/`["j"]`) if no slider is exposed
     - {"tool":"type_text","text":"...","submit":false,"replace":false} — types into the currently focused field ONLY (click a field first if unfocused; `replace:true` ONLY in browser search/URL bars; never pass a `"target"` key)
     - {"tool":"press_key","keys":["cmd","l"],"count":1} — `count` 1..10 repeats cleanly (`["5"]`, `["9"]`, `["right"]`, `["left"]`, `["j"]`, `["space"]`, `["cmd","p"]`)
     - {"tool":"press_menu","path":["View","Exit Full Screen"]} — prefer exact paths from `menus`
@@ -2593,7 +2607,7 @@ final class VoiceAgentLoop {
     2. Explicit container app & visibility: if the user explicitly names another Mac app to use ("in Safari…", "using Screen Sharing…"), call `open_app` first. Prefer an exact visible control in `controls` over launching a partial-match multi-word app in `installed_apps`; when the user asks to click a target not in `controls`, call `read_screen` (OCR) instead of `open_app`. `freshness:"remembered"` or `"covered"`/`"minimized"`/`"another Space"` windows are NOT live — answer with `"Last I saw…"` or `open_app` first.
     3. Website search: on sites with a `web page` search field (`Search`), click its `control_id` first or call `open_url` with the site's search URL (`done:true`) — never click Safari's toolbar `Smart Search Field` or `"Ask YouTube"`, and never call `type_text` without clicking/focusing the field first.
     4. Questions, abstention & corrections: never mutate on pure information questions (`reply`/`read_screen`/`look_at_screen` only). If a requested control, menu, section, or file is absent on a readable screen, call `read_screen` or `reply`/`ask_user` — NEVER click a different substitute section, setting, or older file to guess. On a user correction ("I meant X"), call the corrected tool immediately (no prose narration).
-    5. Completion, structured plans & tasks: set `"done":true` ONLY when this single tool completes the ENTIRE request (never on dialog openers like `cmd+p`/Print/Save or intermediate steps inside an open sheet; NEVER narrate a future action inside `reply` — call the next tool directly!). For multi-step requests, include `"plan":[{"goal":"...","expect":"app_active|window_or_tab_changed|dialog_opened|dialog_closed|file_created|control_changed|screen_inspected","target":"..."}]` (2-6 concise subgoals) on Step 1; optional `"expect":"app_change"|"window_change"|"space_change"|"dialog_or_change"|"dialog_resolved"` or `{"kind":"title_contains"|"control_visible"|"focus_in_region","target":"..."}`. For `Open tasks:`, set `"task_relation":"continue"|"retry","task_id":"tN"` only when continuing/retrying that task (omit for new commands; never reuse old `control_id`/tab indexes from prior turns). For iterative visual searches/scans (e.g. step-by-step scrubbing or paging), keep `"plan"` to 2-4 high-level milestones (never list every increment) and keep iterating with `look_at_screen(mode:"describe")` and `"done":false` until the stopping condition is met or the end is reached — never stop partway to ask permission to continue. Never invent `file://`/`javascript:` URLs. Start your reply immediately with `{` — zero prose before or after the JSON object.
+    5. Completion, structured plans & tasks: set `"done":true` ONLY when this single tool completes the ENTIRE request (never on dialog openers like `cmd+p`/Print/Save or intermediate steps inside an open sheet; NEVER narrate a future action inside `reply` — call the next tool directly!). For multi-step requests, include `"plan":[{"goal":"...","expect":"app_active|window_or_tab_changed|dialog_opened|dialog_closed|file_created|control_changed|screen_inspected","target":"..."}]` (2-6 concise subgoals) on Step 1; optional `"expect":"app_change"|"window_change"|"space_change"|"dialog_or_change"|"dialog_resolved"` or `{"kind":"title_contains"|"control_visible"|"focus_in_region","target":"..."}`. For `Open tasks:`, set `"task_relation":"continue"|"retry","task_id":"tN"` only when continuing/retrying that task (omit for new commands; never reuse old `control_id`/tab indexes from prior turns). For iterative visual searches/scans (e.g. step-by-step scrubbing or paging), keep `"plan"` to 2-4 high-level milestones (never list every increment), use `"inspect":true` on `set_slider`/`press_key`/`scroll` to move and visually inspect each frame in one step, and keep iterating with `"done":false` until the stopping condition is met or the end is reached — never stop partway to ask permission to continue. Never invent `file://`/`javascript:` URLs. Start your reply immediately with `{` — zero prose before or after the JSON object.
     """
 
     /// Structural single-intent completion check (zero hardcoded verb/phrase lists):
@@ -2632,13 +2646,14 @@ final class VoiceAgentLoop {
                 if coveredWords.contains(tok) { return false }
                 if tok.count >= 4 && compactJoined.contains(tok) { return false }
                 if coveredWords.contains(where: { $0.count >= 4 && tok.contains($0) }) { return false }
+                if tok.count >= 3 && coveredWords.contains(where: { $0.count >= 4 && $0.hasPrefix(tok) }) { return false }
                 return true
             }.count
         }
         switch call {
         case .openApp(let name):
             guard hasLexicalOverlap(query: utterance, label: name),
-                  uncoveredCount(coveredBy: [name]) <= 1 else { return false }
+                  uncoveredCount(coveredBy: [name, "open", "launch", "start", "switch", "show", "activate", "select", "bring", "focus"]) <= 1 else { return false }
             let targetNorm = VoiceEndpoint.words(name)
             let afterNorm = VoiceEndpoint.words(after.frontApp)
             return afterNorm == targetNorm || afterNorm.contains(targetNorm) || targetNorm.contains(afterNorm)
@@ -3964,7 +3979,11 @@ final class VoiceAgentLoop {
                 return "Visual check rejected: “\(finding.label)” is NOT at that location — the visible text there actually reads [\(safeList)]. Do not click it; check whether the requested item is absent or in another window."
             }
             if isDescribe {
-                let prefix = finding.found ? "Visual scene check (MATCH): " : "Visual scene check (not yet matched): "
+                // Local Gemma Vision in describe mode performs a blind objective description
+                // (target query withheld), so NEVER label it "(MATCH)" — let the 35B planner judge!
+                let prefix = usedLocalVision
+                    ? "Visual frame description: "
+                    : (finding.found ? "Visual scene check (MATCH): " : "Visual scene check (not yet matched): ")
                 return prefix + (finding.reason.isEmpty ? "No visual description returned." : finding.reason)
             }
             if finding.found, let xPct = finding.xPct, let yPct = finding.yPct {
@@ -4590,6 +4609,7 @@ final class VoiceAgentLoop {
             }()
             var stepDone = parsedStep.done
             let expect = parsedStep.expect
+            let stepInspect = AgentToolCall.parseInspectFlag(raw: finalReplyContent)
 
             // Item 1: On Step 1 (non-explicit-retry), honor Qwen 35B's task_relation ("continue"/"retry")
             // to link this turn to an existing open task; otherwise keep our brand-new task ID so
@@ -6022,10 +6042,53 @@ final class VoiceAgentLoop {
                     }
                 }
 
+                // Combined seek/move + inline blind Vision describe (`"inspect": true`):
+                // eliminates the extra Qwen round-trip + AX snapshot + settle wait between seeking
+                // and calling `look_at_screen(mode:"describe")` on iterative video/page scans.
+                var didInlineInspect = false
+                if stepInspect, step < stepLimit, visionCalls < Self.maxVisionCalls {
+                    let supportsInlineInspect: Bool = {
+                        switch call {
+                        case .setSlider, .pressKey, .scroll: return true
+                        default: return false
+                        }
+                    }()
+                    if supportsInlineInspect {
+                        if runtime.settleDelay > .zero {
+                            let frameWait = min(runtime.settleDelay, .milliseconds(220))
+                            try await Task.sleep(for: frameWait)
+                        }
+                        if let note = try await runVisualLook(
+                            query: text,
+                            region: "center",
+                            mode: "describe",
+                            scope: "window",
+                            step: step
+                        ) {
+                            didInlineInspect = true
+                            let combined = "\(safeReceipt) | \(note) (Compare literally against the requested stopping condition; if it is not a clear match and the end has not been reached, continue iterating.)"
+                            if !receipts.isEmpty {
+                                receipts[receipts.count - 1] = combined
+                            } else {
+                                receipts.append(combined)
+                            }
+                            CCTrace.event("agent.seek_inline_inspect", ["step": step])
+                            mutateTask(id: currentTaskID) {
+                                if enableGoalChecklist,
+                                   let idx = $0.checklist.firstIndex(where: { $0.status == "pending" && $0.expect == .screenInspected }) {
+                                    $0.checklist[idx].status = "verified"
+                                    $0.checklist[idx].evidence = "Inline visual inspection complete"
+                                }
+                            }
+                            stepDone = false
+                        }
+                    }
+                }
+
                 // Iterative visual-condition guard ("... until you see/find ..."):
                 // a motion/seek action (press_key/set_slider/scroll/click_at) cannot complete an
                 // "until ..." visual search on its own — force visual inspection of the new frame.
-                if stepDone, step < stepLimit, Self.hasVisualStoppingCondition(text) {
+                if !didInlineInspect, stepDone, step < stepLimit, Self.hasVisualStoppingCondition(text) {
                     let isMotionAction: Bool = {
                         switch call {
                         case .pressKey, .setSlider, .scroll, .clickAt, .drag: return true
@@ -6042,7 +6105,7 @@ final class VoiceAgentLoop {
                 // Structural seek-and-inspect loop guard (zero English word lists):
                 // if this turn already used Vision (`visionCalls > 0`) and just executed another
                 // slider seek with `done: true`, inspect the newly seeked frame before concluding.
-                if stepDone, step < stepLimit, visionCalls > 0, case .setSlider = call {
+                if !didInlineInspect, stepDone, step < stepLimit, visionCalls > 0, case .setSlider = call {
                     CCTrace.event("agent.seek_verify_continue", ["step": step])
                     receipts.append("Inspect the newly seeked frame with look_at_screen(mode:\"describe\") before concluding.")
                     stepDone = false
@@ -6076,8 +6139,18 @@ final class VoiceAgentLoop {
                     }
                     recordMemory(user: text, summary: finalMsg)
                     return .replied(finalMsg)
-                } else if cachedNextSnapshot == nil {
-                    if let waiter = runtime.waitForSettle {
+                } else if !didInlineInspect && cachedNextSnapshot == nil {
+                    let isFastDeterministic: Bool = {
+                        switch call {
+                        case .setSlider, .scroll, .switchTab, .autoScroll: return true
+                        default: return false
+                        }
+                    }()
+                    if isFastDeterministic {
+                        if runtime.settleDelay > .zero {
+                            try await Task.sleep(for: min(runtime.settleDelay, .milliseconds(120)))
+                        }
+                    } else if let waiter = runtime.waitForSettle {
                         await waiter()
                     } else if runtime.settleDelay > .zero {
                         try await Task.sleep(for: runtime.settleDelay)
