@@ -1953,7 +1953,9 @@ final class PanelTabController {
                 guard !targetTokens.isEmpty, !lineTokens.isEmpty else { return false }
                 return targetTokens.allSatisfy { tok in
                     let t = String(tok)
-                    return lineTokens.contains { lt in lt == t || (t.count >= 4 && dice(t, lt) >= 0.55) }
+                    // Only allow fuzzy bigram snapping on 6+ char tokens (e.g. OCR typo in "Notifications"
+                    // or "Downloads"); never equate distinct short words like "chart" vs "chat" or "save" vs "safe".
+                    return lineTokens.contains { lt in lt == t || (t.count >= 6 && lt.count >= 6 && dice(t, lt) >= 0.66) }
                 }
             }
             if let hit = closest(fuzzyHits) {

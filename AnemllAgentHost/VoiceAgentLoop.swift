@@ -2291,7 +2291,9 @@ final class VoiceAgentLoop {
         let appTail: Substring?
         if norm.hasPrefix("open ") { appTail = norm.dropFirst(5) }
         else if norm.hasPrefix("launch ") { appTail = norm.dropFirst(7) }
+        else if norm.hasPrefix("switch back to ") { appTail = norm.dropFirst(15) }
         else if norm.hasPrefix("switch to ") { appTail = norm.dropFirst(10) }
+        else if norm.hasPrefix("go back to ") { appTail = norm.dropFirst(11) }
         else if norm.hasPrefix("go to ") { appTail = norm.dropFirst(6) }
         else { appTail = nil }
         if let rawTail = appTail {
@@ -2535,7 +2537,7 @@ final class VoiceAgentLoop {
     - {"tool":"click","target":"Home","double_click":false,"control_id":"c4"} — pass EITHER `control_id` (from `controls`) OR `anchor_id` (an exact ID from `screen_text`, never invented), never both; `double_click:true` for list rows
     - {"tool":"click_at","x_pct":35,"y_pct":62,"double_click":false} — window-relative % point ONLY after locating it via `look_at_screen` (never guess blind coordinates)
     - {"tool":"drag","from_x_pct":15,"from_y_pct":50,"to_x_pct":50,"to_y_pct":50} — or cross-surface {"tool":"drag","from_anchor_id":501,"to_control_id":"c12"} / `to_anchor_id` (e.g. desktop icon into Finder folder)
-    - {"tool":"set_slider","percent":50,"target":"seek"} — set exposed AXSlider 0..100%; `scrub`/`seek` ALWAYS targets a video/media timeline (NEVER page `scroll`): if currently on a video search results page, click/open the matching video first, then use `set_slider` or focused seek keys (`["9"]`/`["end"]` for end, `["5"]` for middle, `["left"]`/`["j"]` to seek back) + `look_at_screen(mode:"describe")`
+    - {"tool":"set_slider","percent":50,"target":"seek"} — set exposed AXSlider 0..100%; `scrub`/`seek` ALWAYS targets a video/media timeline (NEVER page `scroll`): if currently on a video search results page, click/open the matching video first, then prefer `set_slider` (for iterative visual searches across long videos, step percentages e.g. `85 → 70 → 55` + `look_at_screen(mode:"describe")`) or focused seek keys (`["9"]`/`["end"]`, `["5"]`, `["left"]`/`["j"]`) if no slider is exposed
     - {"tool":"type_text","text":"...","submit":false,"replace":false} — types into the currently focused field ONLY (click a field first if unfocused; `replace:true` ONLY in browser search/URL bars; never pass a `"target"` key)
     - {"tool":"press_key","keys":["cmd","l"],"count":1} — `count` 1..10 repeats cleanly (`["5"]`, `["9"]`, `["right"]`, `["left"]`, `["j"]`, `["space"]`, `["cmd","p"]`)
     - {"tool":"press_menu","path":["View","Exit Full Screen"]} — prefer exact paths from `menus`
@@ -2610,6 +2612,8 @@ final class VoiceAgentLoop {
                 && uncoveredCount(coveredBy: [dir, amount, "scroll", "page", "down", "up", "left", "right", "top", "bottom"]) <= 1
         case .autoScroll:
             return rawTokens.count <= 5
+        case .setSlider:
+            return rawTokens.count <= 6
         case .switchTab:
             return rawTokens.count <= 5
         case .switchSpace(let dir):
@@ -2682,9 +2686,10 @@ final class VoiceAgentLoop {
             // Never accept AX degradation (newly partial with zero added controls), while allowing
             // dense pages that were already partial (`before.axPartial == true`) and produced new controls.
             let addedControls = after.controlSignatureSet.subtracting(before.controlSignatureSet)
+            let removedControls = before.controlSignatureSet.subtracting(after.controlSignatureSet)
             let axDegraded = (after.axPartial && !before.axPartial && addedControls.isEmpty)
                 || (after.environment.readability != before.environment.readability && addedControls.isEmpty && after.controls.count < before.controls.count)
-            return !axDegraded && after.treeFingerprint != before.treeFingerprint && !addedControls.isEmpty
+            return !axDegraded && after.treeFingerprint != before.treeFingerprint && (!addedControls.isEmpty || removedControls.count >= 2)
         default:
             return false
         }
@@ -5850,7 +5855,7 @@ final class VoiceAgentLoop {
                     // whose executor already verified completion).
                     let executorVerified: Bool = {
                         switch call {
-                        case .clipboardSet, .switchTab, .openURL, .scroll, .autoScroll: return true
+                        case .clipboardSet, .switchTab, .openURL, .scroll, .autoScroll, .setSlider: return true
                         default: return false
                         }
                     }()

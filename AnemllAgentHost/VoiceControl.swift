@@ -3505,15 +3505,19 @@ final class VoiceControl: ObservableObject {
                     return
                 }
                 if pending == nil, ["undo","go back","undo tab switch"].contains(VoiceEndpoint.words(text)) {
-                    guard clearTurn, !previewOnly, let undo, .now < undo.until else {
+                    if clearTurn, !previewOnly, let undo, .now < undo.until {
+                        let result = try await undo.choice.perform()
+                        guard generation == id else { return }
+                        CCTrace.event("tabs.voice_undo")
+                        complete(result,status:result)
+                        return
+                    }
+                    // Only stop on "No recent tab switch to undo." for explicit tab-undo commands
+                    // or legacy non-agentic mode; let "go back" fall through to browser Back (⌘[).
+                    if VoiceEndpoint.words(text) != "go back" || !agenticOnline {
                         complete("No recent tab switch to undo.",status:"No change.")
                         return
                     }
-                    let result = try await undo.choice.perform()
-                    guard generation == id else { return }
-                    CCTrace.event("tabs.voice_undo")
-                    complete(result,status:result)
-                    return
                 }
                 if let answer = try await replyToQuestion(text) {
                     guard generation == id else { return }
