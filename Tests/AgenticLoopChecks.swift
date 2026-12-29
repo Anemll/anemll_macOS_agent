@@ -4668,8 +4668,8 @@ struct AgenticLoopChecks {
             let mmRT = AgentToolRuntime(
                 observe: { _ in
                     AgentWorldSnapshot(
-                        frontApp: "Rex", appProfile: "terminal", frontWindow: "M5.net: macOS_agent",
-                        environment: .init(readability: "partial", embeddedSurface: false, hasSheetOrDialog: false, hierarchy: ["Local Desktop", "Rex", "M5.net: macOS_agent (terminal canvas)"]),
+                        frontApp: "Rex", appProfile: "terminal", frontWindow: "dev.local: workspace",
+                        environment: .init(readability: "partial", embeddedSurface: false, hasSheetOrDialog: false, hierarchy: ["Local Desktop", "Rex", "dev.local: workspace (terminal canvas)"]),
                         tabs: [], controls: [], runningApps: ["Rex"], installedApps: ["Rex"],
                         frontPID: 42, frontWindowID: 420
                     )
@@ -4725,7 +4725,7 @@ struct AgenticLoopChecks {
             let scrollRT = AgentToolRuntime(
                 observe: { _ in
                     AgentWorldSnapshot(
-                        frontApp: "Rex", appProfile: "terminal", frontWindow: "M5.net: macOS_agent",
+                        frontApp: "Rex", appProfile: "terminal", frontWindow: "dev.local: workspace",
                         environment: .init(readability: "partial", embeddedSurface: false, hasSheetOrDialog: false),
                         tabs: [], controls: [], runningApps: ["Rex"], installedApps: ["Rex"],
                         frontPID: 42, frontWindowID: 420
@@ -4789,7 +4789,7 @@ struct AgenticLoopChecks {
 
             // (8ag) Skip Step-1 inline screenshot on sidebar switch + OCR active-bullet/header detection.
             let sidebarOCR: [AgentWorldSnapshot.OCRItem] = [
-                .init(id: 1, text: ">_ M5.net: pi-sandbox", pos: "top-left", box: "4-18%,8%", x: 120, y: 80),
+                .init(id: 1, text: ">_ dev.local: pi-sandbox", pos: "top-left", box: "4-18%,8%", x: 120, y: 80),
                 .init(id: 2, text: "o macOS_agent", pos: "left", box: "2-10%,65%", x: 60, y: 650),
                 .init(id: 3, text: "claude", pos: "left", box: "3-7%,66%", x: 50, y: 660),
                 .init(id: 4, text: "● macOS_agent", pos: "left", box: "2-10%,68%", x: 60, y: 680),
