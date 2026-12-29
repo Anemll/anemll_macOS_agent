@@ -3144,6 +3144,18 @@ final class VoiceAgentLoop {
         return hits >= required
     }
 
+    /// Marks the currently active/awaiting task as cancelled when the user declines a confirmation
+    /// prompt ("no"), so subsequent fresh commands are never hijacked via `task_relation:"retry"`.
+    func cancelPendingTask() {
+        guard let tid = activeTaskID else { return }
+        mutateTask(id: tid) { rec in
+            guard rec.status == "active" || rec.status == "awaiting_clarification" else { return }
+            rec.status = "cancelled"
+            rec.pending = "Cancelled by user"
+        }
+        activeTaskID = nil
+    }
+
     /// Pre-warms Forge's KV cache with the current desktop snapshot while the user holds Push-to-Talk (`#3`).
     /// Never cancels an in-flight Forge call (cancelling can evict the KV prefix); when `run()` starts,
     /// it appends only the user's ~15-word spoken utterance so Step 1 hits ~99% KV cache.
@@ -3164,11 +3176,12 @@ final class VoiceAgentLoop {
             guard let prev = qwenSessionSnapshot else { return false }
             return prev.frontWindowID != nil && (snapshot.frontWindowID == nil || snapshot.environment.readability == "no_window")
         }()
+        let compactLimit = (server == .m5) ? Self.idleCompactLocalForgeTokens : Self.idleCompactRemoteTokens
         let canReusePrefix = !frontWindowDisappeared
             && qwenSessionServer == server
             && qwenSessionMessages.count >= 3
             && qwenSessionMessages.count < maxSessionMessages
-            && qwenSessionTokens < maxSessionTokens
+            && qwenSessionTokens < compactLimit
             && qwenSessionMessages.first?["content"] == sysPrompt
         let baseMessages: [[String: String]] = canReusePrefix
             ? qwenSessionMessages
@@ -4352,7 +4365,14 @@ final class VoiceAgentLoop {
             return "Visual look (\(effectiveScope)/\(region)) did not find the target: \(finding.reason.isEmpty ? "not visible in this crop." : finding.reason)\(extra) (Only the \(region) crop was inspected — check screen_text or call look_at_screen with region:\"full\" before concluding it is absent.)"
         }
 
-        defer { runtime.onQwenActivity?(nil) }
+        var lastSeenFrontApp = initialSnapshot?.frontApp ?? ""
+        var lastSeenFrontWindow = initialSnapshot?.frontWindow ?? ""
+        defer {
+            runtime.onQwenActivity?(nil)
+            if !useLocalGemma {
+                scheduleIdleCompactionIfNeeded(server: server, lastFrontApp: lastSeenFrontApp, lastFrontWindow: lastSeenFrontWindow)
+            }
+        }
         for step in startStep...stepLimit {
             try Task.checkCancellation()
             var snapshot: AgentWorldSnapshot
@@ -4367,6 +4387,8 @@ final class VoiceAgentLoop {
                     CCTrace.event("agent.observe_ms", ["step": step, "ms": observeMs])
                 }
             }
+            lastSeenFrontApp = snapshot.frontApp
+            lastSeenFrontWindow = snapshot.frontWindow
             // Invalidate stale visual/OCR anchors using ONLY the raw uncompacted observation
             // (`previousRawSnapshot`), never the compacted prompt projection — so trimming 36->28
             // controls for Qwen never destroys live OCR/visual anchors on a stable UI!
@@ -4531,6 +4553,7 @@ final class VoiceAgentLoop {
                             && $0.updatedAt >= openTasksCutoff
                             && $0.status != "completed"
                             && $0.status != "blocked"
+                            && $0.status != "cancelled"
                             && (shortFollowUp || $0.app.caseInsensitiveCompare(snapshot.frontApp) == .orderedSame)
                     }.suffix(3))
                     let openList = openTasksSummary(offeredTasks)
@@ -5915,8 +5938,9 @@ final class VoiceAgentLoop {
                         return confirmedResult
                     }
                 }
-                let visibleReceipts = receipts.filter { !$0.hasPrefix("Completed initial navigation;") }
-                let fullPrompt = visibleReceipts.isEmpty ? prompt : visibleReceipts.joined(separator: " → ") + ". " + prompt
+                let summarySoFar = Self.summarizeReceiptsForUser(receipts, reachedStepLimit: false)
+                let hasRealReceipts = !receipts.isEmpty && summarySoFar != "No action taken." && !summarySoFar.hasPrefix("Stopped before completing")
+                let fullPrompt = hasRealReceipts ? summarySoFar + ". " + prompt : prompt
                 recordMemory(goal: text, app: snapshot.frontApp, outcome: fullPrompt)
                 return .pausedForConfirmation(fullPrompt)
             }

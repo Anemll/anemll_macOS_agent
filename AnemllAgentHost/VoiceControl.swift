@@ -1894,6 +1894,7 @@ final class VoiceControl: ObservableObject {
         switch reply {
         case .decline:
             if let turn = question.measurement { jeff?.reportIntent(turn,false) }
+            agentLoop.cancelPendingTask()
             CCTrace.event("clarify.declined")
             return "Cancelled. Nothing changed."
         case .unclear:

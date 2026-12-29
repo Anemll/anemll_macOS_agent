@@ -1576,11 +1576,12 @@ final class PanelTabController {
                 || frontFullscreen
                 || (axPartial && controlItems.count < 10)
         )
+        let opaqueTerminalCanvas = hasFrontWindow && appProfile == "terminal" && controlItems.count <= 6
         let readability: String = !hasFrontWindow
             ? "no_window"
             : (controlItems.isEmpty
                 ? "not_readable"
-                : ((axPartial || embeddedSurface) ? "partial" : "readable"))
+                : ((axPartial || embeddedSurface || opaqueTerminalCanvas) ? "partial" : "readable"))
         var hierarchy = ["Local Desktop"]
         if !frontName.isEmpty { hierarchy.append(frontName) }
         if !hasFrontWindow {
@@ -1588,7 +1589,9 @@ final class PanelTabController {
         } else if !frontWindowTitle.isEmpty {
             let suffix: String = readability == "not_readable"
                 ? " (opaque nested surface)"
-                : (appProfile == "browser" ? " (web page)" : (embeddedSurface ? " (embedded surface)" : ""))
+                : (opaqueTerminalCanvas
+                    ? " (terminal canvas — pane text is not in AX controls, call read_screen)"
+                    : (appProfile == "browser" ? " (web page)" : (embeddedSurface ? " (embedded surface)" : "")))
             hierarchy.append(frontWindowTitle + suffix)
         }
         if hasSheetOrDialog { hierarchy.append("active dialog/sheet") }
