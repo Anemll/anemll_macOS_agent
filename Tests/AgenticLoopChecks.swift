@@ -3591,6 +3591,53 @@ struct AgenticLoopChecks {
                 utterance: "Export", before: beforeSnap, after: afterSheetOpened,
                 stepVerified: true, hasPendingChecklist: false, isQuestion: false, actionsCompleted: 1
             ), "Action that opened a modal sheet/dialog must NEVER auto-complete")
+
+            // 3. Bare "scroll" hits instant layer; "Open X" with open_url(done:false) auto-completes in 1 call;
+            //    stale/overflowing cross-turn session prefix resets and retries cleanly on the SAME server!
+            precondition(VoiceAgentLoop.instantCommandBeforeObserve("scroll") == .scroll(direction: "down", amount: "half"),
+                         "Bare 'scroll' must execute on zero-LLM instant layer")
+            let openXLoop = VoiceAgentLoop()
+            var openXCalls = 0
+            openXLoop.transport = { _, _ in
+                openXCalls += 1
+                return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"open_url\",\"url\":\"https://x.com\",\"done\":false}"}}]}"#.utf8)
+            }
+            let openXRT = AgentToolRuntime(
+                observe: { _ in
+                    AgentWorldSnapshot(
+                        frontApp: "Safari", appProfile: "browser", frontWindow: "Start Page",
+                        environment: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: false),
+                        tabs: [], controls: [], runningApps: ["Safari"], installedApps: [],
+                        frontPID: 803, frontWindowID: 8030, sceneRevision: 1
+                    )
+                },
+                readScreen: { _ in [] },
+                execute: { _, _, _ in "Opened x.com in Safari." },
+                confirm: { _, _ in true },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            _ = try await openXLoop.run("Open X", server: .m5, runtime: openXRT, useLocalGemma: false)
+            precondition(openXCalls == 1, "Single-intent 'Open X' with open_url(done:false) must finish in 1 Qwen call (got \(openXCalls))")
+
+            // Simulate overflowing session prefix on turn 2: first request with >2 messages throws,
+            // loop must clear session prefix and retry fresh (2 messages) on the SAME server!
+            var resetRetriedFresh = false
+            openXLoop.transport = { body, _ in
+                let obj = (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:]
+                let msgs = (obj["messages"] as? [[String: Any]]) ?? []
+                if msgs.count > 2 {
+                    throw NSError(domain: "ForgeTest", code: 400, userInfo: [NSLocalizedDescriptionKey: "context overflow"])
+                }
+                resetRetriedFresh = true
+                return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"open_url\",\"url\":\"https://x.com\",\"done\":true}"}}]}"#.utf8)
+            }
+            let retryOutcome = try await openXLoop.run("Open X", server: .m5, runtime: openXRT, useLocalGemma: false)
+            if case .replied = retryOutcome {
+                precondition(resetRetriedFresh, "Overflowing session prefix must reset and retry fresh on same Qwen server")
+            } else {
+                preconditionFailure("Expected .replied after fresh session reset retry; got \(retryOutcome)")
+            }
         }
 
         print("AgenticLoopChecks: instant layer, guided step-by-step Yes/No mode, imperative-only negation guard (incl. contrastive X-not-Y), rolling 24s audio window, in-player media verification, Installer/ModelManager + slim JeffV4 + SHA-256 + RAM profile, continuous salience-weighted World Model memory, request identity (35B new/continue/retry), question click-block, bare-homepage & multi-clause & residual-goal continuation, 20-step/16-vision iterative video scrub + un-gridded describe Vision + set_slider/drag/click_at + .noText local Vision, browser-aware open_url + press_key count, Jeff v4 hierarchical schema + EmbeddingGemma 2 hybrid semantic shortlist, SecretRedactor pixel masking, configurable URL API + Keychain/payload/fallback checks, focusedContainer verification, resume from verified step, privacy-safe StepRecord history, DeltaSnapshot cleared/coverage/jitter/window diffs, treeFingerprint + outcome-specific verification + Gemma step 5+ full-snapshot compaction + calm-settle + mismatch hooks, offline local Gemma 4 E2B planner fallback + Qwen-outage failover, window transition OCR reset, dynamic read_screen re-observation, Phase 2B balanced-Jeff fast-path (literal/semantic/escalation/confirm), append-only cross-turn KV prefix cache, Workflow-v2 (Qwen race, GoalChecklist, Blocked-State Guard, Artifact Identity, Wait loop, Jeff Sub-Goal Ranker, Active Menu Surface + Split Button + Bound Target Identity + WF5 Surface-Owner/Region + 36-Control Anchor Survival + Save Destination Guard + Cross-Surface Drag), Qwen activity indicator, post-confirmation continuation, parallel Jeff, Whisper hints, Safari active-tab verify, Order History & Delete safety, look_at_screen Vision + anti-hallucination gate, privacy gate, M5->M6B failover, safety gates, and 22-tool JSON loop passed")

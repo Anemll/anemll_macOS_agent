@@ -56,6 +56,10 @@ final class CommandPanel: NSPanel {
             self?.voice.setHUDCollapsed(false)
             self?.orderOut(nil)
         }
+        voice.collapseHUDOnMute = { [weak self] in
+            guard let self, self.isVisible, self.voice.autoCollapseHUD, self.voice.transcript.isEmpty else { return }
+            self.collapseToPill(manual: false)
+        }
         voice.isPanelVisible = { [weak self] in self?.isVisible ?? false }
         voice.showReply = { [weak self] text in
             guard let self, isVisible || voice.pushToTalkBackground || voice.isAutoScrolling else { return }
@@ -947,7 +951,12 @@ private struct CommandEntry: View {
                         .accessibilityIdentifier("ANEMLL.commandMic")
                     } else {
                         collapseHUDButton
-                        Button { voice.cancel() } label: {
+                        Button {
+                            voice.cancel()
+                            if voice.autoCollapseHUD && voice.transcript.isEmpty {
+                                onCollapse()
+                            }
+                        } label: {
                             Image(systemName:"mic.fill").font(.system(size:14,weight:.semibold))
                                 .foregroundStyle(.green)
                                 .frame(width:26,height:26)

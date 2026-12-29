@@ -1514,10 +1514,10 @@ final class VoiceAgentLoop {
     private var plannerCooldownUntil: ContinuousClock.Instant? = nil
     var plannerFailureThreshold: Int = 2
     var plannerCooldownSeconds: Int = 25
-    private static let maxQwenSessionTokens = 16000
-    private static let maxQwenSessionMessages = 96
-    private static let maxLocalForgeSessionTokens = 8500
-    private static let maxLocalForgeSessionMessages = 48
+    private static let maxQwenSessionTokens = 8500
+    private static let maxQwenSessionMessages = 64
+    private static let maxLocalForgeSessionTokens = 6000
+    private static let maxLocalForgeSessionMessages = 32
     /// Enables real macOS `FileManager` verification when a `.fileCreated` subgoal or Save sheet
     /// completes (checks standard user folders or injected `runtime.verifySavedFile`).
     var enableFilesystemArtifactVerification: Bool = {
@@ -2236,7 +2236,7 @@ final class VoiceAgentLoop {
         guard tokens.isDisjoint(with: blockers) else { return nil }
 
         switch norm {
-        case "scroll down", "scroll down half page", "scroll down half a page", "half page down":
+        case "scroll", "scroll down", "scroll down half page", "scroll down half a page", "half page down":
             return .scroll(direction: "down", amount: "half")
         case "scroll up", "scroll up half page", "scroll up half a page", "half page up":
             return .scroll(direction: "up", amount: "half")
@@ -2469,17 +2469,19 @@ final class VoiceAgentLoop {
             }
             s.tabs = kept.sorted { $0.index < $1.index }
         }
-        if s.controls.count > 28 {
+        let maxControls = (s.environment.hasSheetOrDialog || s.environment.hasOpenMenu == true) ? 28 : 22
+        if s.controls.count > maxControls {
             let inputRoles: Set<String> = ["AXSearchField", "AXTextField", "AXTextArea", "AXComboBox"]
             var scored = [(idx: Int, score: Int)]()
             for (idx, c) in s.controls.enumerated() {
                 var sc = inputRoles.contains(c.role) ? (c.container == "toolbar" ? 30 : 75) : 0
+                if c.isDefault == true || c.isCancel == true { sc += 60 }
                 let lw = VoiceEndpoint.words(c.label)
                 for qw in qWords where lw.contains(qw) { sc += 100 }
                 scored.append((idx, sc))
             }
             scored.sort { a, b in a.score == b.score ? a.idx < b.idx : a.score > b.score }
-            let keepIdx = scored.prefix(28).map(\.idx).sorted()
+            let keepIdx = scored.prefix(maxControls).map(\.idx).sorted()
             s.controls = keepIdx.map { s.controls[$0] }
         }
         if s.menus.count > 10 { s.menus = Array(s.menus.prefix(10)) }
@@ -2576,6 +2578,18 @@ final class VoiceAgentLoop {
             let targetNorm = VoiceEndpoint.words(name)
             let afterNorm = VoiceEndpoint.words(after.frontApp)
             return afterNorm == targetNorm || afterNorm.contains(targetNorm) || targetNorm.contains(afterNorm)
+        case .openURL(let url, _):
+            let hostWords = URL(string: url)?.host?
+                .replacingOccurrences(of: "www.", with: "")
+                .split(separator: ".").map(String.init) ?? []
+            return uncoveredCount(coveredBy: hostWords + [url]) <= 1
+        case .scroll(let dir, let amount):
+            return rawTokens.count <= 4
+                && uncoveredCount(coveredBy: [dir, amount, "scroll", "page", "down", "up", "left", "right", "top", "bottom"]) <= 1
+        case .autoScroll:
+            return rawTokens.count <= 5
+        case .switchTab:
+            return rawTokens.count <= 5
         case .switchSpace(let dir):
             guard before.spaceEpoch > 0, rawTokens.count <= 6 else { return false }
             let spaceChanged = after.spaceEpoch != before.spaceEpoch || after.frontFullscreen != before.frontFullscreen
@@ -4208,30 +4222,97 @@ final class VoiceAgentLoop {
                     runtime.onQwenActivity?(nil)
                     throw CancellationError()
                 } catch {
-                    runtime.onQwenActivity?(nil)
-                    if !useLocalGemma {
-                        if plannerFailureServer == server {
-                            consecutivePlannerFailures += 1
+                    // If an appended cross-turn KV session prefix overflowed Forge's context window
+                    // or went stale, clear the session prefix and retry once fresh on the SAME server
+                    // before counting a failure or falling back to local Gemma!
+                    if !useLocalGemma && (appendingSessionPrefix || messages.count > 2) {
+                        qwenSessionMessages.removeAll()
+                        qwenSessionTokens = 0
+                        qwenSessionSnapshot = nil
+                        if step == 1, let sysMsg = messages.first, let lastUser = messages.last {
+                            let freshMessages = [sysMsg, lastUser]
+                            CCTrace.event("agent.session_reset_retry", ["step": step, "server": server.number])
+                            if let recovered = try? await callModel(messages: freshMessages, server: server) {
+                                messages = freshMessages
+                                reply = recovered
+                                consecutivePlannerFailures = 0
+                                plannerFailureServer = nil
+                                plannerCooldownUntil = nil
+                                runtime.onQwenActivity?(nil)
+                            } else {
+                                runtime.onQwenActivity?(nil)
+                                if plannerFailureServer == server {
+                                    consecutivePlannerFailures += 1
+                                } else {
+                                    plannerFailureServer = server
+                                    consecutivePlannerFailures = 1
+                                }
+                                if consecutivePlannerFailures >= plannerFailureThreshold {
+                                    plannerCooldownUntil = ContinuousClock.now + .seconds(plannerCooldownSeconds)
+                                }
+                                CCTrace.event("agent.unavailable", ["step": step, "server": server.number])
+                                mutateTask(id: currentTaskID) {
+                                    $0.status = "failed"
+                                    $0.pending = "Planner unavailable on step \(step)"
+                                    $0.summary = receipts.isEmpty ? "Planner unavailable." : receipts.joined(separator: " → ")
+                                }
+                                if !receipts.isEmpty {
+                                    let msg = receipts.joined(separator: " → ")
+                                    recordMemory(user: text, summary: msg)
+                                    return .replied(msg)
+                                }
+                                return .unavailable
+                            }
                         } else {
-                            plannerFailureServer = server
-                            consecutivePlannerFailures = 1
+                            runtime.onQwenActivity?(nil)
+                            if plannerFailureServer == server {
+                                consecutivePlannerFailures += 1
+                            } else {
+                                plannerFailureServer = server
+                                consecutivePlannerFailures = 1
+                            }
+                            if consecutivePlannerFailures >= plannerFailureThreshold {
+                                plannerCooldownUntil = ContinuousClock.now + .seconds(plannerCooldownSeconds)
+                            }
+                            CCTrace.event("agent.unavailable", ["step": step, "server": server.number])
+                            mutateTask(id: currentTaskID) {
+                                $0.status = "failed"
+                                $0.pending = "Planner unavailable on step \(step)"
+                                $0.summary = receipts.isEmpty ? "Planner unavailable." : receipts.joined(separator: " → ")
+                            }
+                            if !receipts.isEmpty {
+                                let msg = receipts.joined(separator: " → ")
+                                recordMemory(user: text, summary: msg)
+                                return .replied(msg)
+                            }
+                            return .unavailable
                         }
-                        if consecutivePlannerFailures >= plannerFailureThreshold {
-                            plannerCooldownUntil = ContinuousClock.now + .seconds(plannerCooldownSeconds)
+                    } else {
+                        runtime.onQwenActivity?(nil)
+                        if !useLocalGemma {
+                            if plannerFailureServer == server {
+                                consecutivePlannerFailures += 1
+                            } else {
+                                plannerFailureServer = server
+                                consecutivePlannerFailures = 1
+                            }
+                            if consecutivePlannerFailures >= plannerFailureThreshold {
+                                plannerCooldownUntil = ContinuousClock.now + .seconds(plannerCooldownSeconds)
+                            }
                         }
+                        CCTrace.event("agent.unavailable", ["step": step, "server": useLocalGemma ? 0 : server.number])
+                        mutateTask(id: currentTaskID) {
+                            $0.status = "failed"
+                            $0.pending = "Planner unavailable on step \(step)"
+                            $0.summary = receipts.isEmpty ? "Planner unavailable." : receipts.joined(separator: " → ")
+                        }
+                        if !receipts.isEmpty {
+                            let msg = receipts.joined(separator: " → ")
+                            recordMemory(user: text, summary: msg)
+                            return .replied(msg)
+                        }
+                        return .unavailable
                     }
-                    CCTrace.event("agent.unavailable", ["step": step, "server": useLocalGemma ? 0 : server.number])
-                    mutateTask(id: currentTaskID) {
-                        $0.status = "failed"
-                        $0.pending = "Planner unavailable on step \(step)"
-                        $0.summary = receipts.isEmpty ? "Planner unavailable." : receipts.joined(separator: " → ")
-                    }
-                    if !receipts.isEmpty {
-                        let msg = receipts.joined(separator: " → ")
-                        recordMemory(user: text, summary: msg)
-                        return .replied(msg)
-                    }
-                    return .unavailable
                 }
                 modelMs = Int((ContinuousClock.now - modelStart).components.seconds * 1000)
                     + Int((ContinuousClock.now - modelStart).components.attoseconds / 1_000_000_000_000_000)
@@ -4257,6 +4338,11 @@ final class VoiceAgentLoop {
                        let recovered = AgentToolCall.parseStep(raw: retryContent) {
                         parsedAttempt = recovered
                         replyText = retryContent
+                        // Keep `messages` aligned with the exact retry prefix Forge just cached
+                        // so Step 2 gets a 100% KV prefix cache hit instead of a cold 4s prefill!
+                        if !useLocalGemma {
+                            messages = retryMessages
+                        }
                         CCTrace.event("agent.malformed_recovered", ["step": step, "server": useLocalGemma ? 0 : server.number])
                     }
                 }
@@ -5120,7 +5206,11 @@ final class VoiceAgentLoop {
                         }
                         $0.pending = verifiedAfterConfirm ? nil : verifyNote
                     }
-                    let shouldContinue = (!boundDone || !verifiedAfterConfirm) && resumeStep <= stepLimit
+                    let isTerminalAutoScroll: Bool = {
+                        if case .autoScroll = call { return true }
+                        return false
+                    }()
+                    let shouldContinue = !isTerminalAutoScroll && (!boundDone || !verifiedAfterConfirm) && resumeStep <= stepLimit
                     if !shouldContinue {
                         self.mutateTask(id: boundTaskID) {
                             let stillPending = self.enableGoalChecklist && $0.checklist.contains(where: { $0.status != "verified" })
@@ -5617,7 +5707,7 @@ final class VoiceAgentLoop {
                     // whose executor already verified completion).
                     let executorVerified: Bool = {
                         switch call {
-                        case .clipboardSet, .switchTab, .openURL: return true
+                        case .clipboardSet, .switchTab, .openURL, .scroll, .autoScroll: return true
                         default: return false
                         }
                     }()
@@ -5652,6 +5742,21 @@ final class VoiceAgentLoop {
                             let remDesc = remaining.map { "\($0.id): \($0.description)" }.joined(separator: ", ")
                             receipts.append("Host checklist: verified step, remaining required goals [\(remDesc)]. Continue with \(remaining[0].description).")
                             stepDone = false
+                        }
+                    } else if !stepDone && executorVerified {
+                        let hasPending = hasUnverifiedRequiredGoals(taskID: currentTaskID)
+                        if Self.shouldAutoCompleteSingleIntent(
+                            call: call,
+                            utterance: text,
+                            before: snapshot,
+                            after: snapshot,
+                            stepVerified: true,
+                            hasPendingChecklist: hasPending,
+                            isQuestion: VoiceCommand.isQuestion(text),
+                            actionsCompleted: actionsCompleted
+                        ) {
+                            CCTrace.event("agent.single_intent_complete", ["step": step])
+                            stepDone = true
                         }
                     }
                 }

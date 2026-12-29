@@ -345,6 +345,7 @@ final class VoiceControl: ObservableObject {
     var showPanelPassive: (() -> Void)?
     var isPanelVisible: (() -> Bool)?
     var closePanel: (() -> Void)?
+    var collapseHUDOnMute: (() -> Void)?
     var openSettingsPopover: (() -> Void)?
     var releasePanelFocus: (() -> Void)?
     enum ReplyPhase: Equatable, Sendable {
@@ -1380,6 +1381,9 @@ final class VoiceControl: ObservableObject {
         status = "Microphone muted."
         replyTurnID = UUID()
         emitReply(status, phase: .reply)
+        if autoCollapseHUD && transcript.isEmpty {
+            collapseHUDOnMute?()
+        }
     }
 
     func submit() {
@@ -2318,6 +2322,14 @@ final class VoiceControl: ObservableObject {
                 CCTrace.event("whisper.retry",["disagreement":1])
                 commandFailed("The two readings disagreed. Please repeat the command.")
             } else {
+                // While Doom Scroll is active, accept emergency voice controls ("stop", "slower",
+                // "faster", "scroll up/down") even at lower Whisper confidence so short 1-word
+                // "stop" commands never get rejected repeatedly.
+                if isAutoScrolling && reading.confidence >= 0.25 && handleAutoScrollVoice(text, isPartial: false) {
+                    transcript = ""
+                    if voiceSession || autoScrollListening { nextUtterance() }
+                    return
+                }
                 // Genuine multi-word low-confidence speech (30%–54%, e.g. brand/acronym tokens):
                 // forward to the Agentic Planner with uncertainSpeech=true so it can resolve
                 // phonetic ASR typos dynamically against visible windows/installed apps and ask
