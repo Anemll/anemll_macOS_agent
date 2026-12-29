@@ -2924,17 +2924,28 @@ final class PanelTabController {
                 let dragStart = src.point
                 let dragEnd = refinedEnd
                 let hoverMs = isTextSelectDrag ? 0 : 340
+                let useShiftBypass = isTextSelectDrag && snapshot.appProfile == "terminal"
+                let dragFlags: CGEventFlags = useShiftBypass ? .maskShift : []
+                let beforeDragPB = isTextSelectDrag ? NSPasteboard.general.changeCount : 0
                 let ok = await Task.detached(priority: .userInitiated) {
-                    ScreenAndInput.drag(from: dragStart, to: dragEnd, steps: 24, hoverMs: hoverMs)
+                    ScreenAndInput.drag(from: dragStart, to: dragEnd, steps: 24, hoverMs: hoverMs, flags: dragFlags)
                 }.value
                 if let win, !dst.onDesktop {
                     self.cursorOverlay?.indicateAction(to: .screen(refinedEnd, surface: .init(id: win.id, pid: pid)), activity: .press)
                 }
                 guard ok else { throw VoiceFailure("Couldn’t drag “\(src.label)” to “\(dst.label)”.") }
                 if let win { self.world.invalidateWindow(pid: pid, windowID: win.id) }
-                return isTextSelectDrag
-                    ? "Drag-selected from “\(src.label)” to “\(dst.label)” in \(appName)."
-                    : "Dragged “\(src.label)” to “\(dst.label)”."
+                if isTextSelectDrag {
+                    try? await Task.sleep(for: .milliseconds(80))
+                    let afterDragPB = NSPasteboard.general.changeCount
+                    if afterDragPB != beforeDragPB {
+                        let chars = NSPasteboard.general.string(forType: .string)?.count ?? 0
+                        CCTrace.event("agent.clipboard_drag", ["changed": 1, "chars": chars, "shift": useShiftBypass ? 1 : 0])
+                        return "Drag-selected from “\(src.label)” to “\(dst.label)” in \(appName) (clipboard auto-copied: \(chars) chars)."
+                    }
+                    return "Drag-selected from “\(src.label)” to “\(dst.label)” in \(appName)."
+                }
+                return "Dragged “\(src.label)” to “\(dst.label)”."
             }
 
         case .setSlider(let percent, let targetHint):

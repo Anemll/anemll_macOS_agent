@@ -232,13 +232,18 @@ enum ScreenAndInput {
     /// Smooth Quartz left-button drag from `start` to `end` with proper macOS drag-session
     /// initiation and target-acquisition hover dwell before release so Finder folders,
     /// sidebar destinations, sliders, and split dividers reliably acquire and highlight the drop target.
-    static func drag(from start: CGPoint, to end: CGPoint, steps: Int = 24, hoverMs: Int = 340) -> Bool {
+    static func drag(from start: CGPoint, to end: CGPoint, steps: Int = 24, hoverMs: Int = 340, flags: CGEventFlags = []) -> Bool {
         guard let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: start, mouseButton: .left),
               let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: start, mouseButton: .left),
               let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: end, mouseButton: .left)
         else { return false }
         down.setIntegerValueField(.mouseEventClickState, value: 1)
         up.setIntegerValueField(.mouseEventClickState, value: 1)
+        if !flags.isEmpty {
+            move.flags = flags
+            down.flags = flags
+            up.flags = flags
+        }
 
         // 1. Move to source and dwell briefly before pressing down.
         move.post(tap: .cghidEventTap)
@@ -255,6 +260,7 @@ enum ScreenAndInput {
         if dist > 6.0 {
             let nudge = CGPoint(x: start.x + (dx / dist) * 5.0, y: start.y + (dy / dist) * 5.0)
             if let nudgeEv = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: nudge, mouseButton: .left) {
+                if !flags.isEmpty { nudgeEv.flags = flags }
                 nudgeEv.post(tap: .cghidEventTap)
             }
             usleep(55_000)
@@ -268,6 +274,7 @@ enum ScreenAndInput {
             let t = linear * linear * (3.0 - 2.0 * linear)
             let pt = CGPoint(x: start.x + dx * t, y: start.y + dy * t)
             if let dragEv = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: pt, mouseButton: .left) {
+                if !flags.isEmpty { dragEv.flags = flags }
                 dragEv.post(tap: .cghidEventTap)
             }
             usleep(14_000)
