@@ -2713,7 +2713,7 @@ final class VoiceAgentLoop {
     - {"tool":"ask_user","question":"..."} | {"tool":"reply","text":"..."} | {"tool":"ignore"}
 
     Critical Rules:
-    1. Opaque/nested surfaces (`readability:"not_readable"` or `embedded_surface:true`, e.g. Screen Sharing/VM/web canvas): when the user says click/select/find `<X>` without explicitly naming another Mac app to switch to, `<X>` is INSIDE the active window — ALWAYS call `read_screen` or `look_at_screen` first, NEVER `open_app` or `switch_space` (even if a local/covered window in `windows` is named `<X>`).
+    1. Opaque/nested surfaces (`readability:"not_readable"` or `embedded_surface:true`, e.g. Screen Sharing/VM/web canvas): when the user says click/select/find `<X>` without explicitly naming another Mac app to switch to, `<X>` is INSIDE the active window — ALWAYS call `read_screen` or `look_at_screen` first, NEVER `open_app` or `switch_space` (even if a local/covered window in `windows` is named `<X>`). In terminal/TUI apps, switching to or clicking a pane already focuses its prompt — do NOT hunt for a text input box with `look_at_screen`; call `type_text` or `press_key` (`cmd+v`) directly.
     2. Explicit container app & visibility: if the user explicitly names another Mac app to use ("in Safari…", "using Screen Sharing…"), call `open_app` first. Prefer an exact visible control in `controls` over launching a partial-match multi-word app in `installed_apps`; when the user asks to click a target not in `controls`, call `read_screen` (OCR) instead of `open_app`. `freshness:"remembered"` or `"covered"`/`"minimized"`/`"another Space"` windows are NOT live — answer with `"Last I saw…"` or `open_app` first.
     3. Website search: on sites with a `web page` search field (`Search`), click its `control_id` first or call `open_url` with the site's search URL (`done:true`) — never click Safari's toolbar `Smart Search Field` or `"Ask YouTube"`, and never call `type_text` without clicking/focusing the field first.
     4. Questions, abstention & corrections: never mutate on pure information questions (`reply`/`read_screen`/`look_at_screen` only). If a requested control, menu, section, or file is absent on a readable screen, call `read_screen` or `reply`/`ask_user` — NEVER click a different substitute section, setting, or older file to guess. On a user correction ("I meant X"), call the corrected tool immediately (no prose narration).
@@ -3804,6 +3804,7 @@ final class VoiceAgentLoop {
         var actionsCompleted = initialReceipts.isEmpty ? 0 : 1
         var visionCalls = 0
         var consecutiveVisionWithoutAction = 0
+        var failedLocateCallsOnSurface = 0
         var lastVisionRegion = ""
         var lastVisionFound = false
         var lastVisionLocateFailedOnSurface = false
@@ -4068,6 +4069,10 @@ final class VoiceAgentLoop {
             guard visionCalls < Self.maxVisionCalls,
                   consecutiveVisionWithoutAction < Self.maxConsecutiveVisionWithoutAction else { return nil }
             let isDescribe = mode == "describe"
+            if !isDescribe && failedLocateCallsOnSurface >= 2 {
+                CCTrace.event("agent.vision_locate_capped", ["step": step, "failed": failedLocateCallsOnSurface])
+                return "Visual locate already failed \(failedLocateCallsOnSurface) times on this surface — do not call look_at_screen(locate) again here; use read_screen, press_key/type_text directly, or ask the user."
+            }
             let effectiveScope = scope == "desktop" ? "desktop" : "window"
             visionCalls += 1
             consecutiveVisionWithoutAction += 1
@@ -4378,6 +4383,7 @@ final class VoiceAgentLoop {
                     lastOCRSignature = ""
                     unchangedConsecutiveOCRReads = 0
                     consecutiveVisionWithoutAction = 0
+                    failedLocateCallsOnSurface = 0
                     lastVisionRegion = ""
                     lastVisionFound = false
                     lastVisionLocateFailedOnSurface = false
@@ -5278,7 +5284,7 @@ final class VoiceAgentLoop {
             case .lookAtScreen(let query, let region, let mode, let scope):
                 if rankedControlsThisStep { expandControlsOnSurface = true }
                 guard let note = try await runVisualLook(query: query, region: region, mode: mode, scope: scope, step: step) else {
-                    let msg = receipts.isEmpty ? "I looked at the screen and couldn’t find that target." : receipts.joined(separator: " → ")
+                    let msg = receipts.isEmpty ? "I looked at the screen and couldn’t find that target." : Self.summarizeReceiptsForUser(receipts, reachedStepLimit: true)
                     mutateTask(id: currentTaskID) {
                         $0.status = "failed"
                         $0.pending = "Target not found via visual inspection"
@@ -5286,6 +5292,13 @@ final class VoiceAgentLoop {
                     }
                     recordMemory(user: text, summary: msg)
                     return .replied(msg)
+                }
+                if mode != "describe" {
+                    if lastVisionFound {
+                        failedLocateCallsOnSurface = 0
+                    } else {
+                        failedLocateCallsOnSurface += 1
+                    }
                 }
                 mutateTask(id: currentTaskID) {
                     let status: StepRecord.Status = lastVisionFound ? .verified : .contradicted
@@ -5957,6 +5970,7 @@ final class VoiceAgentLoop {
                     lastOCRSignature = ""
                     unchangedConsecutiveOCRReads = 0
                     consecutiveVisionWithoutAction = 0
+                    failedLocateCallsOnSurface = 0
                 }
 
                 // Verify mutating steps that have an outcome contract, claim done=true, operate inside a
@@ -6503,7 +6517,7 @@ final class VoiceAgentLoop {
                 }
 
                 if stepDone {
-                    let finalMsg = receipts.joined(separator: " → ")
+                    let finalMsg = Self.summarizeReceiptsForUser(receipts, reachedStepLimit: false)
                     let unverifiedGoals = hasUnverifiedRequiredGoals(taskID: currentTaskID) || (missingDiskSaveName != nil)
                     let pendingDesc = missingDiskSaveName.map { "File not verified on disk: \($0)" }
                         ?? (unverifiedGoals ? remainingGoalsDescription(taskID: currentTaskID) : nil)
@@ -6561,14 +6575,14 @@ final class VoiceAgentLoop {
                     $0.summary = String(errMsg.prefix(160))
                 }
                 if step == stepLimit {
-                    let finalMsg = receipts.joined(separator: " → ")
+                    let finalMsg = Self.summarizeReceiptsForUser(receipts, reachedStepLimit: true)
                     recordMemory(goal: text, app: snapshot.frontApp, outcome: finalMsg)
                     return .replied(finalMsg)
                 }
             }
         }
 
-        let summary = receipts.isEmpty ? "No action taken." : receipts.joined(separator: " → ")
+        let summary = Self.summarizeReceiptsForUser(receipts, reachedStepLimit: true)
         mutateTask(id: currentTaskID) {
             if $0.status == "active" {
                 $0.status = "failed"
@@ -6578,6 +6592,59 @@ final class VoiceAgentLoop {
         }
         recordMemory(user: text, summary: summary)
         return .replied(summary)
+    }
+
+    /// Condenses raw multi-step tool receipts into a concise, human-readable reply for the
+    /// floating ReplyBubble (never dumping raw multi-paragraph Vision descriptions or internal
+    /// diagnostic notes when a turn stops early or finishes via stepDone).
+    static func summarizeReceiptsForUser(_ receipts: [String], reachedStepLimit: Bool = false) -> String {
+        let internalPrefixes = [
+            "Visual frame description:",
+            "Visual look (",
+            "Visual scene check",
+            "Visual locate already failed",
+            "Located “",
+            "Read ",
+            "No readable text found",
+            "Completed initial navigation",
+            "Host checklist:",
+            "Host scan ",
+            "Note: active browser tab",
+            "Screen state updated",
+            "Inspect the newly seeked",
+            "You have not visually verified",
+            "Anchor mismatch:",
+            "Control mismatch:",
+            "Refused ",
+            "Preview:"
+        ]
+        var concise: [String] = []
+        for raw in receipts {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if internalPrefixes.contains(where: { trimmed.hasPrefix($0) }) { continue }
+            let clean: String
+            if let range = trimmed.range(of: " | Visual frame description:") {
+                clean = String(trimmed[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                clean = trimmed
+            }
+            guard !clean.isEmpty else { continue }
+            let short = clean.count > 80 ? String(clean.prefix(77)) + "…" : clean
+            if concise.last != short {
+                concise.append(short)
+            }
+        }
+        if concise.isEmpty {
+            return reachedStepLimit
+                ? "Stopped before completing — couldn’t find the next target on screen."
+                : (receipts.last.map { String($0.prefix(200)) } ?? "No action taken.")
+        }
+        let tail = concise.suffix(4)
+        let prefix = reachedStepLimit ? "Stopped before finishing: " : ""
+        let body = (concise.count > 4 ? "… → " : "") + tail.joined(separator: " → ")
+        let combined = prefix + body
+        return combined.count > 260 ? String(combined.prefix(257)) + "…" : combined
     }
 
     private func stepCallKeySafeForScan(_ keys: [String], snapshot: AgentWorldSnapshot) -> Bool {

@@ -1662,10 +1662,32 @@ final class ReplyBubble: NSPanel {
         activeGuidedNotice?.onOpenSettings()
     }
 
+    /// Keeps the floating reply bubble concise (never expanding into a screen-blocking wall of
+    /// raw tool/vision text). Full details remain in Recent → Why.
+    static func summarizeForBubble(_ raw: String, maxChars: Int = 320) -> String {
+        let collapsed = raw
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard collapsed.count > maxChars else { return collapsed }
+        let suffix = "… (see Why)"
+        let budget = max(80, maxChars - suffix.count)
+        let prefix = String(collapsed.prefix(budget))
+        if let sentEnd = prefix.range(of: #"[.!?](?:\s|$)"#, options: [.regularExpression, .backwards]),
+           prefix.distance(from: prefix.startIndex, to: sentEnd.lowerBound) >= budget / 2 {
+            return String(prefix[..<sentEnd.upperBound]).trimmingCharacters(in: .whitespaces) + " (see Why)"
+        }
+        if let space = prefix.lastIndex(of: " "),
+           prefix.distance(from: prefix.startIndex, to: space) >= budget / 2 {
+            return String(prefix[..<space]).trimmingCharacters(in: .whitespacesAndNewlines) + suffix
+        }
+        return prefix.trimmingCharacters(in: .whitespacesAndNewlines) + suffix
+    }
+
     func show(_ text: String, on screen: NSScreen?, phase: Phase = .reply, turnID: UUID = UUID(),
               untilAnswered: Bool = false, guidedNotice: GuidedNotice? = nil, confirmActions: ConfirmActions? = nil) {
         guard let activeScreen = screen ?? self.screen ?? NSScreen.main else { return }
         activeScreenRef = activeScreen
+        let displayText = (phase == .reply) ? Self.summarizeForBubble(text) : text
 
         // Cancel any prior expiry timer and advance revision so stale tasks can never dismiss this presentation.
         presentationRevision &+= 1
@@ -1679,7 +1701,7 @@ final class ReplyBubble: NSPanel {
 
         let isLight = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
         let nextKey = DisplayKey(
-            text: text,
+            text: displayText,
             phase: phase,
             turnID: turnID,
             light: isLight,
@@ -1710,7 +1732,7 @@ final class ReplyBubble: NSPanel {
             let region = activeScreen.visibleFrame
             let maxTextWidth = max(120, min(600, region.width - 96 - leadingSpace))
 
-            label.stringValue = text
+            label.stringValue = displayText
             label.alignment = hasLeading ? .left : .center
             label.preferredMaxLayoutWidth = maxTextWidth
             let measured = label.cell!.cellSize(forBounds: NSRect(x: 0, y: 0, width: maxTextWidth, height: 10000))

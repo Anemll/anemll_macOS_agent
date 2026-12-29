@@ -4427,6 +4427,17 @@ struct AgenticLoopChecks {
                          "Negation reason must flag exact matched word: \(String(describing: VoiceControl.imperativeNegationReason("don't delete it")))")
             precondition(VoiceControl.imperativeNegationReason("do not quit Safari") == "do not",
                          "Negation reason must flag exact matched phrase: \(String(describing: VoiceControl.imperativeNegationReason("do not quit Safari")))")
+            let rawDump = [
+                "Opened Rex",
+                "Visual frame description: A huge 600-char terminal description...",
+                "Clicked “agy” in Rex.",
+                "Visual look (window/bottom) did not find the target: huge dump...",
+                "Dragged (50%, 5%) to (50%, 95%).",
+                "Pressed cmd+c."
+            ]
+            let summarized = VoiceAgentLoop.summarizeReceiptsForUser(rawDump, reachedStepLimit: true)
+            precondition(summarized.contains("Opened Rex") && summarized.contains("Pressed cmd+c") && !summarized.contains("Visual frame description") && summarized.count <= 260,
+                         "summarizeReceiptsForUser must strip internal vision dumps and keep concise milestones: \(summarized)")
 
             // (8ab) Truncated blind describe JSON salvage + cross-turn session prefix reset when
             //       a front window disappears between turns (`readability == "no_window"`).
