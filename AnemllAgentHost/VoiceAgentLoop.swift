@@ -1574,12 +1574,18 @@ final class VoiceAgentLoop {
     /// with the proposed control label (used to protect legitimate semantic/literal clicks from Jeff veto).
     static func hasLexicalOverlap(query: String, label: String) -> Bool {
         let stop: Set<String> = ["the", "and", "for", "this", "that", "with", "from", "into", "open", "click", "press", "select", "show", "make", "change", "check", "go", "to", "in", "on", "my", "a", "an"]
-        let qWords = VoiceEndpoint.words(query).split(separator: " ").map(String.init).filter { $0.count >= 3 && !stop.contains($0) }
-        let lWords = VoiceEndpoint.words(label).split(separator: " ").map(String.init).filter { $0.count >= 3 }
+        let qWords = VoiceEndpoint.words(query).split(separator: " ").map(String.init).filter {
+            ($0.count >= 3 || $0.allSatisfy(\.isNumber)) && !stop.contains($0)
+        }
+        let lWords = VoiceEndpoint.words(label).split(separator: " ").map(String.init).filter {
+            $0.count >= 3 || $0.allSatisfy(\.isNumber)
+        }
         guard !qWords.isEmpty && !lWords.isEmpty else { return false }
         for qw in qWords {
             for lw in lWords {
-                if qw == lw || (qw.count >= 4 && lw.hasPrefix(qw)) || (lw.count >= 4 && qw.hasPrefix(lw)) {
+                if qw == lw
+                    || (qw.count >= 3 && lw.count >= 4 && lw.hasPrefix(qw))
+                    || (lw.count >= 3 && qw.count >= 4 && qw.hasPrefix(lw)) {
                     return true
                 }
             }
@@ -2209,6 +2215,32 @@ final class VoiceAgentLoop {
         notifyTasksChanged()
     }
 
+    /// Records a pre-loop rejected/negated command in `Recent` history so the user can inspect
+    /// what was heard ("Why"), edit/rephrase ("Edit"), or retry, without adding it to episodic
+    /// memory or offering it to the planner as an active resumable task.
+    func recordRejectedCommand(utterance: String, reason: String, app: String = "") {
+        let trimmed = utterance.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let id = "t\(nextTaskNumber)"
+        nextTaskNumber += 1
+        let preview = String(trimmed.prefix(120))
+        let rec = TaskRecord(
+            id: id,
+            utterance: preview,
+            fullUtterance: String(trimmed.prefix(2048)),
+            goal: preview,
+            app: app,
+            status: "blocked",
+            steps: [],
+            pending: reason,
+            rejected: [],
+            summary: reason,
+            updatedAt: .now,
+            retryCount: 0
+        )
+        upsertTask(rec)
+    }
+
     /// Format exactly the records this planner call is allowed to resume.
     private func openTasksSummary(_ candidates: [TaskRecord]) -> String {
         return candidates.map { rec in
@@ -2397,7 +2429,8 @@ final class VoiceAgentLoop {
         effectiveScope: String,
         snapped: Bool,
         xPct: Double,
-        yPct: Double
+        yPct: Double,
+        reason: String = ""
     ) -> Bool {
         let labelLower = label.lowercased()
         let isPromptEcho = !label.isEmpty
@@ -2413,6 +2446,15 @@ final class VoiceAgentLoop {
             && query.caseInsensitiveCompare(utterance) != .orderedSame
         if hasLexicalOverlap(query: query, label: label) { return false }
         if !hasSpecificQuery && hasLexicalOverlap(query: utterance, label: label) { return false }
+        // For positional/descriptive window targets (e.g. "second tweet", "first result"),
+        // the card's OCR text is its author/content rather than the word "second" or "tweet".
+        // When Apple Vision OCR already verified the exact snapped text at the target point
+        // (`snapped == true`, `effectiveScope == "window"`) and the VLM's grounding reason
+        // matches the query, accept the verified anchor (desktop icons & unsnapped guesses still require exact label overlap).
+        if snapped && effectiveScope == "window" && !reason.isEmpty {
+            if hasLexicalOverlap(query: query, label: reason) { return false }
+            if !hasSpecificQuery && hasLexicalOverlap(query: utterance, label: reason) { return false }
+        }
         return true
     }
 
@@ -3854,7 +3896,7 @@ final class VoiceAgentLoop {
                     }()
                     let verifiedLocal = check.mismatch == nil
                         && !localUnrelatedUnsnapped
-                        && (!localFinding.found || !check.hasXY || localFinding.label.isEmpty || check.snapped || check.hadNoText || frame.verifyPoint == nil)
+                        && (!localFinding.found || !check.hasXY || localFinding.label.isEmpty || check.snapped || frame.verifyPoint == nil)
                     if verifiedLocal {
                         finding = localFinding
                         resolved = check
@@ -3935,7 +3977,8 @@ final class VoiceAgentLoop {
                     effectiveScope: effectiveScope,
                     snapped: snapped,
                     xPct: xPct,
-                    yPct: yPct
+                    yPct: yPct,
+                    reason: finding.reason
                 )
                 if unrelatedLabel {
                     lastVisionFound = false
@@ -4187,6 +4230,7 @@ final class VoiceAgentLoop {
                         $0.id != currentTaskID
                             && $0.updatedAt >= openTasksCutoff
                             && $0.status != "completed"
+                            && $0.status != "blocked"
                             && (shortFollowUp || $0.app.caseInsensitiveCompare(snapshot.frontApp) == .orderedSame)
                     }.suffix(3))
                     let openList = openTasksSummary(offeredTasks)

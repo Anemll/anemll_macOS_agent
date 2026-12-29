@@ -4231,6 +4231,108 @@ struct AgenticLoopChecks {
             let sliderDelta = VoiceAgentLoop.encodeDeltaJSON(current: snapAfterSlider, previous: snapBeforeSlider)
             precondition(sliderDelta.contains("\"controls_delta\"") && sliderDelta.contains("\"Seek slider\"") && !sliderDelta.contains("\"Button 6\""),
                          "Single slider value update must emit compact controls_delta without re-sending unchanged buttons: \(sliderDelta)")
+
+            // (8z) Date/abbreviation lexical overlap ("October 10" <-> "Oct 10"), positional snapped
+            //      card locate ("second tweet" with verified OCR + reason), unsnapped named blank-space
+            //      escalation, Whisper hint-echo filter, execution barge-in ("stop"/"mute"), and
+            //      Recent history recording for "No matching action" rejections.
+            precondition(VoiceAgentLoop.hasLexicalOverlap(query: "tweet from October 10", label: "Anemll @anemll · Oct 10"),
+                         "'October 10' must match 'Oct 10' via 3-char prefix + numeric token overlap")
+            precondition(!VoiceAgentLoop.isUnrelatedVisualLabel(
+                label: "Anemll @anemll · Oct 10",
+                query: "tweet from October 10",
+                utterance: "click on tweet from October 10",
+                effectiveScope: "window",
+                snapped: true,
+                xPct: 45,
+                yPct: 45,
+                reason: "There is a tweet from October 10."
+            ), "Snapped Oct 10 tweet must NOT be rejected as unrelated")
+            precondition(!VoiceAgentLoop.isUnrelatedVisualLabel(
+                label: "Anemll @anemll · Oct 10",
+                query: "second tweet",
+                utterance: "click on second tweet",
+                effectiveScope: "window",
+                snapped: true,
+                xPct: 50,
+                yPct: 35,
+                reason: "The second tweet in the feed is visible."
+            ), "Verified OCR-snapped window card for positional query ('second tweet') must be accepted via reason overlap")
+            precondition(VoiceAgentLoop.isUnrelatedVisualLabel(
+                label: "Organized",
+                query: "PSE",
+                utterance: "move PSE to misc",
+                effectiveScope: "desktop",
+                snapped: true,
+                xPct: 80,
+                yPct: 40,
+                reason: "PSE is near Organized"
+            ), "Desktop scope must STILL reject unrelated snapped icon labels like 'Organized' for 'PSE'")
+            precondition(VoiceAgentLoop.isUnrelatedVisualLabel(
+                label: "Home",
+                query: "Settings",
+                utterance: "click Settings",
+                effectiveScope: "window",
+                snapped: true,
+                xPct: 10,
+                yPct: 20,
+                reason: "Home button on the left"
+            ), "Unrelated single-word button must remain rejected")
+
+            // Unsnapped named label with .noText (e.g. Gemma guessing "Search" in empty Chrome chrome)
+            // must escalate to remote VL rather than letting Qwen click empty space repeatedly.
+            var searchRemoteCalled = false
+            let searchLoop = VoiceAgentLoop()
+            var searchStep = 0
+            searchLoop.localVision = { _, _, _ in
+                AgentVisualFinding(found: true, label: "Search", xPct: 50, yPct: 35, reason: "Empty top padding")
+            }
+            searchLoop.transport = { body, _ in
+                let s = String(data: body, encoding: .utf8) ?? ""
+                if s.contains("image_url") {
+                    searchRemoteCalled = true
+                    return Data(#"{"choices":[{"message":{"content":"{\"found\":true,\"label\":\"Search\",\"x_pct\":40,\"y_pct\":22,\"reason\":\"Real search box\"}"}}]}"#.utf8)
+                }
+                searchStep += 1
+                if searchStep == 1 {
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"look_at_screen\",\"query\":\"Search\",\"region\":\"top\",\"mode\":\"locate\",\"done\":false}"}}]}"#.utf8)
+                }
+                return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"reply\",\"text\":\"Located search.\",\"done\":true}"}}]}"#.utf8)
+            }
+            let searchRT = AgentToolRuntime(
+                observe: { _ in AgentWorldSnapshot(frontApp: "Google Chrome", frontWindow: "Explore / X", tabs: [], controls: [], runningApps: [], installedApps: []) },
+                readScreen: { _ in [] },
+                captureScreen: { _ in
+                    AgentVisualFrame(
+                        jpegData: Data([0xFF, 0xD8]), width: 1200, height: 800,
+                        bounds: CGRect(x: 0, y: 0, width: 1200, height: 800), windowID: 1, pid: 1, appName: "Google Chrome",
+                        verifyPoint: { xPct, _, _ in xPct < 45 ? .snapped(CGPoint(x: 494, y: 254), matchedText: "Search") : .noText }
+                    )
+                },
+                execute: { _, _, _ in "ok" },
+                confirm: { _, _ in true },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            _ = try await searchLoop.run("click search box", server: .m5, runtime: searchRT, useLocalGemma: false)
+            precondition(searchRemoteCalled, "Unsnapped named 'Search' on blank (.noText) region must escalate to remote VL")
+
+            // Whisper hint-echo filter & execution barge-in + Recent history recording for rejected commands.
+            let sampleHints = ["X", "Rex", "herdr", "anemll", "AnemllForgeMac", "Safari"]
+            precondition(VoiceControl.isWhisperHintEcho("X, rex, herdr, anemll, forge,", hints: sampleHints),
+                         "Comma-separated Whisper hint echo must be ignored")
+            precondition(!VoiceControl.isWhisperHintEcho("open x, click on chat", hints: sampleHints),
+                         "Real multi-clause spoken command with comma must NOT be treated as hint echo")
+            precondition(VoiceControl.executionBargeInAction("stop") == .stop)
+            precondition(VoiceControl.executionBargeInAction("cancel it") == .stop)
+            precondition(VoiceControl.executionBargeInAction("mute") == .mute)
+            precondition(VoiceControl.executionBargeInAction("don't stop scrolling") == nil)
+            precondition(VoiceControl.executionBargeInAction("click on tweet from October 10") == nil)
+
+            let rejLoop = VoiceAgentLoop()
+            rejLoop.recordRejectedCommand(utterance: "don't scroll", reason: "Blocked before planning — No matching action.", app: "Google Chrome")
+            precondition(rejLoop.recentTasks.count == 1 && rejLoop.recentTasks[0].status == "blocked" && rejLoop.recentTasks[0].utterance == "don't scroll",
+                         "Rejected 'No matching action' command must be saved in recentTasks with status='blocked'")
         }
 
         print("AgenticLoopChecks: instant layer, guided step-by-step Yes/No mode, imperative-only negation guard (incl. contrastive X-not-Y), rolling 24s audio window, in-player media verification, Installer/ModelManager + slim JeffV4 + SHA-256 + RAM profile, continuous salience-weighted World Model memory, request identity (35B new/continue/retry), question click-block, bare-homepage & multi-clause & residual-goal continuation, 20-step/16-vision iterative video scrub + un-gridded describe Vision + set_slider/drag/click_at + .noText local Vision, browser-aware open_url + press_key count, Jeff v4 hierarchical schema + EmbeddingGemma 2 hybrid semantic shortlist, SecretRedactor pixel masking, configurable URL API + Keychain/payload/fallback checks, focusedContainer verification, resume from verified step, privacy-safe StepRecord history, DeltaSnapshot cleared/coverage/jitter/window diffs, treeFingerprint + outcome-specific verification + Gemma step 5+ full-snapshot compaction + calm-settle + mismatch hooks, offline local Gemma 4 E2B planner fallback + Qwen-outage failover, window transition OCR reset, dynamic read_screen re-observation, Phase 2B balanced-Jeff fast-path (literal/semantic/escalation/confirm), append-only cross-turn KV prefix cache, Workflow-v2 (Qwen race, GoalChecklist, Blocked-State Guard, Artifact Identity, Wait loop, Jeff Sub-Goal Ranker, Active Menu Surface + Split Button + Bound Target Identity + WF5 Surface-Owner/Region + 36-Control Anchor Survival + Save Destination Guard + Cross-Surface Drag), Qwen activity indicator, post-confirmation continuation, parallel Jeff, Whisper hints, Safari active-tab verify, Order History & Delete safety, look_at_screen Vision + anti-hallucination gate, privacy gate, M5->M6B failover, safety gates, and 22-tool JSON loop passed")

@@ -541,6 +541,12 @@ final class VoiceControl: ObservableObject {
     private var simulateSpeech = false
     #endif
     private var engine: AVAudioEngine?
+    private var bargeInEngine: AVAudioEngine?
+    private var bargeInLevel = VoiceLevel(collectAudio: true, maxSeconds: 6)
+    private var bargeInTimer: Task<Void,Never>?
+    private var bargeInDecoding: Task<Void,Never>?
+    private var lastBargeInVoiced = 0.0
+    private var lastWhisperHints = [String]()
     private var whisperInput = false
     private var decoding: Task<Void,Never>?
     private var captured: VoiceEndpoint?
@@ -1386,7 +1392,164 @@ final class VoiceControl: ObservableObject {
         }
     }
 
+    enum ExecutionBargeIn: Equatable {
+        case mute
+        case stop
+    }
+
+    /// Exact-match barge-in check for immediate "stop" or "mute" while inference/execution is running.
+    /// Deliberately strict (1-2 word abort/mute utterances only) so room speech never interrupts a task.
+    static func executionBargeInAction(_ text: String) -> ExecutionBargeIn? {
+        if VoiceCommand.isMute(text) { return .mute }
+        let norm = VoiceEndpoint.words(text)
+        guard !norm.isEmpty else { return nil }
+        switch norm {
+        case "stop", "stop it", "stop now", "stop that", "cancel", "cancel it", "cancel that", "abort", "hold on", "wait stop":
+            return .stop
+        default:
+            return nil
+        }
+    }
+
+    /// Detects silent-room Whisper hallucinations that simply echo the comma-separated active
+    /// visible-Space hint prompt (e.g. `"X, rex, herdr, anemll, forge,"`).
+    static func isWhisperHintEcho(_ text: String, hints: [String]) -> Bool {
+        guard !hints.isEmpty, text.contains(",") else { return false }
+        let rawSegments = text.split(separator: ",").map { VoiceEndpoint.words(String($0)) }.filter { !$0.isEmpty }
+        guard rawSegments.count >= 2 else { return false }
+        // Real spoken commands with commas contain multi-word clauses; hint echoes are 1-2 word items.
+        guard rawSegments.allSatisfy({ $0.split(separator: " ").count <= 2 }) else { return false }
+        var hintTokens = Set<String>()
+        for h in hints {
+            let norm = VoiceEndpoint.words(h)
+            if !norm.isEmpty { hintTokens.insert(norm) }
+            for w in norm.split(separator: " ") { hintTokens.insert(String(w)) }
+        }
+        let matched = rawSegments.filter { seg in
+            if hintTokens.contains(seg) { return true }
+            let segWords = seg.split(separator: " ").map(String.init)
+            return segWords.allSatisfy { sw in
+                hintTokens.contains(sw) || (sw.count >= 3 && hintTokens.contains(where: { $0.hasPrefix(sw) || sw.hasPrefix($0) }))
+            }
+        }.count
+        return matched * 2 >= rawSegments.count && matched >= 2
+    }
+
+    private func interruptExecution() {
+        let keepSession = voiceSession
+        let keepPanel = panelOpen
+        stopAutoScroll(silent: true)
+        stopExecutionBargeIn()
+        inverseTab = nil
+        forgetQuestion()
+        clearContext?()
+        reset(keepingSession: keepSession, hideExistingReply: false)
+        stopOpinion()
+        qwen.reset()
+        if qwenTest { qwenStatus = "Ready" }
+        piTarget = nil
+        transcript = ""
+        status = "Stopped."
+        replyTurnID = UUID()
+        emitReply("Stopped.", phase: .reply)
+        if keepSession && keepPanel {
+            nextUtterance()
+        }
+    }
+
+    private func startExecutionBargeIn(id: UUID) {
+        stopExecutionBargeIn()
+        #if COMMAND_PANEL_TESTS
+        if simulateSpeech { return }
+        #endif
+        guard voiceSession, whisper != nil,
+              AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return }
+        let bEngine = AVAudioEngine()
+        let node = bEngine.inputNode
+        let format = node.outputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0 else { return }
+        let bLevel = VoiceLevel(collectAudio: true, maxSeconds: 6)
+        #if compiler(>=6.4)
+        if #available(macOS 27, *) {
+            do {
+                try node.installAudioTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+                    let pcm = AVAudioPCMBuffer(copying: buffer)
+                    bLevel.consume(pcm)
+                }
+            } catch { return }
+        } else {
+            node.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+                bLevel.consume(buffer)
+            }
+        }
+        #else
+        node.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+            bLevel.consume(buffer)
+        }
+        #endif
+        bEngine.prepare()
+        do { try bEngine.start() } catch { return }
+        bargeInEngine = bEngine
+        bargeInLevel = bLevel
+        lastBargeInVoiced = 0.0
+        bargeInTimer = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: 120_000_000) } catch { return }
+                guard let self, self.generation == id,
+                      (self.phase == .interpreting || self.phase == .finishing),
+                      self.bargeInDecoding == nil,
+                      let whisper = self.whisper else { continue }
+                let timing = self.bargeInLevel.snapshot
+                guard timing.voicedSeconds >= 0.14,
+                      timing.voicedSeconds > self.lastBargeInVoiced + 0.12,
+                      (timing.quiet >= 0.18 || timing.voicedSeconds - self.lastBargeInVoiced >= 0.35),
+                      let snap = self.bargeInLevel.capture() else { continue }
+                self.lastBargeInVoiced = snap.timing.voicedSeconds
+                self.bargeInDecoding = Task { [weak self] in
+                    let reading = try? await whisper.transcribe(snap.clip, hints: [])
+                    guard let self, !Task.isCancelled, self.generation == id,
+                          (self.phase == .interpreting || self.phase == .finishing) else { return }
+                    self.bargeInDecoding = nil
+                    guard let reading, !reading.isSilenceHallucination, reading.confidence >= 0.25,
+                          let action = Self.executionBargeInAction(reading.transcript) else { return }
+                    switch action {
+                    case .mute:
+                        CCTrace.event("barge_in.mute", ["confidence_pct": Int(min(1, max(0, reading.confidence)) * 100)], turn: id)
+                        self.mute()
+                    case .stop:
+                        CCTrace.event("barge_in.stop", ["confidence_pct": Int(min(1, max(0, reading.confidence)) * 100)], turn: id)
+                        self.interruptExecution()
+                    }
+                }
+            }
+        }
+    }
+
+    private func stopExecutionBargeIn() {
+        bargeInTimer?.cancel()
+        bargeInTimer = nil
+        bargeInDecoding?.cancel()
+        bargeInDecoding = nil
+        bargeInEngine?.stop()
+        bargeInEngine?.inputNode.removeTap(onBus: 0)
+        bargeInEngine = nil
+        bargeInLevel.discardAudio()
+        lastBargeInVoiced = 0.0
+    }
+
     func submit() {
+        if let bargeIn = Self.executionBargeInAction(transcript),
+           phase == .interpreting || phase == .finishing {
+            switch bargeIn {
+            case .mute:
+                CCTrace.event("barge_in.mute", ["typed": 1])
+                mute()
+            case .stop:
+                CCTrace.event("barge_in.stop", ["typed": 1])
+                interruptExecution()
+            }
+            return
+        }
         if whisperInput, phase == .listening {
             checkWhisper(level.snapshot,manual:true)
             return
@@ -2016,6 +2179,7 @@ final class VoiceControl: ObservableObject {
         let id = generation
         captured = snapshot.timing
         let hints = whisperHints()
+        lastWhisperHints = hints
         status = "Transcribing locally…"
         decoding = Task { [weak self] in
             do {
@@ -2397,6 +2561,12 @@ final class VoiceControl: ObservableObject {
             return
         }
         if VoiceCommand.isMute(text) { mute(); return }
+        if Self.isWhisperHintEcho(text, hints: lastWhisperHints) {
+            transcript = ""
+            CCTrace.event("whisper.hint_echo_ignored", ["chars": text.count])
+            nextUtterance()
+            return
+        }
         if isAutoScrolling {
             if handleAutoScrollVoice(text, isPartial: false) {
                 transcript = ""
@@ -2613,6 +2783,12 @@ final class VoiceControl: ObservableObject {
         guard let text else { return }
         // Stop the audio stream immediately. Ignore any queued final callback.
         if VoiceCommand.isMute(text) { mute(); return }
+        if Self.isWhisperHintEcho(text, hints: lastWhisperHints) {
+            transcript = ""
+            CCTrace.event("whisper.hint_echo_ignored", ["chars": text.count])
+            nextUtterance()
+            return
+        }
         self.alternatives = alternatives
         let previous = transcript
         let stableFor = lastRevision.duration(to:.now)
@@ -2760,6 +2936,7 @@ final class VoiceControl: ObservableObject {
         endTimer = nil
         deadline?.cancel()
         deadline = nil
+        stopExecutionBargeIn()
         stopAudio()
     }
 
@@ -3223,7 +3400,10 @@ final class VoiceControl: ObservableObject {
                             directory: DesktopDirectory.Snapshot? = nil) async throws -> String {
         let unmatched = VoiceFailure(directory.map(DesktopDirectory.diagnosticSummary) ??
                                      "No matching action. Name a visible tab, window or installed app.")
-        guard !VoiceCommand.isDictation(text) else { throw unmatched }
+        guard !VoiceCommand.isDictation(text) else {
+            agentLoop.recordRejectedCommand(utterance: text, reason: unmatched.localizedDescription, app: VoiceActions.foregroundApplication()?.localizedName ?? "")
+            throw unmatched
+        }
         // Conjunctions in real labels can look like multiple instructions.
         // Only permit a read-only lookup. Do not relax action eligibility.
         if !ScreenLabels.accepts(text) {
@@ -3231,6 +3411,7 @@ final class VoiceControl: ObservableObject {
             if terms.contains("and"), SpeechChoice.eligible(text),
                ScreenLabels.accepts(terms.filter { $0 != "and" }.joined(separator:" ")),
                let hint = await worldResolve?(text,false) { return hint }
+            agentLoop.recordRejectedCommand(utterance: text, reason: unmatched.localizedDescription, app: VoiceActions.foregroundApplication()?.localizedName ?? "")
             throw unmatched
         }
         // Hop 1: check active app menu bar and cross-app visible windows before
@@ -3492,9 +3673,11 @@ final class VoiceControl: ObservableObject {
         CCTrace.event("turn.start",["speech":whisperInput ? 1:0,"chars":text.count,"qwen":qwenTest ? qwenServer.number:0],turn:id)
         indexing?.cancel()
         indexing = nil
+        let enableBargeIn = voiceSession && whisperInput && !pushToTalkHolding && !fromPushToTalk
         releaseSpeech()
         transcript = text
         phase = .interpreting
+        if enableBargeIn { startExecutionBargeIn(id: id) }
         let tabs = TabQuery.parse(text)
         status = tabs != nil ? "Reading tab titles…" : qwenTest ? "Interpreting command…" :
             "Gemma is interpreting locally. First load may take a minute."
@@ -3555,6 +3738,11 @@ final class VoiceControl: ObservableObject {
                             return
                         }
                         CCTrace.event("route.negation")
+                        agentLoop.recordRejectedCommand(
+                            utterance: text,
+                            reason: "Blocked before planning (negation/abort guard) — No matching action. Nothing changed. Use Edit to rephrase.",
+                            app: VoiceActions.foregroundApplication()?.localizedName ?? ""
+                        )
                         throw VoiceFailure("No matching action. Nothing changed.")
                     }
                     stopOpinion()
@@ -3822,6 +4010,11 @@ final class VoiceControl: ObservableObject {
                 if !draft, !question,
                    !Set(TabQuery.instructionWords(text).split(separator:" ")).isDisjoint(with:["not","no","never","don","dont","without","avoid","stop","cancel"]) {
                     CCTrace.event("route.negation")
+                    agentLoop.recordRejectedCommand(
+                        utterance: text,
+                        reason: "Blocked before planning (negation/abort guard) — No matching action. Nothing changed. Use Edit to rephrase.",
+                        app: VoiceActions.foregroundApplication()?.localizedName ?? ""
+                    )
                     throw VoiceFailure("No matching action. Nothing changed.")
                 }
                 let remote = consult(text,question:question && tabs == nil)
