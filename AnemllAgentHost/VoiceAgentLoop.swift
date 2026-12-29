@@ -1514,7 +1514,7 @@ final class VoiceAgentLoop {
     private var plannerCooldownUntil: ContinuousClock.Instant? = nil
     var plannerFailureThreshold: Int = 2
     var plannerCooldownSeconds: Int = 25
-    private static let maxQwenSessionTokens = 8500
+    private static let maxQwenSessionTokens = 11500
     private static let maxQwenSessionMessages = 64
     private static let maxLocalForgeSessionTokens = 6000
     private static let maxLocalForgeSessionMessages = 32
@@ -2488,10 +2488,18 @@ final class VoiceAgentLoop {
         if s.windows.count > 10 { s.windows = Array(s.windows.prefix(10)) }
         if s.runningApps.count > 16 { s.runningApps = Array(s.runningApps.prefix(16)) }
         if s.installedApps.count > 16 {
+            let exactVisibleLabels = Set(s.controls.map { VoiceEndpoint.words($0.label) }.filter { !$0.isEmpty })
             var kept = [String]()
             for app in s.installedApps where kept.count < 16 {
                 let aw = VoiceEndpoint.words(app)
-                if qWords.contains(where: { aw.contains($0) }) { kept.append(app) }
+                let appWords = aw.split(separator: " ")
+                let matchedWords = qWords.filter { aw.contains($0) }
+                guard !matchedWords.isEmpty else { continue }
+                // If an active visible control already has the exact label (e.g. "Chat"),
+                // do not promote a partial-match multi-word app (e.g. "Anemll chat") ahead of it.
+                let isExactAppMatch = qWords.contains(where: { aw == String($0) }) || matchedWords.count >= 2 || appWords.count == 1
+                let blockedByExactControl = !isExactAppMatch && matchedWords.allSatisfy { exactVisibleLabels.contains(String($0)) }
+                if !blockedByExactControl { kept.append(app) }
             }
             for app in s.installedApps where kept.count < 16 && !kept.contains(app) {
                 kept.append(app)
@@ -2527,7 +2535,7 @@ final class VoiceAgentLoop {
 
     Critical Rules:
     1. Opaque/nested surfaces (`readability:"not_readable"` or `embedded_surface:true`, e.g. Screen Sharing/VM/web canvas): when the user says click/select/find `<X>` without explicitly naming another Mac app to switch to, `<X>` is INSIDE the active window — ALWAYS call `read_screen` or `look_at_screen` first, NEVER `open_app` or `switch_space` (even if a local/covered window in `windows` is named `<X>`).
-    2. Explicit container app & visibility: if the user explicitly names another Mac app to use ("in Safari…", "using Screen Sharing…"), call `open_app` first. `freshness:"remembered"` or `"covered"`/`"minimized"`/`"another Space"` windows are NOT live — answer with `"Last I saw…"` or `open_app` first.
+    2. Explicit container app & visibility: if the user explicitly names another Mac app to use ("in Safari…", "using Screen Sharing…"), call `open_app` first. Prefer an exact visible control in `controls` (e.g. `"Chat"`) over launching a partial-match multi-word app in `installed_apps`. `freshness:"remembered"` or `"covered"`/`"minimized"`/`"another Space"` windows are NOT live — answer with `"Last I saw…"` or `open_app` first.
     3. Website search: on sites with a `web page` search field (`Search`), click its `control_id` first or call `open_url` with the site's search URL (`done:true`) — never click Safari's toolbar `Smart Search Field` or `"Ask YouTube"`, and never call `type_text` without clicking/focusing the field first.
     4. Questions, abstention & corrections: never mutate on pure information questions (`reply`/`read_screen`/`look_at_screen` only). If a requested control, menu, section, or file is absent on a readable screen, call `read_screen` or `reply`/`ask_user` — NEVER click a different substitute section, setting, or older file to guess. On a user correction ("I meant X"), call the corrected tool immediately (no prose narration).
     5. Completion, structured plans & tasks: set `"done":true` ONLY when this single tool completes the ENTIRE request (never on dialog openers like `cmd+p`/Print/Save or intermediate steps inside an open sheet; NEVER narrate a future action inside `reply` — call the next tool directly!). For multi-step requests, include `"plan":[{"goal":"...","expect":"app_active|window_or_tab_changed|dialog_opened|dialog_closed|file_created|control_changed|screen_inspected","target":"..."}]` (2-6 subgoals) on Step 1; optional `"expect":"app_change"|"window_change"|"space_change"|"dialog_or_change"|"dialog_resolved"` or `{"kind":"title_contains"|"control_visible"|"focus_in_region","target":"..."}`. For `Open tasks:`, set `"task_relation":"continue"|"retry","task_id":"tN"` only when continuing/retrying that task (omit for new commands; never reuse old `control_id`/tab indexes from prior turns). For video frame searches, iteratively seek + `look_at_screen(mode:"describe")` across timestamps before replying. Never invent `file://`/`javascript:` URLs. Start your reply immediately with `{` — zero prose before or after the JSON object.
@@ -2601,6 +2609,25 @@ final class VoiceAgentLoop {
                 || after.frontApp != before.frontApp
                 || after.tabs.count < before.tabs.count
                 || after.windows.count < before.windows.count
+        case .pressKey(let keys, _):
+            guard !before.environment.hasSheetOrDialog, rawTokens.count <= 3 else { return false }
+            let set = AgentToolCall.canonicalKeys(keys)
+            guard !set.isEmpty else { return false }
+            // Never auto-complete dialog/navigation/destructive key chords.
+            let nonTerminalChords: [Set<String>] = [
+                ["cmd", "p"], ["cmd", "o"], ["cmd", "s"], ["cmd", "l"], ["cmd", "f"],
+                ["cmd", "shift", "g"], ["cmd", "w"], ["cmd", "q"]
+            ]
+            if nonTerminalChords.contains(set) { return false }
+            let safeSingleKeys: Set<String> = [
+                "escape", "space", "return", "tab", "left", "right", "up", "down",
+                "home", "end", "pageup", "pagedown"
+            ]
+            if set.count == 1, let only = set.first, safeSingleKeys.contains(only) {
+                return true
+            }
+            return hasLexicalOverlap(query: utterance, label: keys.joined(separator: " "))
+                && uncoveredCount(coveredBy: keys + ["press", "key", "hit"]) <= 1
         case .pressMenu(let path):
             guard !before.environment.hasSheetOrDialog,
                   let leaf = path.last,
@@ -2623,6 +2650,11 @@ final class VoiceAgentLoop {
                 resolvedLabel = anchor.text
             } else {
                 resolvedLabel = target
+            }
+            let spaceOrFullscreenChanged = after.frontFullscreen != before.frontFullscreen
+                || after.spaceEpoch != before.spaceEpoch
+            if spaceOrFullscreenChanged && rawTokens.count <= 4 {
+                return true
             }
             let aligned = hasLexicalOverlap(query: utterance, label: resolvedLabel)
                 || hasLexicalOverlap(query: utterance, label: target)
@@ -2837,10 +2869,11 @@ final class VoiceAgentLoop {
     /// Purely structural (zero app/site hardcoding).
     static func openAppHasResidualGoal(appName: String, utterance: String) -> Bool {
         let fillers: Set<String> = [
-            "open", "launch", "start", "switch", "go", "use", "using", "activate",
-            "focus", "show", "bring", "back", "please", "now", "no", "yes", "ok",
-            "okay", "instead", "to", "in", "on", "the", "a", "an", "my", "this",
-            "app", "application", "window", "remote", "up", "for", "me"
+            "open", "launch", "start", "switch", "select", "choose", "pick",
+            "go", "use", "using", "activate", "focus", "show", "bring", "back",
+            "please", "now", "no", "yes", "ok", "okay", "instead", "to", "in",
+            "on", "the", "a", "an", "my", "this", "app", "application",
+            "window", "remote", "up", "for", "me"
         ]
         let appWords = VoiceEndpoint.words(appName).split(separator: " ").map(String.init)
         let appJoined = appWords.joined()
@@ -2848,6 +2881,7 @@ final class VoiceAgentLoop {
 
         func matchesApp(_ word: String) -> Bool {
             if appWords.contains(word) { return true }
+            if uttWords.count <= 2 && !word.isEmpty && appJoined.hasPrefix(word) { return true }
             if word.count >= 4 {
                 if appJoined.contains(word) || word.contains(appJoined) { return true }
                 for aw in appWords where aw.count >= 4 {
@@ -2984,7 +3018,12 @@ final class VoiceAgentLoop {
         if retryTaskID != nil && retryRecord == nil {
             return .replied("That task has expired. Please describe what you want to do now.")
         }
+        let initialObserveStart = ContinuousClock.now
         let initialSnapshot = await runtime.observe(retryRecord?.retrievalQuery ?? text)
+        let initialObserveMs = CCTrace.milliseconds(since: initialObserveStart)
+        if initialObserveMs >= 100 {
+            CCTrace.event("agent.observe_ms", ["step": 0, "ms": initialObserveMs])
+        }
         try Task.checkCancellation()
         if retryTaskID == nil, !uncertainSpeech, !guidedMode, let instant = Self.instantCommand(text, snapshot: initialSnapshot) {
             CCTrace.event("agent.instant", ["fast": 0, "preview": previewOnly ? 1 : 0])
@@ -3887,7 +3926,12 @@ final class VoiceAgentLoop {
                 snapshot = reused
                 cachedNextSnapshot = nil
             } else {
+                let observeStart = ContinuousClock.now
                 snapshot = await runtime.observe(rankingQuery)
+                let observeMs = CCTrace.milliseconds(since: observeStart)
+                if observeMs >= 200 {
+                    CCTrace.event("agent.observe_ms", ["step": step, "ms": observeMs])
+                }
             }
             // Invalidate stale visual/OCR anchors using ONLY the raw uncompacted observation
             // (`previousRawSnapshot`), never the compacted prompt projection — so trimming 36->28
@@ -4500,7 +4544,7 @@ final class VoiceAgentLoop {
                    step < stepLimit,
                    !VoiceCommand.isQuestion(text) {
                     let lastSt = task(id: currentTaskID)?.steps.last?.status
-                    if lastSt == .contradicted || lastSt == .observed || Self.looksLikeMissingTargetClaim(answer) {
+                    if lastSt == .contradicted || Self.looksLikeMissingTargetClaim(answer) {
                         let fresh = await runtime.observe(activeSubGoal)
                         let arrived = fresh.sceneRevision > snapshot.sceneRevision
                             || fresh.treeFingerprint != snapshot.treeFingerprint

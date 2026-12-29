@@ -1553,9 +1553,15 @@ final class VoiceControl: ObservableObject {
         let stopPhrases: Set<String> = [
             "stop", "stop scrolling", "stop scroll", "stop doom scroll", "stop doom scrolling",
             "stop auto scroll", "stop auto scrolling", "pause", "pause scrolling",
-            "halt", "cancel", "enough", "wait", "hold on", "freeze"
+            "halt", "cancel", "enough", "wait", "hold on", "freeze",
+            "dont scroll", "don t scroll", "no scroll", "no scrolling",
+            "quit scrolling", "end scroll", "end scrolling"
         ]
-        if stopPhrases.contains(words) || words.hasPrefix("stop ") {
+        let negativeScrollStop = words.contains("scroll") && (
+            words.hasPrefix("dont ") || words.hasPrefix("don t ") ||
+            words.hasPrefix("no ") || words.hasPrefix("quit ") || words.hasPrefix("end ")
+        )
+        if stopPhrases.contains(words) || words.hasPrefix("stop ") || negativeScrollStop {
             stopAutoScroll(reason: "Stopped scrolling.")
             return true
         }
@@ -2330,34 +2336,14 @@ final class VoiceControl: ObservableObject {
                     if voiceSession || autoScrollListening { nextUtterance() }
                     return
                 }
-                // Genuine multi-word low-confidence speech (30%–54%, e.g. brand/acronym tokens):
-                // forward to the Agentic Planner with uncertainSpeech=true so it can resolve
-                // phonetic ASR typos dynamically against visible windows/installed apps and ask
-                // a safe 1-word Yes/No confirmation instead of silently dropping the command.
-                let wordCount = VoiceEndpoint.words(trimmedText).split(separator: " ").count
-                let agenticReady = useAgenticLoop && agentToolRuntime != nil && (qwenTest || agentLoop.hasLocalPlanner)
-                if pending == nil && agenticReady &&
-                    reading.confidence >= 0.30 && reading.silence < 0.5 &&
-                    (captured?.voicedSeconds ?? 0) >= 0.40 &&
-                    trimmedText.count >= 5 && wordCount >= 2 {
-                    CCTrace.event("whisper.uncertain_to_planner", [
-                        "chars": trimmedText.count,
-                        "words": wordCount,
-                        "confidence_pct": reading.confidence.isFinite ? Int(min(1, max(0, reading.confidence)) * 100) : 0,
-                    ])
-                    stopAudio()
-                    guard !level.captureFailed, !level.snapshot.heardMoreSpeech(than: timing) else {
-                        transcript = ""
-                        fail("Speech continued. Please repeat the whole command.")
-                        return
-                    }
-                    process(text, id: generation, readOnly: true, uncertainASR: true)
-                    return
-                }
-                // Unclear speech: stay quiet in the inline status bar instead
-                // of popping up a disruptive floating error bubble.
+                // Never forward Whisper-rejected (!reading.reliable) ambient speech to the planner:
+                // low-confidence clips often echo Whisper prompt hints ("anemll, forge, Safari")
+                // and waste multi-step Qwen/Vision turns. Stay quiet in the inline status bar.
                 transcript = ""
-                CCTrace.event("whisper.retry",["disagreement":0])
+                CCTrace.event("whisper.retry", [
+                    "disagreement": 0,
+                    "confidence_pct": reading.confidence.isFinite ? Int(min(1, max(0, reading.confidence)) * 100) : 0,
+                ])
                 status = "Didn’t catch that — listening…"
                 nextUtterance()
             }
@@ -2413,6 +2399,9 @@ final class VoiceControl: ObservableObject {
         } else if manual {
             instruction = text
             readOnly = false
+        } else if let fastPause = Self.whisperFastPause(text: text, reading: reading, timing: timing, installed: installed) {
+            instruction = text
+            readOnly = fastPause.readOnly
         } else {
             status = "Running after the pause…"
             guard let pause = timing.confirmedPause(text,installed:installed) else { return }
@@ -2460,6 +2449,50 @@ final class VoiceControl: ObservableObject {
         let found = (try? VoiceActions.application(name)) != nil
         checkedLaunch = (name,found)
         return found
+    }
+
+    /// Cuts the artificial 0.75–0.87 s post-Whisper wait while preserving `VoiceEndpoint`'s
+    /// full 1.2 s pause for low-confidence or mid-sentence trailing utterances:
+    /// - Tier 1 (quiet >= 0.42 s): exact non-launch instant gestures (`scroll up`, `swipe right`, etc.)
+    /// - Tier 2 (quiet >= 0.65 s): exact instant `open <app>` or tab query
+    /// - Tier 3 (quiet >= 0.68 s): high-confidence (`>= 0.65`) reliable command with non-trailing ending
+    static func whisperFastPause(
+        text: String,
+        reading: WhisperReading,
+        timing: VoiceEndpoint,
+        installed: (String) -> Bool,
+        resolveInstant: ((String) -> AgentToolCall?)? = nil
+    ) -> (readOnly: Bool, tier: Int)? {
+        guard reading.reliable,
+              VoiceCommand.usableText(text),
+              !VoiceCommand.isMute(text),
+              !VoiceCommand.isDictation(text) else { return nil }
+        let words = VoiceEndpoint.words(text).split(separator: " ")
+        guard !words.isEmpty else { return nil }
+        if let instant = resolveInstant?(text) ?? VoiceAgentLoop.instantCommandBeforeObserve(text) {
+            if case .openApp = instant {
+                if timing.quiet >= 0.65 { return (readOnly: false, tier: 2) }
+                return nil
+            }
+            if timing.quiet >= 0.42 { return (readOnly: true, tier: 1) }
+            return nil
+        }
+        if TabQuery.parse(text) != nil, timing.quiet >= 0.65 {
+            return (readOnly: true, tier: 2)
+        }
+        let trailingConnectors: Set<Substring> = [
+            "and", "then", "to", "with", "in", "on", "for", "of", "or",
+            "from", "into", "the", "a", "an", "at", "by", "that", "this"
+        ]
+        if reading.confidence >= 0.65,
+           timing.quiet >= 0.68,
+           let last = words.last, !trailingConnectors.contains(last) {
+            if let name = timing.launchName(text), installed(name) {
+                return (readOnly: false, tier: 3)
+            }
+            return (readOnly: true, tier: 3)
+        }
+        return nil
     }
 
     private func checkEndpoint(at now: ContinuousClock.Instant = .now) {

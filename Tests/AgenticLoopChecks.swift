@@ -3640,6 +3640,131 @@ struct AgenticLoopChecks {
             }
         }
 
+        // (8p) Pass 3 latency & UX fixes: fast post-Whisper dispatch tiers, no Whisper-rejected
+        //      noise to planner, "Select Safari"/"Escape"/"Full screen" 1-call completion,
+        //      no wasted Step-3 delayed_transition_recheck on positive replies, and exact visible
+        //      control precedence over partial-match installed_apps.
+        do {
+            // 1. VoiceControl.whisperFastPause tiers (saves 0.5-0.8s after Whisper final)
+            var ep45 = VoiceEndpoint()
+            ep45.add(seconds: 0.40, voiced: true)
+            ep45.add(seconds: 0.45, voiced: false)
+            var ep70 = VoiceEndpoint()
+            ep70.add(seconds: 0.40, voiced: true)
+            ep70.add(seconds: 0.70, voiced: false)
+            let fakeInstant: (String) -> AgentToolCall? = { txt in
+                VoiceAgentLoop.instantCommandBeforeObserve(txt, resolveApp: { $0 == "rex" ? "Rex" : nil })
+            }
+            let rScroll = WhisperReading(id: "1", transcript: "scroll up", confidence: 0.85, silence: 0.05)
+            precondition(VoiceControl.whisperFastPause(text: "scroll up", reading: rScroll, timing: ep45, installed: { _ in false }, resolveInstant: fakeInstant)?.tier == 1,
+                         "Exact instant gesture must dispatch at quiet=0.45s (Tier 1)")
+            let rOpen = WhisperReading(id: "2", transcript: "open rex", confidence: 0.85, silence: 0.05)
+            precondition(VoiceControl.whisperFastPause(text: "open rex", reading: rOpen, timing: ep45, installed: { $0 == "rex" }, resolveInstant: fakeInstant) == nil,
+                         "Exact open <app> must wait past 0.45s so compound clauses aren't clipped")
+            precondition(VoiceControl.whisperFastPause(text: "open rex", reading: rOpen, timing: ep70, installed: { $0 == "rex" }, resolveInstant: fakeInstant)?.tier == 2,
+                         "Exact open <app> must dispatch at quiet=0.70s (Tier 2)")
+            let rChat = WhisperReading(id: "3", transcript: "click on chat", confidence: 0.86, silence: 0.05)
+            precondition(VoiceControl.whisperFastPause(text: "click on chat", reading: rChat, timing: ep70, installed: { _ in false }, resolveInstant: fakeInstant)?.tier == 3,
+                         "High-confidence non-trailing command must dispatch at quiet=0.70s (Tier 3)")
+            let rTrailing = WhisperReading(id: "4", transcript: "open Safari and", confidence: 0.86, silence: 0.05)
+            precondition(VoiceControl.whisperFastPause(text: "open Safari and", reading: rTrailing, timing: ep70, installed: { _ in false }, resolveInstant: fakeInstant) == nil,
+                         "Trailing connector utterance must wait for full VoiceEndpoint.requestPause")
+            let rLowConf = WhisperReading(id: "5", transcript: "click on chat", confidence: 0.58, silence: 0.05)
+            precondition(VoiceControl.whisperFastPause(text: "click on chat", reading: rLowConf, timing: ep70, installed: { _ in false }, resolveInstant: fakeInstant) == nil,
+                         "Mid-confidence (<0.65) command must wait for full VoiceEndpoint.requestPause")
+            let rNoise = WhisperReading(id: "6", transcript: "anemll, forge, Safari", confidence: 0.46, silence: 0.10)
+            precondition(VoiceControl.whisperFastPause(text: "anemll, forge, Safari", reading: rNoise, timing: ep70, installed: { _ in false }, resolveInstant: fakeInstant) == nil,
+                         "Whisper-rejected unreliable speech must never fast-dispatch")
+
+            // 2. openAppHasResidualGoal: "Select Safari" & 2-word "open X" -> false; multi-step -> true
+            precondition(!VoiceAgentLoop.openAppHasResidualGoal(appName: "Safari", utterance: "Select Safari"),
+                         "'Select Safari' must not be treated as having a residual multi-step goal")
+            precondition(!VoiceAgentLoop.openAppHasResidualGoal(appName: "Xcode", utterance: "open X"),
+                         "2-word 'open X' matching prefix of Xcode must not trigger compound_continue")
+            precondition(VoiceAgentLoop.openAppHasResidualGoal(appName: "Screen Sharing", utterance: "Use Screen Sharing to connect to M6"),
+                         "Multi-step 'Use Screen Sharing to connect to M6' must still report residual goal")
+
+            // 3. shouldAutoCompleteSingleIntent for Escape & Full screen (via green Zoom button)
+            let beforeZoom = AgentWorldSnapshot(
+                frontApp: "Screen Sharing", appProfile: "remote_desktop", frontWindow: "m6.local",
+                frontFullscreen: false, spaceEpoch: 2,
+                environment: .init(readability: "not_readable", embeddedSurface: true, hasSheetOrDialog: false),
+                tabs: [],
+                controls: [.init(id: "c2", label: "Zoom", role: "AXButton", container: "titlebar", owner: "window", x: 50, y: 15)],
+                runningApps: ["Screen Sharing"], installedApps: [],
+                frontPID: 810, frontWindowID: 8100, sceneRevision: 1
+            )
+            let afterZoom = AgentWorldSnapshot(
+                frontApp: "Screen Sharing", appProfile: "remote_desktop", frontWindow: "m6.local",
+                frontFullscreen: true, spaceEpoch: 3,
+                environment: .init(readability: "not_readable", embeddedSurface: true, hasSheetOrDialog: false),
+                tabs: [], controls: [], runningApps: ["Screen Sharing"], installedApps: [],
+                frontPID: 810, frontWindowID: 8100, sceneRevision: 2
+            )
+            precondition(VoiceAgentLoop.shouldAutoCompleteSingleIntent(
+                call: .click(target: "Zoom", doubleClick: false, anchorID: nil, controlID: "c2"),
+                utterance: "Full screen", before: beforeZoom, after: afterZoom,
+                stepVerified: true, hasPendingChecklist: false, isQuestion: false, actionsCompleted: 1
+            ), "Clicking Zoom button that enters fullscreen/new Space must auto-complete 'Full screen' in 1 call")
+            precondition(VoiceAgentLoop.shouldAutoCompleteSingleIntent(
+                call: .pressKey(keys: ["escape"]),
+                utterance: "Escape", before: beforeZoom, after: beforeZoom,
+                stepVerified: true, hasPendingChecklist: false, isQuestion: false, actionsCompleted: 1
+            ), "Single 'Escape' key press must auto-complete in 1 call")
+            precondition(!VoiceAgentLoop.shouldAutoCompleteSingleIntent(
+                call: .pressKey(keys: ["cmd", "p"]),
+                utterance: "Print", before: beforeZoom, after: beforeZoom,
+                stepVerified: true, hasPendingChecklist: false, isQuestion: false, actionsCompleted: 1
+            ), "Dialog opener cmd+p must NEVER auto-complete")
+
+            // 4. Positive .reply after an .observed click must NOT trigger wasted Step-3 delayed_transition_recheck
+            let recheckLoop = VoiceAgentLoop()
+            var recheckCalls = 0
+            var observeCount = 0
+            recheckLoop.transport = { _, _ in
+                recheckCalls += 1
+                if recheckCalls == 1 {
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"click\",\"target\":\"Chat\",\"control_id\":\"c57\",\"done\":false}"}}]}"#.utf8)
+                }
+                return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"reply\",\"text\":\"The Grok chat panel is now open.\",\"done\":true}"}}]}"#.utf8)
+            }
+            let recheckRT = AgentToolRuntime(
+                observe: { _ in
+                    observeCount += 1
+                    // Bump sceneRevision on later observations to simulate live SPA page churn
+                    return AgentWorldSnapshot(
+                        frontApp: "Safari", appProfile: "browser", frontWindow: "Home / X",
+                        environment: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: false),
+                        tabs: [.init(index: 1, title: "Home / X", active: true)],
+                        controls: [.init(id: "c57", label: "Chat", role: "AXLink", container: "web page", owner: "window", x: 100, y: 300)],
+                        runningApps: ["Safari"], installedApps: [],
+                        frontPID: 811, frontWindowID: 8110, sceneRevision: observeCount
+                    )
+                },
+                readScreen: { _ in [] },
+                execute: { _, _, _ in "Clicked Chat" },
+                confirm: { _, _ in true },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            _ = try await recheckLoop.run("click on chat", server: .m5, runtime: recheckRT, useLocalGemma: false)
+            precondition(recheckCalls <= 2, "Positive reply after click must NOT waste a 3rd Qwen call via delayed_transition_recheck (got \(recheckCalls))")
+
+            // 5. compactForQwenPlanner: exact visible control "Chat" prevents partial-match "Anemll chat" promotion
+            let manyApps = (1...18).map { "App\($0)" } + ["Anemll chat"]
+            let chatSnap = AgentWorldSnapshot(
+                frontApp: "Safari", appProfile: "browser", frontWindow: "Home / X",
+                environment: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: false),
+                tabs: [],
+                controls: [.init(id: "c53", label: "Chat", role: "AXLink", container: "web page", owner: "window", x: 100, y: 300)],
+                runningApps: ["Safari"], installedApps: manyApps,
+                frontPID: 812, frontWindowID: 8120, sceneRevision: 1
+            )
+            let compacted = VoiceAgentLoop.compactForQwenPlanner(chatSnap, query: "Open chat")
+            precondition(compacted.installedApps.first != "Anemll chat",
+                         "Partial-match multi-word app 'Anemll chat' must not be promoted when exact visible control 'Chat' exists")
+        }
+
         print("AgenticLoopChecks: instant layer, guided step-by-step Yes/No mode, imperative-only negation guard (incl. contrastive X-not-Y), rolling 24s audio window, in-player media verification, Installer/ModelManager + slim JeffV4 + SHA-256 + RAM profile, continuous salience-weighted World Model memory, request identity (35B new/continue/retry), question click-block, bare-homepage & multi-clause & residual-goal continuation, 20-step/16-vision iterative video scrub + un-gridded describe Vision + set_slider/drag/click_at + .noText local Vision, browser-aware open_url + press_key count, Jeff v4 hierarchical schema + EmbeddingGemma 2 hybrid semantic shortlist, SecretRedactor pixel masking, configurable URL API + Keychain/payload/fallback checks, focusedContainer verification, resume from verified step, privacy-safe StepRecord history, DeltaSnapshot cleared/coverage/jitter/window diffs, treeFingerprint + outcome-specific verification + Gemma step 5+ full-snapshot compaction + calm-settle + mismatch hooks, offline local Gemma 4 E2B planner fallback + Qwen-outage failover, window transition OCR reset, dynamic read_screen re-observation, Phase 2B balanced-Jeff fast-path (literal/semantic/escalation/confirm), append-only cross-turn KV prefix cache, Workflow-v2 (Qwen race, GoalChecklist, Blocked-State Guard, Artifact Identity, Wait loop, Jeff Sub-Goal Ranker, Active Menu Surface + Split Button + Bound Target Identity + WF5 Surface-Owner/Region + 36-Control Anchor Survival + Save Destination Guard + Cross-Surface Drag), Qwen activity indicator, post-confirmation continuation, parallel Jeff, Whisper hints, Safari active-tab verify, Order History & Delete safety, look_at_screen Vision + anti-hallucination gate, privacy gate, M5->M6B failover, safety gates, and 22-tool JSON loop passed")
     }
 }
