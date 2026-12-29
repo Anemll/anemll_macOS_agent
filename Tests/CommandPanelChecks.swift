@@ -393,6 +393,55 @@ struct CommandPanelChecks {
                 check(!voice.qwenTest && voice.phase == .idle,"panel opt out")
                 voice.dismiss()
             }
+            // Collapsible HUD pill regression checks: manual collapse, zero focus steal,
+            // drag-in-pill placement preservation, click/API expand, auto-collapse delay,
+            // and automatic unfold on voice listening start.
+            do {
+                voice.setAutoCollapseHUD(true)
+                panel.autoCollapseDelay = 0.25
+                voice.typeCommand()
+                await wait(250)
+                check(panel.isVisible && !voice.hudCollapsed && panel.frame.width >= 240,
+                      "HUD starts expanded on typeCommand (w=\(panel.frame.width))")
+                let expandedWidth = panel.frame.width
+                let expandedAnchorX = panel.frame.midX
+                let expandedAnchorY = panel.frame.maxY
+                // Must NOT auto-collapse while panel is key window (user typing)!
+                await wait(450)
+                check(!voice.hudCollapsed, "HUD must not auto-collapse while typing focus is active")
+
+                // Manual collapse shrinks cleanly to compact pill without stealing focus.
+                panel.collapseToPill()
+                await wait(150)
+                check(panel.isVisible && voice.hudCollapsed && !panel.isKeyWindow,
+                      "collapsed HUD stays visible and non-key")
+                check(panel.frame.width < 190 && panel.frame.height < 70,
+                      "collapsed HUD shrinks to compact pill (size=\(panel.frame.size))")
+                check(abs(panel.frame.midX - expandedAnchorX) <= 2 && abs(panel.frame.maxY - expandedAnchorY) <= 2,
+                      "collapse preserves top-center anchor")
+                snapshot("hud-collapsed")
+
+                // Expand restores full width + focuses text editor cleanly.
+                panel.expandFromPill(focusInput: true)
+                await wait(200)
+                check(!voice.hudCollapsed && panel.frame.width >= expandedWidth - 2 && panel.isKeyWindow,
+                      "expandFromPill restores expanded HUD and focus")
+
+                // Release key focus while idle -> auto-collapse engages after autoCollapseDelay.
+                voice.releasePanelFocus?()
+                await wait(450)
+                check(panel.isVisible && voice.hudCollapsed,
+                      "idle unfocused HUD auto-collapses to compact pill")
+
+                // Starting voice listening automatically unfolds the pill!
+                let unfoldLevel = VoiceLevel()
+                let _ = voice.simulateInput(unfoldLevel)
+                await wait(200)
+                check(panel.isVisible && !voice.hudCollapsed && panel.frame.width >= 240,
+                      "listening automatically unfolds collapsed HUD")
+                voice.dismiss()
+                check(!voice.hudCollapsed, "dismiss resets collapsed state")
+            }
             voice.shutdown()
             prefs.removePersistentDomain(forName:suite)
             print("Panel checks passed with simulated input and stubbed desktop actions.")

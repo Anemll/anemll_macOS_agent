@@ -2920,6 +2920,13 @@ final class PanelTabController {
                 }
                 var slider = Self.findExposedSlider(pid: pid, windowBounds: win.bounds, windowID: win.id, targetHint: targetHint)
                 if slider == nil {
+                    // Chromium/Electron browsers lazily withhold their internal AXWebArea DOM tree
+                    // until AXEnhancedUserInterface / AXManualAccessibility is enabled on the app element.
+                    if snapshot.appProfile == "browser" || snapshot.appProfile == "electron" {
+                        let appEl = AXUIElementCreateApplication(pid)
+                        _ = AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+                        _ = AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+                    }
                     // Auto-hiding media players (web/native video) often hide their seek slider until hovered.
                     // Hover upper-center of the exposed window once to wake controls, then re-query AX.
                     let hoverPt = CGPoint(
@@ -2928,9 +2935,9 @@ final class PanelTabController {
                     )
                     if AgentPointer.exposure(pid: pid, bounds: win.bounds, id: win.id)?.contains(CGRect(x: hoverPt.x - 1, y: hoverPt.y - 1, width: 2, height: 2)) == true {
                         _ = ScreenAndInput.move(to: hoverPt)
-                        try? await Task.sleep(for: .milliseconds(180))
-                        slider = Self.findExposedSlider(pid: pid, windowBounds: win.bounds, windowID: win.id, targetHint: targetHint)
                     }
+                    try? await Task.sleep(for: .milliseconds(200))
+                    slider = Self.findExposedSlider(pid: pid, windowBounds: win.bounds, windowID: win.id, targetHint: targetHint)
                 }
                 guard let slider else {
                     throw VoiceFailure("No exposed AXSlider found in \(appName) — do not guess blind click_at coordinates; focus the player and use keyboard seek keys (press_key [\"5\"] for 50% or [\"right\"]/[\"left\"]) or call look_at_screen to locate the visible scrubber first.")
@@ -2975,9 +2982,20 @@ final class PanelTabController {
                     guard ScreenAndInput.click(at: trackPt) else {
                         throw VoiceFailure("Couldn’t click slider track in \(appName).")
                     }
+                    try? await Task.sleep(for: .milliseconds(120))
                 }
                 self.world.invalidateWindow(pid: pid, windowID: win.id)
                 let label = slider.label.isEmpty ? "slider" : "“\(slider.label)”"
+                if let minV = slider.minVal, let maxV = slider.maxVal, maxV > minV,
+                   let afterVal = Self.axNumericValue(slider.element, kAXValueAttribute) {
+                    let actualPct = Int((((afterVal - minV) / (maxV - minV)) * 100.0).rounded())
+                    if let b = beforeVal,
+                       abs((minV + frac * (maxV - minV)) - b) > max(0.01, (maxV - minV) * 0.03),
+                       abs(afterVal - b) < max(0.001, (maxV - minV) * 0.002) {
+                        throw VoiceFailure("Clicked \(label) track in \(appName) but value stayed at \(actualPct)%. Focus the player and use keyboard seek keys (press_key [\"5\"] for 50% or [\"right\"]/[\"left\"]) or verify visually.")
+                    }
+                    return "Set \(label) to \(actualPct)% (requested \(Int(clamped.rounded()))%) in \(appName)."
+                }
                 return "Set \(label) to \(Int(clamped.rounded()))% in \(appName)."
             }
 

@@ -738,6 +738,8 @@ private struct VoiceSection: View {
                         .accessibilityIdentifier("ANEMLL.actionPreview")
                     Toggle("Guided mode (confirm every step)",isOn:Binding(get:{voice.guidedMode},set:voice.setGuidedMode))
                         .accessibilityIdentifier("ANEMLL.guidedMode")
+                    Toggle("Auto-collapse floating HUD",isOn:Binding(get:{voice.autoCollapseHUD},set:voice.setAutoCollapseHUD))
+                        .accessibilityIdentifier("ANEMLL.autoCollapseHUD")
                     Divider()
                     Button("Previous Commands (\(voice.recentCommands.count))…") {
                         onOpenHistory()
