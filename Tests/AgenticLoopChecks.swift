@@ -3510,6 +3510,89 @@ struct AgenticLoopChecks {
             precondition(seekKeyDispatched, "Fallback keyboard seek press_key([\"5\"]) must execute cleanly")
         }
 
+        // (8o) Single-intent latency optimization: instant "open the <app>", fullscreen verification,
+        //      and structural single-intent auto-completion (dropping redundant Step-2 "Done" Qwen calls)
+        //      without ever prematurely stopping on intermediate menus, text fields, or open sheets.
+        do {
+            let fakeResolve: (String) -> String? = { $0 == "rex" ? "Rex" : nil }
+            precondition(VoiceAgentLoop.instantCommandBeforeObserve("Open the rex", resolveApp: fakeResolve) == .openApp(name: "Rex"),
+                         "Exact 'open the <app>' must resolve on the zero-LLM instant layer")
+            precondition(VoiceAgentLoop.instantCommandBeforeObserve("Open the tab", resolveApp: fakeResolve) == nil,
+                         "Reserved noun 'open the tab' must not resolve as an app")
+
+            // 1. "Exit fullscreen" with Qwen returning done:false completes in exactly 1 Qwen call!
+            let fsLoop = VoiceAgentLoop()
+            var fsCalls = 0
+            var fsExited = false
+            fsLoop.transport = { _, _ in
+                fsCalls += 1
+                return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"press_menu\",\"path\":[\"View\",\"Exit Full Screen\"],\"done\":false}"}}]}"#.utf8)
+            }
+            let fsRT = AgentToolRuntime(
+                observe: { _ in
+                    AgentWorldSnapshot(
+                        frontApp: "Google Chrome", appProfile: "browser", frontWindow: "Meet Skydive - YouTube",
+                        frontFullscreen: !fsExited, spaceEpoch: fsExited ? 2 : 1,
+                        environment: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: false),
+                        tabs: [.init(index: 1, title: "Meet Skydive - YouTube", active: true)],
+                        controls: [], runningApps: ["Google Chrome"], installedApps: [],
+                        frontPID: 801, frontWindowID: 8010, sceneRevision: fsExited ? 2 : 1
+                    )
+                },
+                readScreen: { _ in [] },
+                execute: { _, _, _ in fsExited = true; return "Ran Exit Full Screen" },
+                confirm: { _, _ in true },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            _ = try await fsLoop.run("Exit fullscreen", server: .m5, runtime: fsRT, useLocalGemma: false)
+            precondition(fsCalls == 1, "Verified single-intent 'Exit fullscreen' must auto-complete in 1 Qwen call (got \(fsCalls))")
+
+            // 2. Negative safety checks: intermediate unaligned click, text-field click, and newly opened
+            //    sheet MUST NOT auto-complete!
+            let beforeSnap = AgentWorldSnapshot(
+                frontApp: "Preview", appProfile: "native", frontWindow: "Doc.pdf",
+                environment: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: false),
+                tabs: [],
+                controls: [
+                    .init(id: "c1", label: "File", role: "AXMenuButton", container: "toolbar", owner: "window", x: 50, y: 30),
+                    .init(id: "c2", label: "Search", role: "AXSearchField", container: "toolbar", owner: "window", x: 200, y: 30),
+                    .init(id: "c3", label: "Export", role: "AXButton", container: "toolbar", owner: "window", x: 300, y: 30)
+                ],
+                runningApps: ["Preview"], installedApps: [],
+                frontPID: 802, frontWindowID: 8020, sceneRevision: 1
+            )
+            let afterControlsChanged = AgentWorldSnapshot(
+                frontApp: "Preview", appProfile: "native", frontWindow: "Doc.pdf",
+                environment: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: false),
+                tabs: [],
+                controls: [.init(id: "c9", label: "Done", role: "AXButton", container: "toolbar", owner: "window", x: 100, y: 30)],
+                runningApps: ["Preview"], installedApps: [],
+                frontPID: 802, frontWindowID: 8020, sceneRevision: 2
+            )
+            let afterSheetOpened = AgentWorldSnapshot(
+                frontApp: "Preview", appProfile: "native", frontWindow: "Export",
+                environment: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: true),
+                tabs: [], controls: [], runningApps: ["Preview"], installedApps: [],
+                frontPID: 802, frontWindowID: 8020, sceneRevision: 2
+            )
+            precondition(!VoiceAgentLoop.shouldAutoCompleteSingleIntent(
+                call: .click(target: "File", doubleClick: false, anchorID: nil, controlID: "c1"),
+                utterance: "Export PDF", before: beforeSnap, after: afterControlsChanged,
+                stepVerified: true, hasPendingChecklist: false, isQuestion: false, actionsCompleted: 1
+            ), "Unaligned intermediate menu button click must NEVER auto-complete")
+            precondition(!VoiceAgentLoop.shouldAutoCompleteSingleIntent(
+                call: .click(target: "Search", doubleClick: false, anchorID: nil, controlID: "c2"),
+                utterance: "Search", before: beforeSnap, after: afterControlsChanged,
+                stepVerified: true, hasPendingChecklist: false, isQuestion: false, actionsCompleted: 1
+            ), "Clicking an AXSearchField must NEVER auto-complete")
+            precondition(!VoiceAgentLoop.shouldAutoCompleteSingleIntent(
+                call: .click(target: "Export", doubleClick: false, anchorID: nil, controlID: "c3"),
+                utterance: "Export", before: beforeSnap, after: afterSheetOpened,
+                stepVerified: true, hasPendingChecklist: false, isQuestion: false, actionsCompleted: 1
+            ), "Action that opened a modal sheet/dialog must NEVER auto-complete")
+        }
+
         print("AgenticLoopChecks: instant layer, guided step-by-step Yes/No mode, imperative-only negation guard (incl. contrastive X-not-Y), rolling 24s audio window, in-player media verification, Installer/ModelManager + slim JeffV4 + SHA-256 + RAM profile, continuous salience-weighted World Model memory, request identity (35B new/continue/retry), question click-block, bare-homepage & multi-clause & residual-goal continuation, 20-step/16-vision iterative video scrub + un-gridded describe Vision + set_slider/drag/click_at + .noText local Vision, browser-aware open_url + press_key count, Jeff v4 hierarchical schema + EmbeddingGemma 2 hybrid semantic shortlist, SecretRedactor pixel masking, configurable URL API + Keychain/payload/fallback checks, focusedContainer verification, resume from verified step, privacy-safe StepRecord history, DeltaSnapshot cleared/coverage/jitter/window diffs, treeFingerprint + outcome-specific verification + Gemma step 5+ full-snapshot compaction + calm-settle + mismatch hooks, offline local Gemma 4 E2B planner fallback + Qwen-outage failover, window transition OCR reset, dynamic read_screen re-observation, Phase 2B balanced-Jeff fast-path (literal/semantic/escalation/confirm), append-only cross-turn KV prefix cache, Workflow-v2 (Qwen race, GoalChecklist, Blocked-State Guard, Artifact Identity, Wait loop, Jeff Sub-Goal Ranker, Active Menu Surface + Split Button + Bound Target Identity + WF5 Surface-Owner/Region + 36-Control Anchor Survival + Save Destination Guard + Cross-Surface Drag), Qwen activity indicator, post-confirmation continuation, parallel Jeff, Whisper hints, Safari active-tab verify, Order History & Delete safety, look_at_screen Vision + anti-hallucination gate, privacy gate, M5->M6B failover, safety gates, and 22-tool JSON loop passed")
     }
 }

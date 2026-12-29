@@ -1514,10 +1514,10 @@ final class VoiceAgentLoop {
     private var plannerCooldownUntil: ContinuousClock.Instant? = nil
     var plannerFailureThreshold: Int = 2
     var plannerCooldownSeconds: Int = 25
-    private static let maxQwenSessionTokens = 12000
-    private static let maxQwenSessionMessages = 32
-    private static let maxLocalForgeSessionTokens = 6500
-    private static let maxLocalForgeSessionMessages = 16
+    private static let maxQwenSessionTokens = 16000
+    private static let maxQwenSessionMessages = 96
+    private static let maxLocalForgeSessionTokens = 8500
+    private static let maxLocalForgeSessionMessages = 48
     /// Enables real macOS `FileManager` verification when a `.fileCreated` subgoal or Save sheet
     /// completes (checks standard user folders or injected `runtime.verifySavedFile`).
     var enableFilesystemArtifactVerification: Bool = {
@@ -2295,7 +2295,10 @@ final class VoiceAgentLoop {
         else if norm.hasPrefix("go to ") { appTail = norm.dropFirst(6) }
         else { appTail = nil }
         if let rawTail = appTail {
-            let candidate = String(rawTail).trimmingCharacters(in: .whitespacesAndNewlines)
+            var candidate = String(rawTail).trimmingCharacters(in: .whitespacesAndNewlines)
+            if candidate.hasPrefix("the ") {
+                candidate = String(candidate.dropFirst(4)).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
             let reserved: Set<String> = ["tab", "tabs", "window", "new tab", "new window", "desktop", "main desktop", "space", "website", "url", "link"]
             if candidate.count >= 2, !reserved.contains(candidate),
                !candidate.contains(" tab"), !candidate.contains(" window"),
@@ -2528,6 +2531,95 @@ final class VoiceAgentLoop {
     5. Completion, structured plans & tasks: set `"done":true` ONLY when this single tool completes the ENTIRE request (never on dialog openers like `cmd+p`/Print/Save or intermediate steps inside an open sheet; NEVER narrate a future action inside `reply` — call the next tool directly!). For multi-step requests, include `"plan":[{"goal":"...","expect":"app_active|window_or_tab_changed|dialog_opened|dialog_closed|file_created|control_changed|screen_inspected","target":"..."}]` (2-6 subgoals) on Step 1; optional `"expect":"app_change"|"window_change"|"space_change"|"dialog_or_change"|"dialog_resolved"` or `{"kind":"title_contains"|"control_visible"|"focus_in_region","target":"..."}`. For `Open tasks:`, set `"task_relation":"continue"|"retry","task_id":"tN"` only when continuing/retrying that task (omit for new commands; never reuse old `control_id`/tab indexes from prior turns). For video frame searches, iteratively seek + `look_at_screen(mode:"describe")` across timestamps before replying. Never invent `file://`/`javascript:` URLs. Start your reply immediately with `{` — zero prose before or after the JSON object.
     """
 
+    /// Structural single-intent completion check (zero hardcoded verb/phrase lists):
+    /// drops the redundant Step-2 "am I done?" Qwen round-trip (saving 1-5 s) when a single-goal
+    /// command is tightly covered by the executed action + target (<= 1 uncovered content token,
+    /// so requests with extra payload like "in YouTube search bar type Nvidia" NEVER stop early),
+    /// leaves no modal dialog/menu open, and its specific expected outcome is concretely verified.
+    static func shouldAutoCompleteSingleIntent(
+        call: AgentToolCall,
+        utterance: String,
+        before: AgentWorldSnapshot,
+        after: AgentWorldSnapshot,
+        stepVerified: Bool,
+        hasPendingChecklist: Bool,
+        isQuestion: Bool,
+        actionsCompleted: Int
+    ) -> Bool {
+        guard stepVerified,
+              !hasPendingChecklist,
+              !isQuestion,
+              !hasCompoundSequencing(utterance),
+              substantiveClauseCount(in: utterance) <= 1,
+              !isEarlyStepForCompoundGoal(call: call, utterance: utterance, actionsCompleted: actionsCompleted),
+              !after.environment.hasSheetOrDialog,
+              after.environment.hasOpenMenu != true else {
+            return false
+        }
+        let rawTokens = VoiceEndpoint.words(utterance).split(separator: " ").map(String.init)
+        let contentTokens = rawTokens.filter { $0.count >= 3 && $0 != "the" && $0 != "this" && $0 != "that" }
+        func uncoveredCount(coveredBy phrases: [String]) -> Int {
+            let normJoined = phrases.map { VoiceEndpoint.words($0) }.joined(separator: " ")
+            let compactJoined = normJoined.replacingOccurrences(of: " ", with: "")
+            let coveredWords = Set(normJoined.split(separator: " ").map(String.init))
+            return contentTokens.filter { tok in
+                if coveredWords.contains(tok) { return false }
+                if tok.count >= 4 && compactJoined.contains(tok) { return false }
+                if coveredWords.contains(where: { $0.count >= 4 && tok.contains($0) }) { return false }
+                return true
+            }.count
+        }
+        switch call {
+        case .openApp(let name):
+            guard hasLexicalOverlap(query: utterance, label: name),
+                  uncoveredCount(coveredBy: [name]) <= 1 else { return false }
+            let targetNorm = VoiceEndpoint.words(name)
+            let afterNorm = VoiceEndpoint.words(after.frontApp)
+            return afterNorm == targetNorm || afterNorm.contains(targetNorm) || targetNorm.contains(afterNorm)
+        case .switchSpace(let dir):
+            guard before.spaceEpoch > 0, rawTokens.count <= 6 else { return false }
+            let spaceChanged = after.spaceEpoch != before.spaceEpoch || after.frontFullscreen != before.frontFullscreen
+            return spaceChanged && (rawTokens.count <= 4 || uncoveredCount(coveredBy: [dir, "space", "desktop", "normal", "main", "left", "right"]) <= 1)
+        case .closeWindow, .closeTab, .quitApp:
+            guard rawTokens.count <= 5 else { return false }
+            return after.frontWindowID != before.frontWindowID
+                || after.frontPID != before.frontPID
+                || after.frontApp != before.frontApp
+                || after.tabs.count < before.tabs.count
+                || after.windows.count < before.windows.count
+        case .pressMenu(let path):
+            guard !before.environment.hasSheetOrDialog,
+                  let leaf = path.last,
+                  hasLexicalOverlap(query: utterance, label: leaf),
+                  uncoveredCount(coveredBy: [leaf, before.frontApp, before.frontWindow]) <= 1 else { return false }
+            return verifyOutcome(call: call, expect: .dialogOrChange, before: before, after: after, stepDone: true).verified
+        case .click(let target, _, let anchorID, let controlID):
+            guard !before.environment.hasSheetOrDialog else { return false }
+            let resolvedLabel: String
+            if let cid = controlID, let ctrl = before.controls.first(where: { $0.id == cid }) {
+                let nonTerminalRoles: Set<String> = [
+                    "AXTextField", "AXTextArea", "AXSearchField", "AXComboBox",
+                    "AXPopUpButton", "AXMenuButton", "AXDisclosureTriangle"
+                ]
+                if nonTerminalRoles.contains(ctrl.role) || ctrl.actions?.contains("show_menu") == true {
+                    return false
+                }
+                resolvedLabel = ctrl.label
+            } else if let aid = anchorID, let anchor = (before.screenText ?? []).first(where: { $0.id == aid }) {
+                resolvedLabel = anchor.text
+            } else {
+                resolvedLabel = target
+            }
+            let aligned = hasLexicalOverlap(query: utterance, label: resolvedLabel)
+                || hasLexicalOverlap(query: utterance, label: target)
+            guard aligned,
+                  uncoveredCount(coveredBy: [resolvedLabel, target, before.frontApp, before.frontWindow]) <= 1 else { return false }
+            return verifyOutcome(call: call, expect: .dialogOrChange, before: before, after: after, stepDone: true).verified
+        default:
+            return false
+        }
+    }
+
     /// Checks whether the goal-tied expected outcome (or an unexpected modal sheet/dialog)
     /// occurred after executing a tool call against the hierarchical world model.
     static func verifyOutcome(
@@ -2604,6 +2696,8 @@ final class VoiceAgentLoop {
             let surfaceChanged = after.frontPID != before.frontPID
                 || after.frontWindowID != before.frontWindowID
                 || after.frontWindow != before.frontWindow
+                || after.frontFullscreen != before.frontFullscreen
+                || after.spaceEpoch != before.spaceEpoch
                 || after.environment.hasSheetOrDialog != before.environment.hasSheetOrDialog
                 || beforeActiveTab != afterActiveTab
             if surfaceChanged {
@@ -5135,7 +5229,7 @@ final class VoiceAgentLoop {
                 let shouldVerify: Bool = {
                     if expect.kind != .none { return true }
                     switch call {
-                    case .click(_, true, _, _), .openApp, .switchSpace: return true
+                    case .click(_, true, _, _), .openApp, .switchSpace, .closeWindow, .closeTab, .quitApp: return true
                     case .click, .pressKey, .pressMenu:
                         return stepDone || snapshot.environment.hasSheetOrDialog || hasMultiStepChecklist || enableBlockedStateGuard
                     case .typeText(_, let submit, _):
@@ -5498,6 +5592,22 @@ final class VoiceAgentLoop {
                                     CCTrace.event("agent.checklist_complete", ["step": step, "items": updated.checklist.count])
                                     stepDone = true
                                 }
+                            }
+                        }
+                        if !stepDone {
+                            let hasPending = hasUnverifiedRequiredGoals(taskID: currentTaskID)
+                            if Self.shouldAutoCompleteSingleIntent(
+                                call: call,
+                                utterance: text,
+                                before: snapshot,
+                                after: after,
+                                stepVerified: stepVerified,
+                                hasPendingChecklist: hasPending,
+                                isQuestion: VoiceCommand.isQuestion(text),
+                                actionsCompleted: actionsCompleted
+                            ) {
+                                CCTrace.event("agent.single_intent_complete", ["step": step])
+                                stepDone = true
                             }
                         }
                     }
