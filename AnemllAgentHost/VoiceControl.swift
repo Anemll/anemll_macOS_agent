@@ -1197,6 +1197,16 @@ final class VoiceControl: ObservableObject {
         pushToTalkBackground = wasHidden
         pushToTalkReleasedEarly = false
         begin(pushToTalk: true, background: wasHidden)
+        if useAgenticLoop, qwenTest, let runtime = agentToolRuntime {
+            let server = qwenServer
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(180))
+                guard let self, self.pushToTalkHolding, self.qwenTest, self.qwenServer == server else { return }
+                let snap = await runtime().observe("")
+                guard self.pushToTalkHolding, self.qwenServer == server else { return }
+                self.agentLoop.prewarmSnapshotForPTT(snapshot: snap, server: server)
+            }
+        }
     }
 
     /// Push-to-Command key released: stops the mic immediately, transcribes the held clip

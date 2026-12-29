@@ -498,16 +498,26 @@ struct DesktopDirectory: Sendable {
             }
         }
 
+        func matchMenuItem(_ items: [AXUIElement], title: String) -> AXUIElement? {
+            if let exact = items.first(where: { axString($0, kAXTitleAttribute) == title }) {
+                return exact
+            }
+            return items.first(where: {
+                guard let candidate = axString($0, kAXTitleAttribute) else { return false }
+                return candidate.localizedCaseInsensitiveCompare(title) == .orderedSame
+            })
+        }
+
         // Skip index 0 (Apple menu).
-        let topItems = axChildren(bar)
-        guard let topItem = topItems.dropFirst().first(where: { axString($0, kAXTitleAttribute) == topTitle }),
+        let topItems = Array(axChildren(bar).dropFirst())
+        guard let topItem = matchMenuItem(topItems, title: topTitle),
               var currentMenu = axChildren(topItem).first else {
             throw VoiceFailure("Menu “\(topTitle)” is no longer available.")
         }
         var target: AXUIElement?
         for (idx, step) in path.dropFirst().enumerated() {
             let isLast = idx == path.count - 2
-            guard let match = axChildren(currentMenu).first(where: { axString($0, kAXTitleAttribute) == step }) else {
+            guard let match = matchMenuItem(axChildren(currentMenu), title: step) else {
                 throw VoiceFailure("Menu item “\(candidate.displayPath)” is no longer available.")
             }
             if isLast {

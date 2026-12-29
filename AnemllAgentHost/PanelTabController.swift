@@ -3196,7 +3196,7 @@ final class PanelTabController {
             }
             return "Copied to clipboard."
 
-        case .wait, .readScreen, .readDesktop, .lookAtScreen, .askUser, .reply, .ignore:
+        case .wait, .readScreen, .readDesktop, .lookAtScreen, .scanFrames, .askUser, .reply, .ignore:
             return ""
         }
     }

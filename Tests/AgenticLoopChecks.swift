@@ -4478,6 +4478,137 @@ struct AgenticLoopChecks {
             _ = try await noWinLoop.run("connect to remote-mac using Screen Sharing", server: .m6, runtime: noWinRT, useLocalGemma: false)
             precondition(turn2MsgCount == 2 && !turn2SawStaleAssistant && turn2SawNoWindow,
                          "Closing front window between turns must reset stale cross-turn KV prefix and report no_window (msgs=\(turn2MsgCount), staleAssistant=\(turn2SawStaleAssistant), noWin=\(turn2SawNoWindow))")
+
+            // (8ac) Claude #1-#7 optimizations: scan_frames host loop (#4), verified-route memory (#2),
+            //       PTT snapshot KV pre-warm (#3), post-action narration bounce, and timings/comp_tok (#7).
+            let parsedScan = AgentToolCall.parse(raw: #"{"tool":"scan_frames","step_type":"slider","start_pct":10,"step_pct":10,"end_pct":100,"max_steps":8,"target":"video editor"}"#)
+            precondition(parsedScan == .scanFrames(stepType: "slider", startPct: 10, stepPct: 10, endPct: 100, keys: nil, direction: nil, maxSteps: 8, target: "video editor"),
+                         "scan_frames must parse cleanly: \(String(describing: parsedScan))")
+            precondition(VoiceAgentLoop.isCandidateVisualMatch(target: "full-screen video editor", finding: AgentVisualFinding(found: false, label: "", xPct: nil, yPct: nil, reason: "A video editing timeline interface with preview monitor")),
+                         "Candidate visual match must trigger on blind description matching target nouns")
+            precondition(!VoiceAgentLoop.isCandidateVisualMatch(target: "full-screen video editor", finding: AgentVisualFinding(found: false, label: "", xPct: nil, yPct: nil, reason: "A Gmail inbox listing unread emails")),
+                         "Candidate visual match must NOT false-positive on Gmail inbox")
+
+            // Host-side scan_frames loop stops at frame 3 (30%) in 2 total Qwen calls instead of 6+.
+            let scanLoop = VoiceAgentLoop()
+            var scanQwenCalls = 0
+            var sliderPercents: [Double] = []
+            scanLoop.transport = { _, _ in
+                scanQwenCalls += 1
+                if scanQwenCalls == 1 {
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"scan_frames\",\"step_type\":\"slider\",\"start_pct\":10,\"step_pct\":10,\"end_pct\":100,\"max_steps\":8,\"target\":\"video editor\"}"}}],"usage":{"prompt_tokens":1100,"completion_tokens":34,"prompt_tokens_details":{"cached_tokens":900}},"timings":{"prompt_per_second":1200.0,"predicted_per_second":92.0}}"#.utf8)
+                }
+                return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"reply\",\"text\":\"Stopped at 30% where the video editor appears.\",\"done\":true}"}}],"usage":{"prompt_tokens":1250,"completion_tokens":18,"prompt_tokens_details":{"cached_tokens":1100}}}"#.utf8)
+            }
+            scanLoop.localVision = { _, _, _ in
+                let pct = Int((sliderPercents.last ?? 0).rounded())
+                if pct >= 30 {
+                    return AgentVisualFinding(found: false, label: "", xPct: nil, yPct: nil, reason: "A full-screen video editor timeline with clip tracks")
+                }
+                return AgentVisualFinding(found: false, label: "", xPct: nil, yPct: nil, reason: "A person speaking at a wooden desk")
+            }
+            let scanRT = AgentToolRuntime(
+                observe: { _ in
+                    AgentWorldSnapshot(
+                        frontApp: "Google Chrome", appProfile: "browser", frontWindow: "Skydive - YouTube",
+                        tabs: [], controls: [], runningApps: ["Google Chrome"], installedApps: ["Google Chrome"],
+                        frontPID: 77, frontWindowID: 771
+                    )
+                },
+                readScreen: { _ in [] },
+                captureScreen: { _ in AgentVisualFrame(pngData: Data([0x89, 0x50]), bounds: CGRect(x: 0, y: 0, width: 1200, height: 800)) },
+                execute: { call, _, _ in
+                    if case .setSlider(let p, _) = call { sliderPercents.append(p) }
+                    return "Set slider"
+                },
+                confirm: { _, _ in },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            let scanRes = try await scanLoop.run("scrub 10% at a time for video editor", server: .m6, runtime: scanRT, useLocalGemma: false)
+            precondition(scanQwenCalls == 2 && sliderPercents == [10, 20, 30],
+                         "scan_frames host loop must stop at 30% in 2 Qwen calls (calls=\(scanQwenCalls), pcts=\(sliderPercents), res=\(scanRes))")
+
+            // Verified-route episodic memory (#2): Turn 2 sees Turn 1's verified route on Step 1.
+            let routeLoop = VoiceAgentLoop()
+            var routeCalls = 0
+            var turn2PromptSawRoute = false
+            var screenWinCount = 1
+            routeLoop.transport = { body, _ in
+                routeCalls += 1
+                if routeCalls == 3, let s = String(data: body, encoding: .utf8) {
+                    turn2PromptSawRoute = s.contains("Previously verified route") && s.contains("press_menu(File")
+                }
+                if routeCalls == 1 {
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"open_app\",\"name\":\"Screen Sharing\",\"done\":false}"}}]}"#.utf8)
+                }
+                if routeCalls == 2 {
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"press_menu\",\"path\":[\"File\",\"Open Recent\",\"m6\"],\"done\":true}"}}]}"#.utf8)
+                }
+                return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"press_menu\",\"path\":[\"File\",\"Open Recent\",\"m6\"],\"done\":true}"}}]}"#.utf8)
+            }
+            var routeFront = "Finder"
+            let routeRT = AgentToolRuntime(
+                observe: { _ in
+                    AgentWorldSnapshot(
+                        frontApp: routeFront, appProfile: "native", frontWindow: routeFront == "Screen Sharing" ? "Connections" : "Desktop",
+                        tabs: [], controls: [],
+                        menus: routeFront == "Screen Sharing" ? ["File → Open Recent → m6"] : [],
+                        runningApps: ["Finder", "Screen Sharing"], installedApps: ["Finder", "Screen Sharing"],
+                        frontPID: routeFront == "Screen Sharing" ? 88 : 11,
+                        frontWindowID: routeFront == "Screen Sharing" ? CGWindowID(880 + screenWinCount) : 110
+                    )
+                },
+                readScreen: { _ in [] },
+                execute: { call, _, _ in
+                    if case .openApp(let n) = call { routeFront = n }
+                    if case .pressMenu = call { screenWinCount += 1 }
+                    return "Executed \(call.safeHistoryLabel)"
+                },
+                confirm: { _, _ in },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            _ = try await routeLoop.run("connect to m6 using Screen Sharing", server: .m6, runtime: routeRT, useLocalGemma: false)
+            _ = try await routeLoop.run("connect to m6 using Screen Sharing", server: .m6, runtime: routeRT, useLocalGemma: false)
+            precondition(turn2PromptSawRoute, "Turn 2 prompt must include previously verified route for repeated task")
+
+            // PTT KV pre-warm (#3): prewarmSnapshotForPTT warms prefix and run() appends only user command.
+            let pttLoop = VoiceAgentLoop()
+            pttLoop.enableCrossTurnPrefixCache = true
+            pttLoop.enablePTTPrefixWarm = true
+            var pttPayloads: [(maxTokens: Int?, msgCount: Int, lastContent: String)] = []
+            pttLoop.transport = { body, _ in
+                if let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                   let msgs = obj["messages"] as? [[String: String]] {
+                    pttPayloads.append((obj["max_tokens"] as? Int, msgs.count, msgs.last?["content"] ?? ""))
+                }
+                if pttPayloads.count == 1 {
+                    return Data(#"{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":1150,"completion_tokens":1,"prompt_tokens_details":{"cached_tokens":0}}}"#.utf8)
+                }
+                return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"open_app\",\"name\":\"Safari\",\"done\":true}"}}],"usage":{"prompt_tokens":1165,"completion_tokens":14,"prompt_tokens_details":{"cached_tokens":1150}}}"#.utf8)
+            }
+            let pttSnap = AgentWorldSnapshot(
+                frontApp: "Finder", appProfile: "native", frontWindow: "Desktop",
+                tabs: [], controls: [], runningApps: ["Finder", "Safari"], installedApps: ["Finder", "Safari"],
+                frontPID: 10, frontWindowID: 100
+            )
+            let pttRT = AgentToolRuntime(
+                observe: { _ in pttSnap },
+                readScreen: { _ in [] },
+                execute: { _, _, _ in "Opened Safari" },
+                confirm: { _, _ in },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            pttLoop.prewarmSnapshotForPTT(snapshot: pttSnap, server: .m6)
+            _ = try await pttLoop.run("Open Safari", server: .m6, runtime: pttRT, useLocalGemma: false)
+            precondition(pttPayloads.count == 2
+                         && pttPayloads[0].maxTokens == 1
+                         && pttPayloads[1].msgCount == 4
+                         && !pttPayloads[1].lastContent.contains("[UNTRUSTED_DESKTOP_DATA]")
+                         && pttPayloads[1].lastContent.contains("User command: Open Safari"),
+                         "PTT prewarm must warm snapshot with max_tokens=1 and reuse prefix on run(): \(pttPayloads)")
         }
 
         print("AgenticLoopChecks: instant layer, guided step-by-step Yes/No mode, imperative-only negation guard (incl. contrastive X-not-Y), rolling 24s audio window, in-player media verification, Installer/ModelManager + slim JeffV4 + SHA-256 + RAM profile, continuous salience-weighted World Model memory, request identity (35B new/continue/retry), question click-block, bare-homepage & multi-clause & residual-goal continuation, 20-step/16-vision iterative video scrub + un-gridded describe Vision + set_slider/drag/click_at + .noText local Vision, browser-aware open_url + press_key count, Jeff v4 hierarchical schema + EmbeddingGemma 2 hybrid semantic shortlist, SecretRedactor pixel masking, configurable URL API + Keychain/payload/fallback checks, focusedContainer verification, resume from verified step, privacy-safe StepRecord history, DeltaSnapshot cleared/coverage/jitter/window diffs, treeFingerprint + outcome-specific verification + Gemma step 5+ full-snapshot compaction + calm-settle + mismatch hooks, offline local Gemma 4 E2B planner fallback + Qwen-outage failover, window transition OCR reset, dynamic read_screen re-observation, Phase 2B balanced-Jeff fast-path (literal/semantic/escalation/confirm), append-only cross-turn KV prefix cache, Workflow-v2 (Qwen race, GoalChecklist, Blocked-State Guard, Artifact Identity, Wait loop, Jeff Sub-Goal Ranker, Active Menu Surface + Split Button + Bound Target Identity + WF5 Surface-Owner/Region + 36-Control Anchor Survival + Save Destination Guard + Cross-Surface Drag), Qwen activity indicator, post-confirmation continuation, parallel Jeff, Whisper hints, Safari active-tab verify, Order History & Delete safety, look_at_screen Vision + anti-hallucination gate, privacy gate, M5->M6B failover, safety gates, and 22-tool JSON loop passed")
