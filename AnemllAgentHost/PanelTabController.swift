@@ -2086,7 +2086,11 @@ final class PanelTabController {
                 CCTrace.event("agent.vision", ["captured": 0, "blocked_pw_mgr": 1])
                 return nil
             }
-            let (rawRegionImage, regionBounds) = CaptureImage.cropRegion(exposedImage, bounds: target.area, region: region)
+            let isInlinePlannerCapture = (region == "inline" || region.hasPrefix("inline:"))
+            let cropSpec = region.hasPrefix("inline:")
+                ? String(region.dropFirst("inline:".count))
+                : (region == "inline" ? "full" : region)
+            let (rawRegionImage, regionBounds) = CaptureImage.cropRegion(exposedImage, bounds: target.area, region: cropSpec)
             // Local on-device password & secret pixel redaction BEFORE scaling, gridding,
             // JPEG encoding, or sending pixels to any Vision model (local, LAN, or external API):
             // 1) Any visible password-manager / authenticator windows intersecting the crop;
@@ -2114,18 +2118,28 @@ final class PanelTabController {
                 return nil
             }
             let redactedCount = sensitiveRects.count
-            let scaled = CaptureImage(regionImage, maxDimension: 896, mode: .scale)
-            let cleanJPEG = try? CaptureImage.jpegData(scaled.image, quality: 0.76)
-            let gridded = CaptureImage.annotatedWithGrid(scaled.image) ?? scaled.image
-            let jpeg = try CaptureImage.jpegData(gridded, quality: 0.78)
+            let targetMaxDim = isInlinePlannerCapture ? 640 : 896
+            let targetQuality: CGFloat = isInlinePlannerCapture ? 0.72 : 0.76
+            let scaled = CaptureImage(regionImage, maxDimension: targetMaxDim, mode: .scale)
+            let cleanJPEG = try? CaptureImage.jpegData(scaled.image, quality: targetQuality)
+            let jpeg: Data
+            let outImage: CGImage
+            if isInlinePlannerCapture, let cleanJPEG {
+                jpeg = cleanJPEG
+                outImage = scaled.image
+            } else {
+                let gridded = CaptureImage.annotatedWithGrid(scaled.image) ?? scaled.image
+                jpeg = try CaptureImage.jpegData(gridded, quality: 0.78)
+                outImage = gridded
+            }
 
             let verifier = Self.makeVisualPointVerifier(cleanCrop: regionImage, regionBounds: regionBounds)
 
             return AgentVisualFrame(
                 jpegData: jpeg,
                 cleanJpegData: cleanJPEG,
-                width: gridded.width,
-                height: gridded.height,
+                width: outImage.width,
+                height: outImage.height,
                 bounds: regionBounds,
                 windowID: win.id,
                 pid: win.pid,
@@ -2692,7 +2706,8 @@ final class PanelTabController {
                     if let win = self.world.model.frontWindow, win.pid == pid {
                         self.world.invalidateWindow(pid: pid, windowID: win.id)
                     }
-                    return "\(doubleClick ? "Double-clicked" : "Clicked") “\(hit.text)” in \(appName)."
+                    let clickLabel = (hit.text.count <= 24 && hit.text.split(separator: " ").count <= 3) ? "“\(hit.text)”" : "#\(anchorID)"
+                    return "\(doubleClick ? "Double-clicked" : "Clicked") \(clickLabel) in \(appName)."
                 }
                 // 1. Try fresh visible AX control press/locate first.
                 if let focus = try? AgentPointer.focusedIdentity(pid: pid) {
@@ -2764,7 +2779,8 @@ final class PanelTabController {
                 if let win = self.world.model.frontWindow, win.pid == pid {
                     self.world.invalidateWindow(pid: pid, windowID: win.id)
                 }
-                return "\(doubleClick ? "Double-clicked" : "Clicked") “\(hit.text)” in \(appName)."
+                let clickLabel = (hit.text.count <= 24 && hit.text.split(separator: " ").count <= 3) ? "“\(hit.text)”" : "#\(hit.id)"
+                return "\(doubleClick ? "Double-clicked" : "Clicked") \(clickLabel) in \(appName)."
             }
 
         case .clickAt(let xPct, let yPct, let doubleClick):
@@ -2827,7 +2843,7 @@ final class PanelTabController {
                     }
                     let endX = hit.x2.map { min(win.bounds.maxX - 2, CGFloat($0 + 4)) } ?? CGFloat(hit.x)
                     pt = CGPoint(x: endX, y: CGFloat(hit.y))
-                    label = "“\(hit.text)”"
+                    label = "#\(aid)"
                 } else if let xp = xPct, let yp = yPct {
                     pt = CGPoint(
                         x: win.bounds.minX + (xp / 100.0) * win.bounds.width,
@@ -3044,12 +3060,16 @@ final class PanelTabController {
                             }
                         }
                     }
+                    let rangeLabel: String = {
+                        if let fa = fromAnchorID, let ta = toAnchorID { return "#\(fa) → #\(ta)" }
+                        return "selected text"
+                    }()
                     if afterDragPB != beforeDragPB {
                         let chars = NSPasteboard.general.string(forType: .string)?.count ?? 0
                         CCTrace.event("agent.clipboard_drag", ["changed": 1, "chars": chars, "shift": usedBlockBypass ? 1 : 0, "block": usedBlockBypass ? 1 : 0])
-                        return "Drag-selected from “\(src.label)” to “\(dst.label)” in \(appName) (clipboard copied: \(chars) chars)."
+                        return "Drag-selected \(rangeLabel) in \(appName) (clipboard copied: \(chars) chars)."
                     }
-                    return "Drag-selected from “\(src.label)” to “\(dst.label)” in \(appName)."
+                    return "Drag-selected \(rangeLabel) in \(appName)."
                 }
                 return "Dragged “\(src.label)” to “\(dst.label)”."
             }

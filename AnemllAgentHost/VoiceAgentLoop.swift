@@ -3134,6 +3134,93 @@ final class VoiceAgentLoop {
         return words.count >= 4
     }
 
+    /// Parses compact window-relative `box` string (`"x1-x2%,y%"`) into `(x1Pct, x2Pct, yPct)`.
+    static func parseOCRBox(_ box: String?) -> (x1: Int, x2: Int, y: Int)? {
+        guard let box, let comma = box.firstIndex(of: ",") else { return nil }
+        let xPart = box[..<comma].replacingOccurrences(of: "%", with: "")
+        let yPart = box[box.index(after: comma)...].replacingOccurrences(of: "%", with: "")
+        let xs = xPart.split(separator: "-")
+        guard xs.count == 2,
+              let x1 = Int(xs[0]), let x2 = Int(xs[1]), let y = Int(yPart) else { return nil }
+        return (x1, x2, y)
+    }
+
+    /// True on Step 1 of a multi-clause command when OCR already exposes a left-sidebar navigation
+    /// item matching a word from the first clause — so Step 1 can click the sidebar using compact
+    /// `screen_text` alone and defer the inline screenshot until the target pane is actually open!
+    static func canSkipStep1ScreenshotForSidebarSwitch(utterance: String, ocr: [AgentWorldSnapshot.OCRItem]) -> Bool {
+        guard substantiveClauseCount(in: utterance) >= 2, !ocr.isEmpty else { return false }
+        let firstClause = utterance
+            .replacingOccurrences(of: ";", with: ",")
+            .replacingOccurrences(of: " then ", with: ",", options: .caseInsensitive)
+            .split(separator: ",", maxSplits: 1)
+            .first.map(String.init) ?? utterance
+        let stopWords: Set<String> = [
+            "the", "and", "for", "with", "from", "into", "then", "press", "click",
+            "switch", "open", "select", "drag", "copy", "paste", "last", "first",
+            "message", "without", "pressing", "return", "enter", "command", "tab", "pane", "window"
+        ]
+        let clauseWords = VoiceEndpoint.words(firstClause)
+            .split(separator: " ")
+            .map(String.init)
+            .filter { $0.count >= 3 && !stopWords.contains($0) }
+        guard !clauseWords.isEmpty else { return false }
+        let sidebarItems = ocr.filter { item in
+            if let b = parseOCRBox(item.box) { return b.x1 <= 20 && b.y >= 10 }
+            return item.pos?.contains("left") == true
+        }
+        guard sidebarItems.count >= 3 else { return false }
+        return sidebarItems.contains { item in
+            let itemWords = Set(VoiceEndpoint.words(item.text).split(separator: " ").map(String.init))
+            return clauseWords.contains { w in
+                itemWords.contains(w) || item.text.localizedCaseInsensitiveContains(w)
+            }
+        }
+    }
+
+    /// Generic check whether a `click_noop` target is already active in `frontWindow` OR
+    /// in live canvas OCR (top header `y <= 12%` or active bullet `●`/`•` on/directly above the clicked sidebar row).
+    static func isAlreadyActiveInOCR(
+        clickedTarget: String,
+        clickedAnchorID: Int?,
+        frontWindow: String,
+        ocr: [AgentWorldSnapshot.OCRItem]
+    ) -> Bool {
+        let tNorm = VoiceEndpoint.words(clickedTarget)
+        if !tNorm.isEmpty {
+            let wNorm = VoiceEndpoint.words(frontWindow)
+            if wNorm.contains(tNorm) || frontWindow.localizedCaseInsensitiveContains(clickedTarget) {
+                return true
+            }
+            for item in ocr {
+                if let b = parseOCRBox(item.box), b.y <= 12 {
+                    let hNorm = VoiceEndpoint.words(item.text)
+                    if hNorm.contains(tNorm) || item.text.localizedCaseInsensitiveContains(clickedTarget) {
+                        return true
+                    }
+                }
+            }
+        }
+        let clickedItem: AgentWorldSnapshot.OCRItem? = clickedAnchorID.flatMap { aid in
+            ocr.first(where: { $0.id == aid })
+        } ?? (!tNorm.isEmpty ? ocr.first(where: { VoiceEndpoint.words($0.text) == tNorm }) : nil)
+        if let hit = clickedItem {
+            let trimmed = hit.text.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("●") || trimmed.hasPrefix("•") { return true }
+            if let hb = parseOCRBox(hit.box), hb.x1 <= 20 {
+                // Check immediate parent group row 0..4% above this sidebar child item.
+                let hasActiveParent = ocr.contains { peer in
+                    guard peer.id != hit.id, let pb = parseOCRBox(peer.box),
+                          pb.x1 <= 20, pb.y <= hb.y, (hb.y - pb.y) <= 4 else { return false }
+                    let pt = peer.text.trimmingCharacters(in: .whitespaces)
+                    return pt.hasPrefix("●") || pt.hasPrefix("•")
+                }
+                if hasActiveParent { return true }
+            }
+        }
+        return false
+    }
+
     /// Counts substantive action clauses (each >= 2 meaningful words) separated by
     /// punctuation or sequencing conjunctions (",", ";", "and", "then", "after").
     /// Purely structural (zero app/site hardcoding): e.g. "No, open Rex instead" -> 1 clause;
@@ -4547,23 +4634,45 @@ final class VoiceAgentLoop {
                 && snapshot.frontWindowID != nil
                 && !VoiceCommand.isQuestion(text)
             if shouldAutoAttachInlineVision {
-                lastAutoVisionSurfaceKey = autoVisionSurfaceKey
                 let needsOCR = lastOCR.isEmpty
-                async let capturedFrameTask = runtime.captureScreen("full")
-                async let ocrTask: [AgentWorldSnapshot.OCRItem]? = needsOCR ? runtime.readScreen(ocrQueryContext) : nil
-                let (frame, freshOCR) = await (capturedFrameTask, ocrTask)
-                if let freshOCR, !freshOCR.isEmpty {
-                    lastOCR = freshOCR
-                    lastStepProducedOCR = true
-                    lastOCRSignature = ocrSignature(freshOCR)
-                    didReadScreen = true
-                    ocrReadsOnSurface = max(ocrReadsOnSurface, 1)
+                var skippedStep1ForSidebar = false
+                if step == 1 && Self.substantiveClauseCount(in: text) >= 2 {
+                    if needsOCR {
+                        let freshOCR = await runtime.readScreen(ocrQueryContext)
+                        if !freshOCR.isEmpty {
+                            lastOCR = freshOCR
+                            lastStepProducedOCR = true
+                            lastOCRSignature = ocrSignature(freshOCR)
+                            didReadScreen = true
+                            ocrReadsOnSurface = max(ocrReadsOnSurface, 1)
+                        }
+                    }
+                    if Self.canSkipStep1ScreenshotForSidebarSwitch(utterance: text, ocr: lastOCR) {
+                        skippedStep1ForSidebar = true
+                        // Leave lastAutoVisionSurfaceKey nil so Step 2 attaches the compact 640px
+                        // screenshot of the newly switched target pane!
+                        CCTrace.event("agent.inline_vision_skipped", ["step": step, "ocr": lastOCR.count, "reason": 1])
+                    }
                 }
-                if let frame {
-                    let jpeg = frame.cleanJpegData ?? frame.jpegData
-                    pendingInlineImageBase64 = jpeg.base64EncodedString()
-                    pendingInlineImageHint = "Attached live screenshot of the front window paired with numbered screen_text lines (each with window-relative box \"x1-x2%,y%\"). Match visual layout to exact anchor_id numbers. In grouped sidebars/lists where a group header has child items underneath it, click the specific child item label (not a repeated group header). When selecting a message/section, scan UPWARD from the bottom of the last reply all the way to the user prompt / turn boundary (e.g. '>' or '❯' or sender marker) that started that turn — include EVERY paragraph, heading, and numbered/bulleted list below that user prompt (NOT just the final paragraph!), ending on the last body line above any status/timing/recap footer. Only scroll up if the message start is cut off above the top edge; do NOT scroll down if the input prompt/bottom is already visible."
-                    CCTrace.event("agent.inline_vision", ["step": step, "bytes": jpeg.count, "reason": 1, "ocr": lastOCR.count])
+                if !skippedStep1ForSidebar {
+                    lastAutoVisionSurfaceKey = autoVisionSurfaceKey
+                    let stillNeedsOCR = lastOCR.isEmpty
+                    async let capturedFrameTask = runtime.captureScreen("inline")
+                    async let ocrTask: [AgentWorldSnapshot.OCRItem]? = stillNeedsOCR ? runtime.readScreen(ocrQueryContext) : nil
+                    let (frame, freshOCR) = await (capturedFrameTask, ocrTask)
+                    if let freshOCR, !freshOCR.isEmpty {
+                        lastOCR = freshOCR
+                        lastStepProducedOCR = true
+                        lastOCRSignature = ocrSignature(freshOCR)
+                        didReadScreen = true
+                        ocrReadsOnSurface = max(ocrReadsOnSurface, 1)
+                    }
+                    if let frame {
+                        let jpeg = frame.cleanJpegData ?? frame.jpegData
+                        pendingInlineImageBase64 = jpeg.base64EncodedString()
+                        pendingInlineImageHint = "Attached live screenshot of the front window paired with numbered screen_text lines (each with window-relative box \"x1-x2%,y%\"). Match visual layout to exact anchor_id numbers. In grouped sidebars/lists where a group header has child items underneath it, click the specific child item label (not a repeated group header). When selecting a message/section, scan UPWARD from the bottom of the last reply all the way to the user prompt / turn boundary (e.g. '>' or '❯' or sender marker) that started that turn — include EVERY paragraph, heading, and numbered/bulleted list below that user prompt (NOT just the final paragraph!), ending on the last body line above any status/timing/recap footer. Only scroll up if the message start is cut off above the top edge; do NOT scroll down if the input prompt/bottom is already visible."
+                        CCTrace.event("agent.inline_vision", ["step": step, "bytes": jpeg.count, "reason": 1, "ocr": lastOCR.count])
+                    }
                 }
             }
             lastStepProducedOCR = false
@@ -5470,7 +5579,7 @@ final class VoiceAgentLoop {
                     runtime.onProgress(effectiveScope == "desktop" ? "Looking at desktop…" : "Looking at screen…")
                     let captured: AgentVisualFrame? = effectiveScope == "desktop"
                         ? await runtime.captureDesktopScreen?(region)
-                        : await runtime.captureScreen(region)
+                        : await runtime.captureScreen("inline:\(region)")
                     if let frame = captured {
                         if effectiveScope == "desktop" && lastDesktopOCR.isEmpty {
                             let deskOCR = await runtime.readDesktopScreen?(ocrQueryContext) ?? []
@@ -6252,21 +6361,29 @@ final class VoiceAgentLoop {
                                     CCTrace.event("agent.scroll_noop", ["step": step])
                                 } else {
                                     var alreadyActiveTarget = false
-                                    if case .click(let clickedTarget, _, _, _) = call {
-                                        let tNorm = VoiceEndpoint.words(clickedTarget)
-                                        let wNorm = VoiceEndpoint.words(snapshot.frontWindow)
-                                        if !tNorm.isEmpty && (wNorm.contains(tNorm) || snapshot.frontWindow.localizedCaseInsensitiveContains(clickedTarget)) {
-                                            alreadyActiveTarget = true
+                                    if case .click(let clickedTarget, _, let clickedAnchorID, _) = call {
+                                        alreadyActiveTarget = Self.isAlreadyActiveInOCR(
+                                            clickedTarget: clickedTarget,
+                                            clickedAnchorID: clickedAnchorID,
+                                            frontWindow: snapshot.frontWindow,
+                                            ocr: postActionOCR
+                                        )
+                                        if alreadyActiveTarget {
                                             mutateTask(id: currentTaskID) { rec in
                                                 if let idx = rec.checklist.firstIndex(where: { $0.status == "pending" }) {
                                                     rec.checklist[idx].status = "verified"
-                                                    rec.checklist[idx].evidence = "Already on \(snapshot.frontWindow)"
+                                                    rec.checklist[idx].evidence = "Already active"
                                                 }
                                             }
                                         }
                                     }
+                                    // If no inline screenshot has been attached yet (e.g. skipped on Step 1),
+                                    // attach one next step so the planner can visually confirm the active view!
+                                    if inlineImagesAttachedThisTurn == 0 {
+                                        lastAutoVisionSurfaceKey = nil
+                                    }
                                     if alreadyActiveTarget {
-                                        receipts.append("Already on “\(snapshot.frontWindow)” — proceed directly to the next step (do NOT click that tab/pane again).")
+                                        receipts.append("That view is ALREADY active — proceed directly to the next step (do NOT click that tab/pane again).")
                                     } else {
                                         receipts.append("Screen content did not change after \(call.previewDescription) — if the screenshot shows you are ALREADY on that pane/view, proceed directly to the next step (do NOT keep clicking it); otherwise pick a different target.")
                                     }
@@ -6805,7 +6922,7 @@ final class VoiceAgentLoop {
                    shouldPostSelectionGlance {
                     // Post-selection visual verification glance (Claude's #3): let Qwen see the actual
                     // highlight in-stream (~560 ms, 98%+ KV hit) before pressing cmd+c.
-                    if let frame = await runtime.captureScreen("full") {
+                    if let frame = await runtime.captureScreen("inline") {
                         let jpeg = frame.cleanJpegData ?? frame.jpegData
                         pendingInlineImageBase64 = jpeg.base64EncodedString()
                         pendingInlineImageHint = "Post-selection verification screenshot attached: inspect the actual highlight in the image. Scan UPWARD above the highlighted block — if there are still paragraphs, headings, or lists belonging to the SAME reply between the prior user prompt and your highlight, your selection only grabbed a tail paragraph and MUST be re-dragged from the VERY FIRST line of the reply! Also exclude trailing status/timing/recap footers. Only proceed to copy/switch once the highlight spans the ENTIRE requested message."

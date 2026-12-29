@@ -4786,6 +4786,32 @@ struct AgenticLoopChecks {
             } else {
                 preconditionFailure("Expected verified reply, got \(ocrChangeOut)")
             }
+
+            // (8ag) Skip Step-1 inline screenshot on sidebar switch + OCR active-bullet/header detection.
+            let sidebarOCR: [AgentWorldSnapshot.OCRItem] = [
+                .init(id: 1, text: ">_ M5.net: pi-sandbox", pos: "top-left", box: "4-18%,8%", x: 120, y: 80),
+                .init(id: 2, text: "o macOS_agent", pos: "left", box: "2-10%,65%", x: 60, y: 650),
+                .init(id: 3, text: "claude", pos: "left", box: "3-7%,66%", x: 50, y: 660),
+                .init(id: 4, text: "● macOS_agent", pos: "left", box: "2-10%,68%", x: 60, y: 680),
+                .init(id: 5, text: "agy", pos: "left", box: "3-6%,69%", x: 45, y: 690),
+            ]
+            precondition(VoiceAgentLoop.canSkipStep1ScreenshotForSidebarSwitch(
+                utterance: "In Rex, switch to macOS_agent claude, drag-select the last message and copy it",
+                ocr: sidebarOCR
+            ), "Multi-clause sidebar switch must skip Step-1 inline screenshot when sidebar labels match clause 1")
+            precondition(!VoiceAgentLoop.canSkipStep1ScreenshotForSidebarSwitch(
+                utterance: "drag-select the last message and copy it",
+                ocr: sidebarOCR
+            ), "Direct non-switch drag command must NOT skip Step-1 inline screenshot")
+            precondition(VoiceAgentLoop.isAlreadyActiveInOCR(
+                clickedTarget: "agy", clickedAnchorID: 5, frontWindow: "", ocr: sidebarOCR
+            ), "Sidebar child directly under active ● parent header must be detected as already active")
+            precondition(VoiceAgentLoop.isAlreadyActiveInOCR(
+                clickedTarget: "pi-sandbox", clickedAnchorID: nil, frontWindow: "", ocr: sidebarOCR
+            ), "Top canvas header matching clicked target must be detected as already active")
+            precondition(!VoiceAgentLoop.isAlreadyActiveInOCR(
+                clickedTarget: "claude", clickedAnchorID: 3, frontWindow: "", ocr: sidebarOCR
+            ), "Inactive sidebar child under o parent header must NOT be flagged as already active")
         }
 
         print("AgenticLoopChecks: instant layer, guided step-by-step Yes/No mode, imperative-only negation guard (incl. contrastive X-not-Y), rolling 24s audio window, in-player media verification, Installer/ModelManager + slim JeffV4 + SHA-256 + RAM profile, continuous salience-weighted World Model memory, request identity (35B new/continue/retry), question click-block, bare-homepage & multi-clause & residual-goal continuation, 20-step/16-vision iterative video scrub + un-gridded describe Vision + set_slider/drag/click_at + .noText local Vision, browser-aware open_url + press_key count, Jeff v4 hierarchical schema + EmbeddingGemma 2 hybrid semantic shortlist, SecretRedactor pixel masking, configurable URL API + Keychain/payload/fallback checks, focusedContainer verification, resume from verified step, privacy-safe StepRecord history, DeltaSnapshot cleared/coverage/jitter/window diffs, treeFingerprint + outcome-specific verification + Gemma step 5+ full-snapshot compaction + calm-settle + mismatch hooks, offline local Gemma 4 E2B planner fallback + Qwen-outage failover, window transition OCR reset, dynamic read_screen re-observation, Phase 2B balanced-Jeff fast-path (literal/semantic/escalation/confirm), append-only cross-turn KV prefix cache, Workflow-v2 (Qwen race, GoalChecklist, Blocked-State Guard, Artifact Identity, Wait loop, Jeff Sub-Goal Ranker, Active Menu Surface + Split Button + Bound Target Identity + WF5 Surface-Owner/Region + 36-Control Anchor Survival + Save Destination Guard + Cross-Surface Drag), Qwen activity indicator, post-confirmation continuation, parallel Jeff, Whisper hints, Safari active-tab verify, Order History & Delete safety, look_at_screen Vision + anti-hallucination gate, privacy gate, M5->M6B failover, safety gates, and 22-tool JSON loop passed")
