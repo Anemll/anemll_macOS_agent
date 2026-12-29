@@ -3427,6 +3427,89 @@ struct AgenticLoopChecks {
                          "Long >7-word multi-object command must skip single-click literal fast-path probe")
         }
 
+        // (8n) Media scrub reliability: timestamp visual label rule, local unsnapped-hallucination
+        //      escalation to remote VL, and blind click_at block after failed/rejected visual locate.
+        do {
+            precondition(VoiceAgentLoop.isMediaTimestampLabel("0:15 / 2:20"), "Timestamp range must be recognized")
+            precondition(VoiceAgentLoop.isMediaTimestampLabel("2:00:01"), "H:MM:SS timestamp must be recognized")
+            precondition(!VoiceAgentLoop.isMediaTimestampLabel("Subscribe"), "Plain word must not be treated as media timestamp")
+            precondition(!VoiceAgentLoop.isUnrelatedVisualLabel(
+                label: "0:15 / 2:20", query: "video timeline progress bar",
+                utterance: "scrub to the middle", effectiveScope: "window",
+                snapped: true, xPct: 40, yPct: 62
+            ), "OCR-snapped media timestamp must NOT be rejected as unrelated")
+            precondition(VoiceAgentLoop.isUnrelatedVisualLabel(
+                label: "2:00:01", query: "video timeline progress bar",
+                utterance: "scrub to the middle", effectiveScope: "window",
+                snapped: false, xPct: 50, yPct: 88
+            ), "Unsnapped hallucinated timestamp must still be rejected as unrelated")
+
+            let scrubLoop = VoiceAgentLoop()
+            var scrubTurn = 0
+            var blindClickDispatched = false
+            var seekKeyDispatched = false
+            var remoteVisionCalled = false
+            scrubLoop.localVision = { _, _, _ in
+                // Local Gemma Vision hallucinates "2:00:01" at default (50%, 88%) unsnapped!
+                AgentVisualFinding(found: true, label: "2:00:01", xPct: 50.0, yPct: 88.0, reason: "Hallucinated bar")
+            }
+            scrubLoop.transport = { body, _ in
+                let s = String(data: body, encoding: .utf8) ?? ""
+                if s.contains("image_url") {
+                    remoteVisionCalled = true
+                    return Data(#"{"choices":[{"message":{"content":"{\"found\":false,\"label\":\"\",\"x_pct\":null,\"y_pct\":null,\"reason\":\"Timeline hidden\"}"}}]}"#.utf8)
+                }
+                scrubTurn += 1
+                switch scrubTurn {
+                case 1: return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"set_slider\",\"percent\":50,\"target\":\"seek\",\"done\":false}"}}]}"#.utf8)
+                case 2: return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"look_at_screen\",\"query\":\"video timeline progress bar\",\"region\":\"bottom\",\"done\":false}"}}]}"#.utf8)
+                case 3: return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"click_at\",\"x_pct\":50,\"y_pct\":88,\"done\":false}"}}]}"#.utf8)
+                default: return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"press_key\",\"keys\":[\"5\"],\"done\":true}"}}]}"#.utf8)
+                }
+            }
+            let scrubRT = AgentToolRuntime(
+                observe: { _ in
+                    AgentWorldSnapshot(
+                        frontApp: "Google Chrome", appProfile: "browser", frontWindow: "Meet Skydive - YouTube",
+                        environment: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: false),
+                        tabs: [.init(index: 1, title: "Meet Skydive - YouTube", active: true)],
+                        controls: [], runningApps: ["Google Chrome"], installedApps: [],
+                        frontPID: 705, frontWindowID: 7050, sceneRevision: 1
+                    )
+                },
+                readScreen: { _ in [] },
+                captureScreen: { _ in
+                    AgentVisualFrame(
+                        jpegData: Data([0xFF, 0xD8]), width: 1200, height: 800,
+                        bounds: CGRect(x: 0, y: 0, width: 1200, height: 800),
+                        windowID: 7050, pid: 705, appName: "Google Chrome", redactedCount: 0,
+                        verifyPoint: { _, _, _ in .noText }
+                    )
+                },
+                execute: { call, _, _ in
+                    switch call {
+                    case .setSlider:
+                        throw VoiceFailure("No exposed AXSlider found in Google Chrome.")
+                    case .clickAt:
+                        blindClickDispatched = true
+                        return "Clicked"
+                    case .pressKey(let keys, _):
+                        if keys == ["5"] { seekKeyDispatched = true }
+                        return "Pressed 5"
+                    default:
+                        return "OK"
+                    }
+                },
+                confirm: { _, _ in true },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            _ = try await scrubLoop.run("scrub to the middle", server: .m5, runtime: scrubRT, useLocalGemma: false)
+            precondition(remoteVisionCalled, "Unsnapped unrelated local Vision hallucination must escalate to remote VL")
+            precondition(!blindClickDispatched, "Blind click_at after failed visual locate must be blocked before dispatch")
+            precondition(seekKeyDispatched, "Fallback keyboard seek press_key([\"5\"]) must execute cleanly")
+        }
+
         print("AgenticLoopChecks: instant layer, guided step-by-step Yes/No mode, imperative-only negation guard (incl. contrastive X-not-Y), rolling 24s audio window, in-player media verification, Installer/ModelManager + slim JeffV4 + SHA-256 + RAM profile, continuous salience-weighted World Model memory, request identity (35B new/continue/retry), question click-block, bare-homepage & multi-clause & residual-goal continuation, 20-step/16-vision iterative video scrub + un-gridded describe Vision + set_slider/drag/click_at + .noText local Vision, browser-aware open_url + press_key count, Jeff v4 hierarchical schema + EmbeddingGemma 2 hybrid semantic shortlist, SecretRedactor pixel masking, configurable URL API + Keychain/payload/fallback checks, focusedContainer verification, resume from verified step, privacy-safe StepRecord history, DeltaSnapshot cleared/coverage/jitter/window diffs, treeFingerprint + outcome-specific verification + Gemma step 5+ full-snapshot compaction + calm-settle + mismatch hooks, offline local Gemma 4 E2B planner fallback + Qwen-outage failover, window transition OCR reset, dynamic read_screen re-observation, Phase 2B balanced-Jeff fast-path (literal/semantic/escalation/confirm), append-only cross-turn KV prefix cache, Workflow-v2 (Qwen race, GoalChecklist, Blocked-State Guard, Artifact Identity, Wait loop, Jeff Sub-Goal Ranker, Active Menu Surface + Split Button + Bound Target Identity + WF5 Surface-Owner/Region + 36-Control Anchor Survival + Save Destination Guard + Cross-Surface Drag), Qwen activity indicator, post-confirmation continuation, parallel Jeff, Whisper hints, Safari active-tab verify, Order History & Delete safety, look_at_screen Vision + anti-hallucination gate, privacy gate, M5->M6B failover, safety gates, and 22-tool JSON loop passed")
     }
 }
