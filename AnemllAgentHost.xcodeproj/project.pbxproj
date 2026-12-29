@@ -344,14 +344,14 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 40;
+				CURRENT_PROJECT_VERSION = 79;
 				DEVELOPMENT_TEAM = ARRY5366Y3;
 				INFOPLIST_FILE = AnemllAgentHost/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 0.5.5;
+				MARKETING_VERSION = 0.5.6;
 				PRODUCT_BUNDLE_IDENTIFIER = com.anemll.AnemllAgentHost;
 				SDKROOT = macosx;
 				SWIFT_OBJC_BRIDGING_HEADER = "AnemllAgentHost/Gemma4Native-Bridging-Header.h";
@@ -495,14 +495,14 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 40;
+				CURRENT_PROJECT_VERSION = 79;
 				DEVELOPMENT_TEAM = ARRY5366Y3;
 				INFOPLIST_FILE = AnemllAgentHost/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 0.5.5;
+				MARKETING_VERSION = 0.5.6;
 				PRODUCT_BUNDLE_IDENTIFIER = com.anemll.AnemllAgentHost;
 				SDKROOT = macosx;
 				SWIFT_OBJC_BRIDGING_HEADER = "AnemllAgentHost/Gemma4Native-Bridging-Header.h";

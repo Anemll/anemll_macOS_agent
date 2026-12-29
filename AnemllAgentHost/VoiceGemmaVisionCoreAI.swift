@@ -43,13 +43,11 @@ final class InProcessGemmaVision: @unchecked Sendable {
     private static let expectedVisionBytes = 164_094_920
 
     private static let describeSystemPrompt = """
-    You inspect the visual scene inside a macOS window screenshot (such as a video frame, app canvas, or web page).
-    Focus on the main content or video player area — ignore the browser address bar, tab bar, and search bar unless specifically asked.
+    You objectively describe what is literally visible inside the main content or video player area of a macOS screenshot.
+    Ignore the browser tab bar, address bar, and sidebar video recommendations.
     Reply with ONE short JSON object and nothing else:
-    {"found":true,"reason":"2-3 clear sentences describing what is visually shown in the main content or video frame and confirming the requested object/scene is visible"}
-    If the requested object or scene is NOT visible in the main content or video frame, reply:
-    {"found":false,"reason":"2-3 clear sentences describing what IS actually shown in the main content or video frame instead"}
-    Never invent objects not visible in the image.
+    {"reason":"2-3 concrete, factual sentences naming the exact visible application or website, readable on-screen text, UI layout, and any people or scenes inside the main video or content area"}
+    Never guess or invent elements not clearly visible.
     """
 
     private static let systemPrompt = """
@@ -249,8 +247,14 @@ final class InProcessGemmaVision: @unchecked Sendable {
         try Task.checkCancellation()
 
         // 2. Build Gemma 4 E2B multimodal prompt with empty thought channel + leading `{`.
+        // In describe mode, intentionally withhold the caller's target `query` from the 2B VLM
+        // (blind objective description) so the small VLM cannot sycophantically echo the queried
+        // concept onto unrelated apps (e.g. calling Gmail/Codex a "video editor"). The 35B planner
+        // evaluates the unbiased description against the user's goal.
         let sysPrompt = describeMode ? Self.describeSystemPrompt : Self.systemPrompt
-        let userText = describeMode ? "Question about this screenshot (\(region)): \(query)" : "Window view (\(region)): \(query)"
+        let userText = describeMode
+            ? "Describe literally what is shown inside the main content or video player area (\(region))."
+            : "Window view (\(region)): \(query)"
         let prompt = "<|turn>system\n\(sysPrompt)<turn|>\n<|turn>user\n\n\n<|image|>\n\n\(userText)<turn|>\n<|turn>model\n<|channel>thought\n<channel|>{"
         let baseIDs = try tok.encodeChat(prompt, maxTokens: 3600)
         var ids = [Int32]()
@@ -295,7 +299,7 @@ final class InProcessGemmaVision: @unchecked Sendable {
             throw QwenAdvisor.Failure.malformedOutput
         }
         let finding = describeMode
-            ? AgentVisualFinding(found: parsed.found, label: "", xPct: nil, yPct: nil, reason: parsed.reason)
+            ? AgentVisualFinding(found: !parsed.reason.isEmpty, label: "", xPct: nil, yPct: nil, reason: parsed.reason)
             : parsed
         CCTrace.event("agent.vision_local", [
             "ms": totalMs,

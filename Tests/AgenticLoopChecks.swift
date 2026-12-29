@@ -1227,11 +1227,11 @@ struct AgenticLoopChecks {
 
         // Verify Forge vs standard OpenAI vs reasoning chat payloads.
         let forgeBody = String(data: try VoiceAgentLoop.buildChatPayload(messages: [["role": "user", "content": "hi"]], server: .m6b), encoding: .utf8)!
-        precondition(forgeBody.contains("chat_template_kwargs") && forgeBody.contains("\"max_tokens\":420"))
+        precondition(forgeBody.contains("chat_template_kwargs") && forgeBody.contains("\"max_tokens\":640"))
 
         CustomAPIStore.update(openAICfg, persist: false)
         let stdCustomBody = String(data: try VoiceAgentLoop.buildChatPayload(messages: [["role": "user", "content": "hi"]], server: .custom), encoding: .utf8)!
-        precondition(!stdCustomBody.contains("chat_template_kwargs") && stdCustomBody.contains("\"model\":\"gpt-4.1-mini\"") && stdCustomBody.contains("\"max_tokens\":420"))
+        precondition(!stdCustomBody.contains("chat_template_kwargs") && stdCustomBody.contains("\"model\":\"gpt-4.1-mini\"") && stdCustomBody.contains("\"max_tokens\":640"))
 
         CustomAPIStore.update(gpt5Cfg, persist: false)
         let reasoningBody = String(data: try VoiceAgentLoop.buildChatPayload(messages: [["role": "user", "content": "hi"]], server: .custom), encoding: .utf8)!
@@ -3508,6 +3508,831 @@ struct AgenticLoopChecks {
             precondition(remoteVisionCalled, "Unsnapped unrelated local Vision hallucination must escalate to remote VL")
             precondition(!blindClickDispatched, "Blind click_at after failed visual locate must be blocked before dispatch")
             precondition(seekKeyDispatched, "Fallback keyboard seek press_key([\"5\"]) must execute cleanly")
+        }
+
+        // (8o) Single-intent latency optimization: instant "open the <app>", fullscreen verification,
+        //      and structural single-intent auto-completion (dropping redundant Step-2 "Done" Qwen calls)
+        //      without ever prematurely stopping on intermediate menus, text fields, or open sheets.
+        do {
+            let fakeResolve: (String) -> String? = { $0 == "rex" ? "Rex" : nil }
+            precondition(VoiceAgentLoop.instantCommandBeforeObserve("Open the rex", resolveApp: fakeResolve) == .openApp(name: "Rex"),
+                         "Exact 'open the <app>' must resolve on the zero-LLM instant layer")
+            precondition(VoiceAgentLoop.instantCommandBeforeObserve("Open the tab", resolveApp: fakeResolve) == nil,
+                         "Reserved noun 'open the tab' must not resolve as an app")
+
+            // 1. "Exit fullscreen" with Qwen returning done:false completes in exactly 1 Qwen call!
+            let fsLoop = VoiceAgentLoop()
+            var fsCalls = 0
+            var fsExited = false
+            fsLoop.transport = { _, _ in
+                fsCalls += 1
+                return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"press_menu\",\"path\":[\"View\",\"Exit Full Screen\"],\"done\":false}"}}]}"#.utf8)
+            }
+            let fsRT = AgentToolRuntime(
+                observe: { _ in
+                    AgentWorldSnapshot(
+                        frontApp: "Google Chrome", appProfile: "browser", frontWindow: "Meet Skydive - YouTube",
+                        frontFullscreen: !fsExited, spaceEpoch: fsExited ? 2 : 1,
+                        environment: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: false),
+                        tabs: [.init(index: 1, title: "Meet Skydive - YouTube", active: true)],
+                        controls: [], runningApps: ["Google Chrome"], installedApps: [],
+                        frontPID: 801, frontWindowID: 8010, sceneRevision: fsExited ? 2 : 1
+                    )
+                },
+                readScreen: { _ in [] },
+                execute: { _, _, _ in fsExited = true; return "Ran Exit Full Screen" },
+                confirm: { _, _ in true },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            _ = try await fsLoop.run("Exit fullscreen", server: .m5, runtime: fsRT, useLocalGemma: false)
+            precondition(fsCalls == 1, "Verified single-intent 'Exit fullscreen' must auto-complete in 1 Qwen call (got \(fsCalls))")
+
+            // 2. Negative safety checks: intermediate unaligned click, text-field click, and newly opened
+            //    sheet MUST NOT auto-complete!
+            let beforeSnap = AgentWorldSnapshot(
+                frontApp: "Preview", appProfile: "native", frontWindow: "Doc.pdf",
+                environment: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: false),
+                tabs: [],
+                controls: [
+                    .init(id: "c1", label: "File", role: "AXMenuButton", container: "toolbar", owner: "window", x: 50, y: 30),
+                    .init(id: "c2", label: "Search", role: "AXSearchField", container: "toolbar", owner: "window", x: 200, y: 30),
+                    .init(id: "c3", label: "Export", role: "AXButton", container: "toolbar", owner: "window", x: 300, y: 30)
+                ],
+                runningApps: ["Preview"], installedApps: [],
+                frontPID: 802, frontWindowID: 8020, sceneRevision: 1
+            )
+            let afterControlsChanged = AgentWorldSnapshot(
+                frontApp: "Preview", appProfile: "native", frontWindow: "Doc.pdf",
+                environment: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: false),
+                tabs: [],
+                controls: [.init(id: "c9", label: "Done", role: "AXButton", container: "toolbar", owner: "window", x: 100, y: 30)],
+                runningApps: ["Preview"], installedApps: [],
+                frontPID: 802, frontWindowID: 8020, sceneRevision: 2
+            )
+            let afterSheetOpened = AgentWorldSnapshot(
+                frontApp: "Preview", appProfile: "native", frontWindow: "Export",
+                environment: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: true),
+                tabs: [], controls: [], runningApps: ["Preview"], installedApps: [],
+                frontPID: 802, frontWindowID: 8020, sceneRevision: 2
+            )
+            precondition(!VoiceAgentLoop.shouldAutoCompleteSingleIntent(
+                call: .click(target: "File", doubleClick: false, anchorID: nil, controlID: "c1"),
+                utterance: "Export PDF", before: beforeSnap, after: afterControlsChanged,
+                stepVerified: true, hasPendingChecklist: false, isQuestion: false, actionsCompleted: 1
+            ), "Unaligned intermediate menu button click must NEVER auto-complete")
+            precondition(!VoiceAgentLoop.shouldAutoCompleteSingleIntent(
+                call: .click(target: "Search", doubleClick: false, anchorID: nil, controlID: "c2"),
+                utterance: "Search", before: beforeSnap, after: afterControlsChanged,
+                stepVerified: true, hasPendingChecklist: false, isQuestion: false, actionsCompleted: 1
+            ), "Clicking an AXSearchField must NEVER auto-complete")
+            precondition(!VoiceAgentLoop.shouldAutoCompleteSingleIntent(
+                call: .click(target: "Export", doubleClick: false, anchorID: nil, controlID: "c3"),
+                utterance: "Export", before: beforeSnap, after: afterSheetOpened,
+                stepVerified: true, hasPendingChecklist: false, isQuestion: false, actionsCompleted: 1
+            ), "Action that opened a modal sheet/dialog must NEVER auto-complete")
+
+            // 3. Bare "scroll" hits instant layer; "Open X" with open_url(done:false) auto-completes in 1 call;
+            //    stale/overflowing cross-turn session prefix resets and retries cleanly on the SAME server!
+            precondition(VoiceAgentLoop.instantCommandBeforeObserve("scroll") == .scroll(direction: "down", amount: "half"),
+                         "Bare 'scroll' must execute on zero-LLM instant layer")
+            let openXLoop = VoiceAgentLoop()
+            var openXCalls = 0
+            openXLoop.transport = { _, _ in
+                openXCalls += 1
+                return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"open_url\",\"url\":\"https://x.com\",\"done\":false}"}}]}"#.utf8)
+            }
+            let openXRT = AgentToolRuntime(
+                observe: { _ in
+                    AgentWorldSnapshot(
+                        frontApp: "Safari", appProfile: "browser", frontWindow: "Start Page",
+                        environment: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: false),
+                        tabs: [], controls: [], runningApps: ["Safari"], installedApps: [],
+                        frontPID: 803, frontWindowID: 8030, sceneRevision: 1
+                    )
+                },
+                readScreen: { _ in [] },
+                execute: { _, _, _ in "Opened x.com in Safari." },
+                confirm: { _, _ in true },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            _ = try await openXLoop.run("Open X", server: .m5, runtime: openXRT, useLocalGemma: false)
+            precondition(openXCalls == 1, "Single-intent 'Open X' with open_url(done:false) must finish in 1 Qwen call (got \(openXCalls))")
+
+            // Simulate overflowing session prefix on turn 2: first request with >2 messages throws,
+            // loop must clear session prefix and retry fresh (2 messages) on the SAME server!
+            var resetRetriedFresh = false
+            openXLoop.transport = { body, _ in
+                let obj = (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:]
+                let msgs = (obj["messages"] as? [[String: Any]]) ?? []
+                if msgs.count > 2 {
+                    throw NSError(domain: "ForgeTest", code: 400, userInfo: [NSLocalizedDescriptionKey: "context overflow"])
+                }
+                resetRetriedFresh = true
+                return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"open_url\",\"url\":\"https://x.com\",\"done\":true}"}}]}"#.utf8)
+            }
+            let retryOutcome = try await openXLoop.run("Open X", server: .m5, runtime: openXRT, useLocalGemma: false)
+            if case .replied = retryOutcome {
+                precondition(resetRetriedFresh, "Overflowing session prefix must reset and retry fresh on same Qwen server")
+            } else {
+                preconditionFailure("Expected .replied after fresh session reset retry; got \(retryOutcome)")
+            }
+        }
+
+        // (8p) Pass 3 latency & UX fixes: fast post-Whisper dispatch tiers, no Whisper-rejected
+        //      noise to planner, "Select Safari"/"Escape"/"Full screen" 1-call completion,
+        //      no wasted Step-3 delayed_transition_recheck on positive replies, and exact visible
+        //      control precedence over partial-match installed_apps.
+        do {
+            // 1. VoiceControl.whisperFastPause tiers (saves 0.5-0.8s after Whisper final)
+            var ep45 = VoiceEndpoint()
+            ep45.add(seconds: 0.40, voiced: true)
+            ep45.add(seconds: 0.45, voiced: false)
+            var ep70 = VoiceEndpoint()
+            ep70.add(seconds: 0.40, voiced: true)
+            ep70.add(seconds: 0.70, voiced: false)
+            let fakeInstant: (String) -> AgentToolCall? = { txt in
+                VoiceAgentLoop.instantCommandBeforeObserve(txt, resolveApp: { $0 == "rex" ? "Rex" : nil })
+            }
+            let rScroll = WhisperReading(id: "1", transcript: "scroll up", confidence: 0.85, silence: 0.05)
+            precondition(VoiceControl.whisperFastPause(text: "scroll up", reading: rScroll, timing: ep45, installed: { _ in false }, resolveInstant: fakeInstant)?.tier == 1,
+                         "Exact instant gesture must dispatch at quiet=0.45s (Tier 1)")
+            let rOpen = WhisperReading(id: "2", transcript: "open rex", confidence: 0.85, silence: 0.05)
+            precondition(VoiceControl.whisperFastPause(text: "open rex", reading: rOpen, timing: ep45, installed: { $0 == "rex" }, resolveInstant: fakeInstant) == nil,
+                         "Exact open <app> must wait past 0.45s so compound clauses aren't clipped")
+            precondition(VoiceControl.whisperFastPause(text: "open rex", reading: rOpen, timing: ep70, installed: { $0 == "rex" }, resolveInstant: fakeInstant)?.tier == 2,
+                         "Exact open <app> must dispatch at quiet=0.70s (Tier 2)")
+            let rChat = WhisperReading(id: "3", transcript: "click on chat", confidence: 0.86, silence: 0.05)
+            precondition(VoiceControl.whisperFastPause(text: "click on chat", reading: rChat, timing: ep70, installed: { _ in false }, resolveInstant: fakeInstant)?.tier == 3,
+                         "High-confidence non-trailing command must dispatch at quiet=0.70s (Tier 3)")
+            let rTrailing = WhisperReading(id: "4", transcript: "open Safari and", confidence: 0.86, silence: 0.05)
+            precondition(VoiceControl.whisperFastPause(text: "open Safari and", reading: rTrailing, timing: ep70, installed: { _ in false }, resolveInstant: fakeInstant) == nil,
+                         "Trailing connector utterance must wait for full VoiceEndpoint.requestPause")
+            let rLowConf = WhisperReading(id: "5", transcript: "click on chat", confidence: 0.58, silence: 0.05)
+            precondition(VoiceControl.whisperFastPause(text: "click on chat", reading: rLowConf, timing: ep70, installed: { _ in false }, resolveInstant: fakeInstant) == nil,
+                         "Mid-confidence (<0.65) command must wait for full VoiceEndpoint.requestPause")
+            let rNoise = WhisperReading(id: "6", transcript: "anemll, forge, Safari", confidence: 0.46, silence: 0.10)
+            precondition(VoiceControl.whisperFastPause(text: "anemll, forge, Safari", reading: rNoise, timing: ep70, installed: { _ in false }, resolveInstant: fakeInstant) == nil,
+                         "Whisper-rejected unreliable speech must never fast-dispatch")
+
+            // 2. openAppHasResidualGoal: "Select Safari" & 2-word "open X" -> false; multi-step -> true
+            precondition(!VoiceAgentLoop.openAppHasResidualGoal(appName: "Safari", utterance: "Select Safari"),
+                         "'Select Safari' must not be treated as having a residual multi-step goal")
+            precondition(!VoiceAgentLoop.openAppHasResidualGoal(appName: "Xcode", utterance: "open X"),
+                         "2-word 'open X' matching prefix of Xcode must not trigger compound_continue")
+            precondition(VoiceAgentLoop.openAppHasResidualGoal(appName: "Screen Sharing", utterance: "Use Screen Sharing to connect to M6"),
+                         "Multi-step 'Use Screen Sharing to connect to M6' must still report residual goal")
+
+            // 3. shouldAutoCompleteSingleIntent for Escape & Full screen (via green Zoom button)
+            let beforeZoom = AgentWorldSnapshot(
+                frontApp: "Screen Sharing", appProfile: "remote_desktop", frontWindow: "remote-mac.local",
+                frontFullscreen: false, spaceEpoch: 2,
+                environment: .init(readability: "not_readable", embeddedSurface: true, hasSheetOrDialog: false),
+                tabs: [],
+                controls: [.init(id: "c2", label: "Zoom", role: "AXButton", container: "titlebar", owner: "window", x: 50, y: 15)],
+                runningApps: ["Screen Sharing"], installedApps: [],
+                frontPID: 810, frontWindowID: 8100, sceneRevision: 1
+            )
+            let afterZoom = AgentWorldSnapshot(
+                frontApp: "Screen Sharing", appProfile: "remote_desktop", frontWindow: "remote-mac.local",
+                frontFullscreen: true, spaceEpoch: 3,
+                environment: .init(readability: "not_readable", embeddedSurface: true, hasSheetOrDialog: false),
+                tabs: [], controls: [], runningApps: ["Screen Sharing"], installedApps: [],
+                frontPID: 810, frontWindowID: 8100, sceneRevision: 2
+            )
+            precondition(VoiceAgentLoop.shouldAutoCompleteSingleIntent(
+                call: .click(target: "Zoom", doubleClick: false, anchorID: nil, controlID: "c2"),
+                utterance: "Full screen", before: beforeZoom, after: afterZoom,
+                stepVerified: true, hasPendingChecklist: false, isQuestion: false, actionsCompleted: 1
+            ), "Clicking Zoom button that enters fullscreen/new Space must auto-complete 'Full screen' in 1 call")
+            precondition(VoiceAgentLoop.shouldAutoCompleteSingleIntent(
+                call: .pressKey(keys: ["escape"]),
+                utterance: "Escape", before: beforeZoom, after: beforeZoom,
+                stepVerified: true, hasPendingChecklist: false, isQuestion: false, actionsCompleted: 1
+            ), "Single 'Escape' key press must auto-complete in 1 call")
+            precondition(!VoiceAgentLoop.shouldAutoCompleteSingleIntent(
+                call: .pressKey(keys: ["cmd", "p"]),
+                utterance: "Print", before: beforeZoom, after: beforeZoom,
+                stepVerified: true, hasPendingChecklist: false, isQuestion: false, actionsCompleted: 1
+            ), "Dialog opener cmd+p must NEVER auto-complete")
+
+            // 4. Positive .reply after an .observed click must NOT trigger wasted Step-3 delayed_transition_recheck
+            let recheckLoop = VoiceAgentLoop()
+            var recheckCalls = 0
+            var observeCount = 0
+            recheckLoop.transport = { _, _ in
+                recheckCalls += 1
+                if recheckCalls == 1 {
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"click\",\"target\":\"Chat\",\"control_id\":\"c57\",\"done\":false}"}}]}"#.utf8)
+                }
+                return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"reply\",\"text\":\"The Grok chat panel is now open.\",\"done\":true}"}}]}"#.utf8)
+            }
+            let recheckRT = AgentToolRuntime(
+                observe: { _ in
+                    observeCount += 1
+                    // Bump sceneRevision on later observations to simulate live SPA page churn
+                    return AgentWorldSnapshot(
+                        frontApp: "Safari", appProfile: "browser", frontWindow: "Home / X",
+                        environment: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: false),
+                        tabs: [.init(index: 1, title: "Home / X", active: true)],
+                        controls: [.init(id: "c57", label: "Chat", role: "AXLink", container: "web page", owner: "window", x: 100, y: 300)],
+                        runningApps: ["Safari"], installedApps: [],
+                        frontPID: 811, frontWindowID: 8110, sceneRevision: observeCount
+                    )
+                },
+                readScreen: { _ in [] },
+                execute: { _, _, _ in "Clicked Chat" },
+                confirm: { _, _ in true },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            _ = try await recheckLoop.run("click on chat", server: .m5, runtime: recheckRT, useLocalGemma: false)
+            precondition(recheckCalls <= 2, "Positive reply after click must NOT waste a 3rd Qwen call via delayed_transition_recheck (got \(recheckCalls))")
+
+            // 5. compactForQwenPlanner: exact visible control "Chat" prevents partial-match "Anemll chat" promotion
+            let manyApps = (1...18).map { "App\($0)" } + ["Anemll chat"]
+            let chatSnap = AgentWorldSnapshot(
+                frontApp: "Safari", appProfile: "browser", frontWindow: "Home / X",
+                environment: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: false),
+                tabs: [],
+                controls: [.init(id: "c53", label: "Chat", role: "AXLink", container: "web page", owner: "window", x: 100, y: 300)],
+                runningApps: ["Safari"], installedApps: manyApps,
+                frontPID: 812, frontWindowID: 8120, sceneRevision: 1
+            )
+            let compacted = VoiceAgentLoop.compactForQwenPlanner(chatSnap, query: "Open chat")
+            precondition(compacted.installedApps.first != "Anemll chat",
+                         "Partial-match multi-word app 'Anemll chat' must not be promoted when exact visible control 'Chat' exists")
+        }
+
+        // (8q) Doom Scroll immediate voice controls ("slow"/"fast"/"don't scroll"/"stop"),
+        //      clicking Yes/No UI buttons while hands-free voiceSession is active,
+        //      borderline instant commands ("Doom scroll" at 47-53%), query-preserving menu compaction
+        //      (Screen Sharing Connections > m6), SPA click single-intent completion, press_menu done,
+        //      and no auto-OCR/Vision cascade on clarifying replies over partial pages with controls.
+        do {
+            let uiSuite = "com.anemll.tests.doom-yes-\(UUID().uuidString)"
+            let uiDefaults = UserDefaults(suiteName: uiSuite)!
+            defer { uiDefaults.removePersistentDomain(forName: uiSuite) }
+            let vc = VoiceControl(whisper: nil, labelWorker: nil, preferences: uiDefaults, currentEditor: { nil }) { _, _ in
+                return "ok"
+            }
+            var emittedReplies: [String] = []
+            vc.showReply = { text in emittedReplies.append(text) }
+
+            // 1. Clicking Yes button via answerPending(approve: true) during active voiceSession
+            //    MUST resolve the pending action instead of failing with "Unclear answer."
+            var pendingExecuted = false
+            vc.testConfigurePendingInVoiceSession {
+                pendingExecuted = true
+                return "Confirmed action executed."
+            }
+            precondition(vc.awaitingAnswer, "Pending confirmation must be armed")
+            vc.answerPending(approve: true)
+            for _ in 0..<40 where !pendingExecuted {
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            precondition(pendingExecuted, "Clicking Yes during active voiceSession must execute pending action (replies: \(emittedReplies))")
+            precondition(!emittedReplies.contains(where: { $0.contains("Unclear answer") }),
+                         "Clicking Yes must never reply 'Unclear answer. Nothing changed.'")
+
+            // 2. Doom Scroll voice controls: "slow", "fast", "don't scroll", "stop"
+            _ = vc.startAutoScroll(pid: 1, appName: "Safari", windowBounds: nil, direction: "down", speed: "medium")
+            precondition(vc.isAutoScrolling, "Doom Scroll must be active")
+            precondition(vc.handleAutoScrollVoice("slow", isPartial: false), "'slow' must adjust Doom Scroll speed instead of routing to Qwen")
+            precondition(vc.status.contains("Slow"), "Expected status containing Slow after saying 'slow', got \(vc.status)")
+            precondition(vc.handleAutoScrollVoice("fast", isPartial: false), "'fast' must speed up Doom Scroll")
+            precondition(vc.status.contains("Medium"), "Expected status containing Medium after saying 'fast', got \(vc.status)")
+            precondition(vc.handleAutoScrollVoice("don't scroll", isPartial: false), "'don't scroll' must stop active Doom Scroll")
+            precondition(!vc.isAutoScrolling, "Doom Scroll must stop after 'don't scroll'")
+
+            _ = vc.startAutoScroll(pid: 1, appName: "Safari", windowBounds: nil, direction: "down", speed: "medium")
+            precondition(vc.handleAutoScrollVoice("Stop", isPartial: false), "'Stop' must stop active Doom Scroll")
+            precondition(!vc.isAutoScrolling, "Doom Scroll must stop after 'Stop'")
+
+            // 3. Borderline Whisper confidence (42-54%) accepts exact instant commands in one pass
+            var ep48 = VoiceEndpoint()
+            ep48.add(seconds: 0.40, voiced: true)
+            ep48.add(seconds: 0.48, voiced: false)
+            let rDoom53 = WhisperReading(id: "d1", transcript: "Doom scroll", confidence: 0.53, silence: 0.05)
+            precondition(VoiceControl.borderlineInstantCommand(text: "Doom scroll", reading: rDoom53, voicedSeconds: 0.40, timing: ep48) != nil,
+                         "Exact instant 'Doom scroll' at 53% confidence must be accepted in one pass")
+            let rNoise46 = WhisperReading(id: "d2", transcript: "anemll, forge, Safari", confidence: 0.46, silence: 0.05)
+            precondition(VoiceControl.borderlineInstantCommand(text: "anemll, forge, Safari", reading: rNoise46, voicedSeconds: 0.40, timing: ep48) == nil,
+                         "Non-instant low-confidence noise must still be rejected")
+
+            // 4. compactForQwenPlanner preserves query-matching menu items (e.g. Connections > m6)
+            let manyMenus = (1...20).map { "File > Item \($0)" } + ["Connections > m6", "Connections > m4p"]
+            let ssSnap = AgentWorldSnapshot(
+                frontApp: "Screen Sharing", appProfile: "remote_desktop", frontWindow: "All Connections",
+                environment: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: false),
+                tabs: [], controls: [], menus: manyMenus, runningApps: ["Screen Sharing"], installedApps: [],
+                frontPID: 820, frontWindowID: 8200, sceneRevision: 1
+            )
+            let ssCompact = VoiceAgentLoop.compactForQwenPlanner(ssSnap, query: "using screen share connect to M6")
+            precondition(ssCompact.menus.contains("Connections > m6"),
+                         "compactForQwenPlanner must preserve query-matching menu 'Connections > m6' in top 12 menus")
+
+            // 5. press_menu matching utterance target does NOT force compound_continue; Print still does
+            precondition(!VoiceAgentLoop.isEarlyStepForCompoundGoal(
+                call: .pressMenu(path: ["Connections", "m6"]),
+                utterance: "Using Screen Sharing, stored connection connect to M6",
+                actionsCompleted: 1
+            ), "press_menu(['Connections', 'm6']) matching target 'M6' must trust done:true")
+            precondition(VoiceAgentLoop.isEarlyStepForCompoundGoal(
+                call: .pressMenu(path: ["File", "Print..."]),
+                utterance: "Open File menu, print document as PDF",
+                actionsCompleted: 1
+            ), "Dialog opener press_menu(['File', 'Print...']) must still force continuation")
+
+            // 6. SPA click single-intent auto-complete ("click on my profile" where Profile stays in sidebar
+            //    and page DOM updates with a new control + new treeFingerprint)
+            let spaBefore = AgentWorldSnapshot(
+                frontApp: "Safari", appProfile: "browser", frontWindow: "Home / X",
+                environment: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: false),
+                tabs: [.init(index: 1, title: "Home / X", active: true)],
+                controls: [
+                    .init(id: "c37", label: "Profile", role: "AXLink", container: "web page", owner: "window", x: 60, y: 400),
+                    .init(id: "c38", label: "Home", role: "AXLink", container: "web page", owner: "window", x: 60, y: 200)
+                ],
+                runningApps: ["Safari"], installedApps: [],
+                frontPID: 821, frontWindowID: 8210, sceneRevision: 1
+            )
+            let spaAfter = AgentWorldSnapshot(
+                frontApp: "Safari", appProfile: "browser", frontWindow: "Home / X",
+                environment: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: false),
+                tabs: [.init(index: 1, title: "Home / X", active: true)],
+                controls: [
+                    .init(id: "c37", label: "Profile", role: "AXLink", container: "web page", owner: "window", x: 60, y: 400),
+                    .init(id: "c90", label: "Edit profile", role: "AXButton", container: "web page", owner: "window", x: 700, y: 260)
+                ],
+                runningApps: ["Safari"], installedApps: [],
+                frontPID: 821, frontWindowID: 8210, sceneRevision: 2
+            )
+            precondition(VoiceAgentLoop.shouldAutoCompleteSingleIntent(
+                call: .click(target: "Profile", doubleClick: false, anchorID: nil, controlID: "c37"),
+                utterance: "click on my profile", before: spaBefore, after: spaAfter,
+                stepVerified: true, hasPendingChecklist: false, isQuestion: false, actionsCompleted: 1
+            ), "Verified SPA click with new control + treeFingerprint change must auto-complete in 1 call")
+
+            // 7. Clarifying .reply on a partial-AX web page with visible controls must NOT auto-escalate to OCR/Vision
+            let noCascadeLoop = VoiceAgentLoop()
+            var noCascadeCalls = 0
+            var ocrRanOnClarify = false
+            noCascadeLoop.transport = { _, _ in
+                noCascadeCalls += 1
+                return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"reply\",\"text\":\"Could you clarify what you want to slow down?\",\"done\":true}"}}]}"#.utf8)
+            }
+            let noCascadeRT = AgentToolRuntime(
+                observe: { _ in
+                    AgentWorldSnapshot(
+                        frontApp: "Safari", appProfile: "browser", frontWindow: "Home / X",
+                        environment: .init(readability: "partial", embeddedSurface: false, hasSheetOrDialog: false),
+                        tabs: [.init(index: 1, title: "Home / X", active: true)],
+                        controls: [.init(id: "c1", label: "Home", role: "AXLink", container: "web page", owner: "window", x: 60, y: 200)],
+                        runningApps: ["Safari"], installedApps: [],
+                        frontPID: 822, frontWindowID: 8220, sceneRevision: 1
+                    )
+                },
+                readScreen: { _ in ocrRanOnClarify = true; return [.init(id: 1, text: "Home", x: 60, y: 200)] },
+                execute: { _, _, _ in "OK" },
+                confirm: { _, _ in true },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            _ = try await noCascadeLoop.run("slow", server: .m5, runtime: noCascadeRT, useLocalGemma: false)
+            precondition(noCascadeCalls == 1 && !ocrRanOnClarify,
+                         "Clarifying reply on partial-AX page with visible controls must finish in 1 call without OCR/Vision cascade (calls=\(noCascadeCalls), ocr=\(ocrRanOnClarify))")
+
+            // (8r) Pass 5 fixes: explicit "Click on chat" never promotes partial-match "Anemll chat" even when
+            //      "Chat" is absent from AX controls; fresh OCR/Vision anchors survive live web treeFingerprint
+            //      jitter on the immediately following click step; and dense partial_ax=1 SPA clicks finish in 1 call.
+            let noChatControlsSnap = AgentWorldSnapshot(
+                frontApp: "Google Chrome", appProfile: "browser", frontWindow: "Home / X",
+                environment: .init(readability: "partial", embeddedSurface: false, hasSheetOrDialog: false),
+                tabs: [], controls: [.init(id: "c1", label: "Home", role: "AXLink", container: "web page", owner: "window", x: 60, y: 200)],
+                runningApps: ["Google Chrome"], installedApps: (1...18).map { "App\($0)" } + ["Anemll chat"],
+                frontPID: 823, frontWindowID: 8230, sceneRevision: 1
+            )
+            let clickCompact = VoiceAgentLoop.compactForQwenPlanner(noChatControlsSnap, query: "Click on chat")
+            precondition(clickCompact.installedApps.first != "Anemll chat",
+                         "Explicit 'Click on chat' must never promote partial-match multi-word app 'Anemll chat' even when 'Chat' is not in AX controls")
+
+            // Fresh OCR anchor survival across live X.com DOM jitter (changing treeFingerprint, same window title)
+            let jitterLoop = VoiceAgentLoop()
+            var jitterStep = 0
+            var jitterObs = 0
+            var clickedAnchor1 = false
+            jitterLoop.transport = { _, _ in
+                jitterStep += 1
+                if jitterStep == 1 {
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"read_screen\",\"scope\":\"window\",\"done\":false}"}}]}"#.utf8)
+                }
+                return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"click\",\"target\":\"Chat\",\"anchor_id\":1,\"done\":true}"}}]}"#.utf8)
+            }
+            let jitterRT = AgentToolRuntime(
+                observe: { _ in
+                    jitterObs += 1
+                    return AgentWorldSnapshot(
+                        frontApp: "Google Chrome", appProfile: "browser", frontWindow: "Home / X",
+                        environment: .init(readability: "partial", embeddedSurface: false, hasSheetOrDialog: false),
+                        tabs: [.init(index: 1, title: "Home / X", active: true)],
+                        controls: [.init(id: "c1", label: "Live post \(jitterObs)", role: "AXStaticText", container: "web page", owner: "window", x: 400, y: 200)],
+                        runningApps: ["Google Chrome"], installedApps: [],
+                        frontPID: 824, frontWindowID: 8240, sceneRevision: jitterObs
+                    )
+                },
+                readScreen: { _ in [.init(id: 1, text: "Chat", x: 157, y: 318)] },
+                execute: { call, _, _ in
+                    if case .click(_, _, let aid, _) = call, aid == 1 { clickedAnchor1 = true }
+                    return "Clicked Chat"
+                },
+                confirm: { _, _ in true },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            _ = try await jitterLoop.run("Click on chat", server: .m5, runtime: jitterRT, useLocalGemma: false)
+            precondition(clickedAnchor1, "Fresh OCR/Vision anchor #1 must survive live DOM treeFingerprint jitter on the next click step")
+
+            // Dense partial_ax=1 SPA click ("Click on my profile" on X.com) auto-completes in 1 call
+            let partialBefore = AgentWorldSnapshot(
+                frontApp: "Google Chrome", appProfile: "browser", frontWindow: "Home / X",
+                environment: .init(readability: "partial", embeddedSurface: false, hasSheetOrDialog: false),
+                tabs: [.init(index: 1, title: "Home / X", active: true)],
+                controls: [
+                    .init(id: "c29", label: "Profile", role: "AXLink", container: "web page", owner: "window", x: 60, y: 400),
+                    .init(id: "c30", label: "Home", role: "AXLink", container: "web page", owner: "window", x: 60, y: 200)
+                ],
+                runningApps: ["Google Chrome"], installedApps: [],
+                frontPID: 825, frontWindowID: 8250, sceneRevision: 1
+            )
+            let partialAfter = AgentWorldSnapshot(
+                frontApp: "Google Chrome", appProfile: "browser", frontWindow: "Home / X",
+                environment: .init(readability: "partial", embeddedSurface: false, hasSheetOrDialog: false),
+                tabs: [.init(index: 1, title: "Home / X", active: true)],
+                controls: [
+                    .init(id: "c29", label: "Profile", role: "AXLink", container: "web page", owner: "window", x: 60, y: 400),
+                    .init(id: "c91", label: "Edit profile", role: "AXButton", container: "web page", owner: "window", x: 700, y: 260)
+                ],
+                runningApps: ["Google Chrome"], installedApps: [],
+                frontPID: 825, frontWindowID: 8250, sceneRevision: 2
+            )
+            precondition(VoiceAgentLoop.shouldAutoCompleteSingleIntent(
+                call: .click(target: "Profile", doubleClick: false, anchorID: nil, controlID: "c29"),
+                utterance: "Click on my profile", before: partialBefore, after: partialAfter,
+                stepVerified: true, hasPendingChecklist: false, isQuestion: false, actionsCompleted: 1
+            ), "Dense partial_ax=1 SPA click with newly added control must auto-complete in 1 call")
+
+            // (8s) Live Chrome fixes:
+            //  1) Vision locate returning found=true with y_pct=nil triggers immediate OCR fallback so
+            //     Qwen receives clickable screen_text anchors instead of guessing nonexistent IDs.
+            //  2) Unrequested browser override ("browser":"Safari") while Google Chrome is active is
+            //     stripped so open_url stays in Chrome unless the user explicitly named Safari.
+            let noXYLoop = VoiceAgentLoop()
+            var noXYStep = 0
+            var noXYOCRCalled = false
+            var noXYClickedAnchor = 0
+            noXYLoop.transport = { _, _ in
+                noXYStep += 1
+                if noXYStep == 1 {
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"look_at_screen\",\"query\":\"Chat\",\"region\":\"full\",\"mode\":\"locate\",\"done\":false}"}}]}"#.utf8)
+                }
+                return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"click\",\"target\":\"Chat\",\"anchor_id\":7,\"done\":true}"}}]}"#.utf8)
+            }
+            noXYLoop.localVision = { _, _, _ in
+                AgentVisualFinding(found: true, label: "Chat", xPct: 100.0, yPct: nil, reason: "Chat is visible on the left")
+            }
+            let noXYRT = AgentToolRuntime(
+                observe: { _ in
+                    AgentWorldSnapshot(
+                        frontApp: "Google Chrome", appProfile: "browser", frontWindow: "Home / X",
+                        environment: .init(readability: "partial", embeddedSurface: false, hasSheetOrDialog: false),
+                        tabs: [.init(index: 1, title: "Home / X", active: true)],
+                        controls: [], runningApps: ["Google Chrome"], installedApps: [],
+                        frontPID: 826, frontWindowID: 8260, sceneRevision: 1
+                    )
+                },
+                readScreen: { _ in
+                    noXYOCRCalled = true
+                    return [.init(id: 7, text: "Chat", x: 157, y: 318)]
+                },
+                captureScreen: { _ in
+                    AgentVisualFrame(
+                        jpegData: Data([0xFF, 0xD8]), width: 1200, height: 800,
+                        bounds: CGRect(x: 0, y: 0, width: 1200, height: 800),
+                        windowID: 8260, pid: 826, appName: "Google Chrome", redactedCount: 0
+                    )
+                },
+                execute: { call, _, _ in
+                    if case .click(_, _, let aid, _) = call { noXYClickedAnchor = aid ?? 0 }
+                    return "Clicked Chat"
+                },
+                confirm: { _, _ in true },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            _ = try await noXYLoop.run("click on chat", server: .m5, runtime: noXYRT, useLocalGemma: false)
+            precondition(noXYOCRCalled && noXYClickedAnchor == 7,
+                         "Vision locate with nil y_pct must fall back to OCR so Qwen clicks anchor #7 (ocr=\(noXYOCRCalled), clicked=\(noXYClickedAnchor))")
+
+            let chromeBrowserLoop = VoiceAgentLoop()
+            var receivedBrowser: String? = "UNSET"
+            chromeBrowserLoop.transport = { _, _ in
+                return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"open_url\",\"url\":\"https://www.youtube.com\",\"browser\":\"Safari\",\"done\":true}"}}]}"#.utf8)
+            }
+            let chromeRT = AgentToolRuntime(
+                observe: { _ in
+                    AgentWorldSnapshot(
+                        frontApp: "Google Chrome", appProfile: "browser", frontWindow: "New Tab",
+                        environment: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: false),
+                        tabs: [.init(index: 1, title: "New Tab", active: true)],
+                        controls: [], runningApps: ["Google Chrome"], installedApps: [],
+                        frontPID: 827, frontWindowID: 8270, sceneRevision: 1
+                    )
+                },
+                readScreen: { _ in [] },
+                execute: { call, _, _ in
+                    if case .openURL(_, let b) = call { receivedBrowser = b }
+                    return "Opened YouTube"
+                },
+                confirm: { _, _ in true },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            _ = try await chromeBrowserLoop.run("open youtube, search for skydive", server: .m5, runtime: chromeRT, useLocalGemma: false)
+            precondition(receivedBrowser == nil,
+                         "Unrequested browser:'Safari' while Chrome is active must be cleared to nil (got \(String(describing: receivedBrowser)))")
+
+            // (8t) Iterative visual-stopping condition ("... until you see ..."):
+            //      press_key(["left"], count: 5, done: true) MUST NOT stop without look_at_screen(mode:"describe")!
+            let untilLoop = VoiceAgentLoop()
+            var untilStep = 0
+            var describeCalled = false
+            untilLoop.transport = { _, _ in
+                untilStep += 1
+                switch untilStep {
+                case 1:
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"press_key\",\"keys\":[\"left\"],\"count\":5,\"done\":true}"}}]}"#.utf8)
+                case 2:
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"look_at_screen\",\"query\":\"video editor full screen\",\"region\":\"full\",\"mode\":\"describe\",\"done\":false}"}}]}"#.utf8)
+                default:
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"reply\",\"text\":\"Found the full-screen video editor.\",\"done\":true}"}}]}"#.utf8)
+                }
+            }
+            untilLoop.localVision = { _, _, _ in
+                describeCalled = true
+                return AgentVisualFinding(found: true, label: "video editor", xPct: nil, yPct: nil, reason: "Full-screen video editor timeline is now visible.")
+            }
+            let untilRT = AgentToolRuntime(
+                observe: { _ in
+                    AgentWorldSnapshot(
+                        frontApp: "Google Chrome", appProfile: "browser", frontWindow: "Meet Skydive in ChatGPT - YouTube",
+                        environment: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: false),
+                        tabs: [.init(index: 1, title: "Meet Skydive in ChatGPT - YouTube", active: true)],
+                        controls: [], runningApps: ["Google Chrome"], installedApps: [],
+                        frontPID: 828, frontWindowID: 8280, sceneRevision: 1
+                    )
+                },
+                readScreen: { _ in [] },
+                captureScreen: { _ in
+                    AgentVisualFrame(
+                        jpegData: Data([0xFF, 0xD8]), width: 1200, height: 800,
+                        bounds: CGRect(x: 0, y: 0, width: 1200, height: 800),
+                        windowID: 8280, pid: 828, appName: "Google Chrome", redactedCount: 0
+                    )
+                },
+                execute: { _, _, _ in "Pressed left ×5" },
+                confirm: { _, _ in true },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            let untilOutcome = try await untilLoop.run("scrab backwards until you see video editor full screen", server: .m5, runtime: untilRT, useLocalGemma: false)
+            precondition(describeCalled && untilStep == 3,
+                         "Iterative 'until you see ...' must block premature done:true on press_key and force visual describe (describe=\(describeCalled), steps=\(untilStep), outcome=\(untilOutcome))")
+
+            // (8u) Safe-set Run 4/5/6/8 fixes: "switch back to rex" instant, single-intent set_slider,
+            //      and "scrub backwards until ..." still refusing set_slider auto-complete.
+            let rexResolve: (String) -> String? = { $0 == "rex" ? "Rex" : nil }
+            precondition(VoiceAgentLoop.instantCommandBeforeObserve("switch back to rex", resolveApp: rexResolve) == .openApp(name: "Rex"),
+                         "'switch back to rex' must execute on zero-LLM instant layer")
+            precondition(VoiceAgentLoop.shouldAutoCompleteSingleIntent(
+                call: .setSlider(percent: 50, target: "seek"),
+                utterance: "scrub to the middle", before: partialBefore, after: partialBefore,
+                stepVerified: true, hasPendingChecklist: false, isQuestion: false, actionsCompleted: 1
+            ), "Single-intent 'scrub to the middle' with set_slider must auto-complete in 1 call")
+            precondition(!VoiceAgentLoop.shouldAutoCompleteSingleIntent(
+                call: .setSlider(percent: 70, target: "seek"),
+                utterance: "scrub back until you see video editor", before: partialBefore, after: partialBefore,
+                stepVerified: true, hasPendingChecklist: false, isQuestion: false, actionsCompleted: 1
+            ), "'until ...' visual-search scrub must NEVER auto-complete on set_slider")
+
+            // (8v) Browser OCR-click with unchanged tab title & unchanged UI must refuse premature done:true
+            //      and surface the honest "active browser tab is still ..." note so Qwen clicks the real link.
+            let navLoop = VoiceAgentLoop()
+            var navStep = 0
+            var navClickedAnchor = 0
+            var sawNoNavNote = false
+            navLoop.transport = { body, _ in
+                navStep += 1
+                let bodyStr = String(data: body, encoding: .utf8) ?? ""
+                if bodyStr.contains("active browser tab is still") { sawNoNavNote = true }
+                switch navStep {
+                case 1:
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"read_screen\",\"scope\":\"window\",\"done\":false}"}}]}"#.utf8)
+                case 2:
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"click\",\"target\":\"OpenAI\",\"anchor_id\":23,\"done\":false}"}}]}"#.utf8)
+                case 3:
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"read_screen\",\"scope\":\"window\",\"done\":false}"}}]}"#.utf8)
+                default:
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"click\",\"target\":\"Meet Skydive in ChatGPT\",\"anchor_id\":24,\"done\":true}"}}]}"#.utf8)
+                }
+            }
+            var navOpened = false
+            let navRT = AgentToolRuntime(
+                observe: { _ in
+                    let title = navOpened ? "Meet Skydive in ChatGPT - YouTube" : "official OpenAI Skydive video - YouTube"
+                    return AgentWorldSnapshot(
+                        frontApp: "Google Chrome", appProfile: "browser", frontWindow: title,
+                        environment: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: false),
+                        tabs: [.init(index: 1, title: title, active: true)],
+                        controls: [], runningApps: ["Google Chrome"], installedApps: [],
+                        frontPID: 829, frontWindowID: 8290, sceneRevision: navOpened ? 2 : 1
+                    )
+                },
+                readScreen: { _ in
+                    [.init(id: 23, text: "OpenAI", x: 300, y: 400),
+                     .init(id: 24, text: "Meet Skydive in ChatGPT", x: 400, y: 360)]
+                },
+                execute: { call, _, _ in
+                    if case .click(_, _, let aid, _) = call {
+                        navClickedAnchor = aid ?? 0
+                        if aid == 24 { navOpened = true }
+                    }
+                    return "Clicked"
+                },
+                confirm: { _, _ in true },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            _ = try await navLoop.run("open video", server: .m5, runtime: navRT, useLocalGemma: false)
+            precondition(sawNoNavNote && navClickedAnchor == 24 && navOpened,
+                         "Unchanged browser tab after OCR click must surface no-nav note and retry until real video link opens (note=\(sawNoNavNote), anchor=\(navClickedAnchor), opened=\(navOpened))")
+
+            // (8w) Conditional stopping criteria ("If you see video editor, stop earlier.") must NOT be
+            //      blocked by isImperativeNegation, while imperative "stop" / "please stop" remain blocked.
+            precondition(!VoiceControl.isImperativeNegation(
+                "scrub video 10%, analyze video, scrub another 10% at the time, continue to the ends. When you analyze video, check if you see video editor. If you see video editor, stop earlier."
+            ), "Positive multi-step instruction with conditional 'if you see ..., stop earlier' must NOT be blocked as negation")
+            precondition(!VoiceControl.isImperativeNegation("scroll down and stop when you see pricing"),
+                         "Conditional 'stop when ...' inside a positive instruction must pass negation guard")
+            precondition(VoiceControl.isImperativeNegation("stop"), "Bare 'stop' must remain blocked")
+            precondition(VoiceControl.isImperativeNegation("please stop now"), "'please stop now' must remain blocked")
+            precondition(VoiceControl.isImperativeNegation("stop scrolling immediately"), "Leading 'stop ...' must remain blocked")
+
+            // (8x) Pure structural multi-clause set_slider continuation (zero English word lists):
+            //      "scrub video 10%, analyze video, scrub another 10%..." MUST NOT stop on Step 1 set_slider(done:true),
+            //      while single-clause "scrub to the middle" still completes in 1 step.
+            precondition(VoiceAgentLoop.isEarlyStepForCompoundGoal(
+                call: .setSlider(percent: 10, target: "seek"),
+                utterance: "scrub video 10%, analyze video, scrub another 10% at the time, continue to the ends. When you analyze video, check if you see video editor. If you see video editor, stop earlier.",
+                actionsCompleted: 1
+            ), "Multi-clause iterative scrub+analyze must NOT terminate on Step 1 set_slider")
+            precondition(!VoiceAgentLoop.isEarlyStepForCompoundGoal(
+                call: .setSlider(percent: 50, target: "seek"),
+                utterance: "scrub to the middle",
+                actionsCompleted: 1
+            ), "Single-clause 'scrub to the middle' must still complete in 1 step")
+
+            // (8y) Iterative 12-subgoal plan headroom + per-control `controls_delta` optimization:
+            //      - parseValidatedPlan preserves up to 12 items (not truncated at 6).
+            //      - encodeDeltaJSON emits compact `controls_delta` when only a slider's value changes
+            //        on an otherwise identical control list (preventing 1,100-token/step bloat).
+            let twelveItems = (1...12).map { #"{"goal":"Step \#($0)","expect":"control_changed"}"# }.joined(separator: ",")
+            let parsed12 = VoiceAgentLoop.parseValidatedPlan(raw: #"{"tool":"set_slider","percent":10,"plan":[\#(twelveItems)]}"#)
+            precondition(parsed12?.count == 12, "parseValidatedPlan must keep up to 12 subgoals (got \(parsed12?.count ?? -1))")
+            let baseCtrls = (1...6).map { i in
+                AgentWorldSnapshot.ControlItem(
+                    id: "c\(i)", label: i == 1 ? "Seek slider" : "Button \(i)",
+                    role: i == 1 ? "AXSlider" : "AXButton",
+                    selectedValue: i == 1 ? "10%" : nil,
+                    x: 100 + i * 20, y: 400
+                )
+            }
+            let updatedCtrls = (1...6).map { i in
+                AgentWorldSnapshot.ControlItem(
+                    id: "c\(i)", label: i == 1 ? "Seek slider" : "Button \(i)",
+                    role: i == 1 ? "AXSlider" : "AXButton",
+                    selectedValue: i == 1 ? "20%" : nil,
+                    x: 100 + i * 20, y: 400
+                )
+            }
+            let snapBeforeSlider = AgentWorldSnapshot(frontApp: "Google Chrome", frontWindow: "YouTube", tabs: [], controls: baseCtrls, runningApps: [], installedApps: [], frontPID: 42, frontWindowID: 7)
+            let snapAfterSlider = AgentWorldSnapshot(frontApp: "Google Chrome", frontWindow: "YouTube", tabs: [], controls: updatedCtrls, runningApps: [], installedApps: [], frontPID: 42, frontWindowID: 7)
+            let sliderDelta = VoiceAgentLoop.encodeDeltaJSON(current: snapAfterSlider, previous: snapBeforeSlider)
+            precondition(sliderDelta.contains("\"controls_delta\"") && sliderDelta.contains("\"Seek slider\"") && !sliderDelta.contains("\"Button 6\""),
+                         "Single slider value update must emit compact controls_delta without re-sending unchanged buttons: \(sliderDelta)")
+
+            // (8z) Date/abbreviation lexical overlap ("October 10" <-> "Oct 10"), positional snapped
+            //      card locate ("second tweet" with verified OCR + reason), unsnapped named blank-space
+            //      escalation, Whisper hint-echo filter, execution barge-in ("stop"/"mute"), and
+            //      Recent history recording for "No matching action" rejections.
+            precondition(VoiceAgentLoop.hasLexicalOverlap(query: "tweet from October 10", label: "Anemll @anemll · Oct 10"),
+                         "'October 10' must match 'Oct 10' via 3-char prefix + numeric token overlap")
+            precondition(!VoiceAgentLoop.isUnrelatedVisualLabel(
+                label: "Anemll @anemll · Oct 10",
+                query: "tweet from October 10",
+                utterance: "click on tweet from October 10",
+                effectiveScope: "window",
+                snapped: true,
+                xPct: 45,
+                yPct: 45,
+                reason: "There is a tweet from October 10."
+            ), "Snapped Oct 10 tweet must NOT be rejected as unrelated")
+            precondition(!VoiceAgentLoop.isUnrelatedVisualLabel(
+                label: "Anemll @anemll · Oct 10",
+                query: "second tweet",
+                utterance: "click on second tweet",
+                effectiveScope: "window",
+                snapped: true,
+                xPct: 50,
+                yPct: 35,
+                reason: "The second tweet in the feed is visible."
+            ), "Verified OCR-snapped window card for positional query ('second tweet') must be accepted via reason overlap")
+            precondition(VoiceAgentLoop.isUnrelatedVisualLabel(
+                label: "Organized",
+                query: "PSE",
+                utterance: "move PSE to misc",
+                effectiveScope: "desktop",
+                snapped: true,
+                xPct: 80,
+                yPct: 40,
+                reason: "PSE is near Organized"
+            ), "Desktop scope must STILL reject unrelated snapped icon labels like 'Organized' for 'PSE'")
+            precondition(VoiceAgentLoop.isUnrelatedVisualLabel(
+                label: "Home",
+                query: "Settings",
+                utterance: "click Settings",
+                effectiveScope: "window",
+                snapped: true,
+                xPct: 10,
+                yPct: 20,
+                reason: "Home button on the left"
+            ), "Unrelated single-word button must remain rejected")
+
+            // Unsnapped named label with .noText (e.g. Gemma guessing "Search" in empty Chrome chrome)
+            // must escalate to remote VL rather than letting Qwen click empty space repeatedly.
+            var searchRemoteCalled = false
+            let searchLoop = VoiceAgentLoop()
+            var searchStep = 0
+            searchLoop.localVision = { _, _, _ in
+                AgentVisualFinding(found: true, label: "Search", xPct: 50, yPct: 35, reason: "Empty top padding")
+            }
+            searchLoop.transport = { body, _ in
+                let s = String(data: body, encoding: .utf8) ?? ""
+                if s.contains("image_url") {
+                    searchRemoteCalled = true
+                    return Data(#"{"choices":[{"message":{"content":"{\"found\":true,\"label\":\"Search\",\"x_pct\":40,\"y_pct\":22,\"reason\":\"Real search box\"}"}}]}"#.utf8)
+                }
+                searchStep += 1
+                if searchStep == 1 {
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"look_at_screen\",\"query\":\"Search\",\"region\":\"top\",\"mode\":\"locate\",\"done\":false}"}}]}"#.utf8)
+                }
+                return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"reply\",\"text\":\"Located search.\",\"done\":true}"}}]}"#.utf8)
+            }
+            let searchRT = AgentToolRuntime(
+                observe: { _ in AgentWorldSnapshot(frontApp: "Google Chrome", frontWindow: "Explore / X", tabs: [], controls: [], runningApps: [], installedApps: []) },
+                readScreen: { _ in [] },
+                captureScreen: { _ in
+                    AgentVisualFrame(
+                        jpegData: Data([0xFF, 0xD8]), width: 1200, height: 800,
+                        bounds: CGRect(x: 0, y: 0, width: 1200, height: 800), windowID: 1, pid: 1, appName: "Google Chrome",
+                        verifyPoint: { xPct, _, _ in xPct < 45 ? .snapped(CGPoint(x: 494, y: 254), matchedText: "Search") : .noText }
+                    )
+                },
+                execute: { _, _, _ in "ok" },
+                confirm: { _, _ in true },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            _ = try await searchLoop.run("click search box", server: .m5, runtime: searchRT, useLocalGemma: false)
+            precondition(searchRemoteCalled, "Unsnapped named 'Search' on blank (.noText) region must escalate to remote VL")
+
+            // Whisper hint-echo filter & execution barge-in + Recent history recording for rejected commands.
+            let sampleHints = ["X", "Rex", "herdr", "anemll", "AnemllForgeMac", "Safari"]
+            precondition(VoiceControl.isWhisperHintEcho("X, rex, herdr, anemll, forge,", hints: sampleHints),
+                         "Comma-separated Whisper hint echo must be ignored")
+            precondition(!VoiceControl.isWhisperHintEcho("open x, click on chat", hints: sampleHints),
+                         "Real multi-clause spoken command with comma must NOT be treated as hint echo")
+            precondition(VoiceControl.executionBargeInAction("stop") == .stop)
+            precondition(VoiceControl.executionBargeInAction("cancel it") == .stop)
+            precondition(VoiceControl.executionBargeInAction("mute") == .mute)
+            precondition(VoiceControl.executionBargeInAction("don't stop scrolling") == nil)
+            precondition(VoiceControl.executionBargeInAction("click on tweet from October 10") == nil)
+
+            let rejLoop = VoiceAgentLoop()
+            rejLoop.recordRejectedCommand(utterance: "don't scroll", reason: "Blocked before planning — No matching action.", app: "Google Chrome")
+            precondition(rejLoop.recentTasks.count == 1 && rejLoop.recentTasks[0].status == "blocked" && rejLoop.recentTasks[0].utterance == "don't scroll",
+                         "Rejected 'No matching action' command must be saved in recentTasks with status='blocked'")
         }
 
         print("AgenticLoopChecks: instant layer, guided step-by-step Yes/No mode, imperative-only negation guard (incl. contrastive X-not-Y), rolling 24s audio window, in-player media verification, Installer/ModelManager + slim JeffV4 + SHA-256 + RAM profile, continuous salience-weighted World Model memory, request identity (35B new/continue/retry), question click-block, bare-homepage & multi-clause & residual-goal continuation, 20-step/16-vision iterative video scrub + un-gridded describe Vision + set_slider/drag/click_at + .noText local Vision, browser-aware open_url + press_key count, Jeff v4 hierarchical schema + EmbeddingGemma 2 hybrid semantic shortlist, SecretRedactor pixel masking, configurable URL API + Keychain/payload/fallback checks, focusedContainer verification, resume from verified step, privacy-safe StepRecord history, DeltaSnapshot cleared/coverage/jitter/window diffs, treeFingerprint + outcome-specific verification + Gemma step 5+ full-snapshot compaction + calm-settle + mismatch hooks, offline local Gemma 4 E2B planner fallback + Qwen-outage failover, window transition OCR reset, dynamic read_screen re-observation, Phase 2B balanced-Jeff fast-path (literal/semantic/escalation/confirm), append-only cross-turn KV prefix cache, Workflow-v2 (Qwen race, GoalChecklist, Blocked-State Guard, Artifact Identity, Wait loop, Jeff Sub-Goal Ranker, Active Menu Surface + Split Button + Bound Target Identity + WF5 Surface-Owner/Region + 36-Control Anchor Survival + Save Destination Guard + Cross-Surface Drag), Qwen activity indicator, post-confirmation continuation, parallel Jeff, Whisper hints, Safari active-tab verify, Order History & Delete safety, look_at_screen Vision + anti-hallucination gate, privacy gate, M5->M6B failover, safety gates, and 22-tool JSON loop passed")

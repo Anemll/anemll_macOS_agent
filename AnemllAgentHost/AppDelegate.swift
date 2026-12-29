@@ -220,10 +220,29 @@ import Combine
         } else if let prompt = argValue("--run-prompt"), !prompt.isEmpty {
             Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .seconds(3))
-                guard let voice = self?.viewModel.voice else { return }
-                voice.typeCommand()
-                voice.edit(prompt)
-                voice.submit()
+                let turns = prompt
+                    .components(separatedBy: "|")
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                for (idx, turn) in turns.enumerated() {
+                    guard let voice = self?.viewModel.voice else { return }
+                    CCTrace.event("autorun.turn_start", ["index": idx + 1, "total": turns.count])
+                    voice.typeCommand()
+                    voice.edit(turn)
+                    voice.submit()
+                    // Wait for the turn to leave .interpreting/.finishing (up to 95 s for long video scrub).
+                    let deadline = ContinuousClock.now + .seconds(95)
+                    try? await Task.sleep(for: .milliseconds(250))
+                    while ContinuousClock.now < deadline {
+                        let p = voice.phase
+                        if p != .interpreting && p != .finishing { break }
+                        try? await Task.sleep(for: .milliseconds(200))
+                    }
+                    CCTrace.event("autorun.turn_end", ["index": idx + 1, "total": turns.count, "autoscroll": voice.isAutoScrolling ? 1 : 0])
+                    if idx + 1 < turns.count {
+                        try? await Task.sleep(for: .seconds(2))
+                    }
+                }
             }
         }
 

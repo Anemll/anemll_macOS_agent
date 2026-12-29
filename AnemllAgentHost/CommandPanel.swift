@@ -56,6 +56,10 @@ final class CommandPanel: NSPanel {
             self?.voice.setHUDCollapsed(false)
             self?.orderOut(nil)
         }
+        voice.collapseHUDOnMute = { [weak self] in
+            guard let self, self.isVisible, self.voice.autoCollapseHUD, self.voice.transcript.isEmpty else { return }
+            self.collapseToPill(manual: false)
+        }
         voice.isPanelVisible = { [weak self] in self?.isVisible ?? false }
         voice.showReply = { [weak self] text in
             guard let self, isVisible || voice.pushToTalkBackground || voice.isAutoScrolling else { return }
@@ -538,7 +542,7 @@ private struct CommandEntry: View {
     }
 
     private var collapsedPill: some View {
-        let latestNeedsAttention = voice.recentCommands.first.map { $0.status == "failed" || $0.status == "awaiting_clarification" } ?? false
+        let latestNeedsAttention = voice.recentCommands.first.map { $0.status == "failed" || $0.status == "awaiting_clarification" || $0.status == "blocked" } ?? false
         let lostConnection = voice.qwenTest && voice.qwenAvailability.unavailable
         let dotColor: Color = {
             if listening { return .green }
@@ -762,7 +766,7 @@ private struct CommandEntry: View {
     }
 
     private var recentHistorySection: some View {
-        let latestNeedsAttention = voice.recentCommands.first.map { $0.status == "failed" || $0.status == "awaiting_clarification" } ?? false
+        let latestNeedsAttention = voice.recentCommands.first.map { $0.status == "failed" || $0.status == "awaiting_clarification" || $0.status == "blocked" } ?? false
         let expanded = showHistory || voice.expandRecentHistory || latestNeedsAttention
         return VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
@@ -784,7 +788,7 @@ private struct CommandEntry: View {
                 .accessibilityIdentifier("ANEMLL.historyToggle")
                 Spacer(minLength: 0)
                 if let latest = voice.recentCommands.first, latestNeedsAttention {
-                    Text(latest.status == "failed" ? "Last failed" : "Needs input")
+                    Text(latest.status == "failed" ? "Last failed" : (latest.status == "blocked" ? "Blocked" : "Needs input"))
                         .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(.orange)
                 }
@@ -878,7 +882,7 @@ private struct CommandEntry: View {
     private func statusColor(for status: String) -> Color {
         switch status {
         case "completed": return .green
-        case "failed", "awaiting_clarification": return .orange
+        case "failed", "awaiting_clarification", "blocked": return .orange
         default: return .blue
         }
     }
@@ -947,7 +951,12 @@ private struct CommandEntry: View {
                         .accessibilityIdentifier("ANEMLL.commandMic")
                     } else {
                         collapseHUDButton
-                        Button { voice.cancel() } label: {
+                        Button {
+                            voice.cancel()
+                            if voice.autoCollapseHUD && voice.transcript.isEmpty {
+                                onCollapse()
+                            }
+                        } label: {
                             Image(systemName:"mic.fill").font(.system(size:14,weight:.semibold))
                                 .foregroundStyle(.green)
                                 .frame(width:26,height:26)

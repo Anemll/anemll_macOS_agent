@@ -345,6 +345,7 @@ final class VoiceControl: ObservableObject {
     var showPanelPassive: (() -> Void)?
     var isPanelVisible: (() -> Bool)?
     var closePanel: (() -> Void)?
+    var collapseHUDOnMute: (() -> Void)?
     var openSettingsPopover: (() -> Void)?
     var releasePanelFocus: (() -> Void)?
     enum ReplyPhase: Equatable, Sendable {
@@ -540,6 +541,12 @@ final class VoiceControl: ObservableObject {
     private var simulateSpeech = false
     #endif
     private var engine: AVAudioEngine?
+    private var bargeInEngine: AVAudioEngine?
+    private var bargeInLevel = VoiceLevel(collectAudio: true, maxSeconds: 6)
+    private var bargeInTimer: Task<Void,Never>?
+    private var bargeInDecoding: Task<Void,Never>?
+    private var lastBargeInVoiced = 0.0
+    private var lastWhisperHints = [String]()
     private var whisperInput = false
     private var decoding: Task<Void,Never>?
     private var captured: VoiceEndpoint?
@@ -1380,9 +1387,169 @@ final class VoiceControl: ObservableObject {
         status = "Microphone muted."
         replyTurnID = UUID()
         emitReply(status, phase: .reply)
+        if autoCollapseHUD && transcript.isEmpty {
+            collapseHUDOnMute?()
+        }
+    }
+
+    enum ExecutionBargeIn: Equatable {
+        case mute
+        case stop
+    }
+
+    /// Exact-match barge-in check for immediate "stop" or "mute" while inference/execution is running.
+    /// Deliberately strict (1-2 word abort/mute utterances only) so room speech never interrupts a task.
+    static func executionBargeInAction(_ text: String) -> ExecutionBargeIn? {
+        if VoiceCommand.isMute(text) { return .mute }
+        let norm = VoiceEndpoint.words(text)
+        guard !norm.isEmpty else { return nil }
+        switch norm {
+        case "stop", "stop it", "stop now", "stop that", "cancel", "cancel it", "cancel that", "abort", "hold on", "wait stop":
+            return .stop
+        default:
+            return nil
+        }
+    }
+
+    /// Detects silent-room Whisper hallucinations that simply echo the comma-separated active
+    /// visible-Space hint prompt (e.g. `"X, rex, herdr, anemll, forge,"`).
+    static func isWhisperHintEcho(_ text: String, hints: [String]) -> Bool {
+        guard !hints.isEmpty, text.contains(",") else { return false }
+        let rawSegments = text.split(separator: ",").map { VoiceEndpoint.words(String($0)) }.filter { !$0.isEmpty }
+        guard rawSegments.count >= 2 else { return false }
+        // Real spoken commands with commas contain multi-word clauses; hint echoes are 1-2 word items.
+        guard rawSegments.allSatisfy({ $0.split(separator: " ").count <= 2 }) else { return false }
+        var hintTokens = Set<String>()
+        for h in hints {
+            let norm = VoiceEndpoint.words(h)
+            if !norm.isEmpty { hintTokens.insert(norm) }
+            for w in norm.split(separator: " ") { hintTokens.insert(String(w)) }
+        }
+        let matched = rawSegments.filter { seg in
+            if hintTokens.contains(seg) { return true }
+            let segWords = seg.split(separator: " ").map(String.init)
+            return segWords.allSatisfy { sw in
+                hintTokens.contains(sw) || (sw.count >= 3 && hintTokens.contains(where: { $0.hasPrefix(sw) || sw.hasPrefix($0) }))
+            }
+        }.count
+        return matched * 2 >= rawSegments.count && matched >= 2
+    }
+
+    private func interruptExecution() {
+        let keepSession = voiceSession
+        let keepPanel = panelOpen
+        stopAutoScroll(silent: true)
+        stopExecutionBargeIn()
+        inverseTab = nil
+        forgetQuestion()
+        clearContext?()
+        reset(keepingSession: keepSession, hideExistingReply: false)
+        stopOpinion()
+        qwen.reset()
+        if qwenTest { qwenStatus = "Ready" }
+        piTarget = nil
+        transcript = ""
+        status = "Stopped."
+        replyTurnID = UUID()
+        emitReply("Stopped.", phase: .reply)
+        if keepSession && keepPanel {
+            nextUtterance()
+        }
+    }
+
+    private func startExecutionBargeIn(id: UUID) {
+        stopExecutionBargeIn()
+        #if COMMAND_PANEL_TESTS
+        if simulateSpeech { return }
+        #endif
+        guard voiceSession, whisper != nil,
+              AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return }
+        let bEngine = AVAudioEngine()
+        let node = bEngine.inputNode
+        let format = node.outputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0 else { return }
+        let bLevel = VoiceLevel(collectAudio: true, maxSeconds: 6)
+        #if compiler(>=6.4)
+        if #available(macOS 27, *) {
+            do {
+                try node.installAudioTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+                    let pcm = AVAudioPCMBuffer(copying: buffer)
+                    bLevel.consume(pcm)
+                }
+            } catch { return }
+        } else {
+            node.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+                bLevel.consume(buffer)
+            }
+        }
+        #else
+        node.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+            bLevel.consume(buffer)
+        }
+        #endif
+        bEngine.prepare()
+        do { try bEngine.start() } catch { return }
+        bargeInEngine = bEngine
+        bargeInLevel = bLevel
+        lastBargeInVoiced = 0.0
+        bargeInTimer = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: 120_000_000) } catch { return }
+                guard let self, self.generation == id,
+                      (self.phase == .interpreting || self.phase == .finishing),
+                      self.bargeInDecoding == nil,
+                      let whisper = self.whisper else { continue }
+                let timing = self.bargeInLevel.snapshot
+                guard timing.voicedSeconds >= 0.14,
+                      timing.voicedSeconds > self.lastBargeInVoiced + 0.12,
+                      (timing.quiet >= 0.18 || timing.voicedSeconds - self.lastBargeInVoiced >= 0.35),
+                      let snap = self.bargeInLevel.capture() else { continue }
+                self.lastBargeInVoiced = snap.timing.voicedSeconds
+                self.bargeInDecoding = Task { [weak self] in
+                    let reading = try? await whisper.transcribe(snap.clip, hints: [])
+                    guard let self, !Task.isCancelled, self.generation == id,
+                          (self.phase == .interpreting || self.phase == .finishing) else { return }
+                    self.bargeInDecoding = nil
+                    guard let reading, !reading.isSilenceHallucination, reading.confidence >= 0.25,
+                          let action = Self.executionBargeInAction(reading.transcript) else { return }
+                    switch action {
+                    case .mute:
+                        CCTrace.event("barge_in.mute", ["confidence_pct": Int(min(1, max(0, reading.confidence)) * 100)], turn: id)
+                        self.mute()
+                    case .stop:
+                        CCTrace.event("barge_in.stop", ["confidence_pct": Int(min(1, max(0, reading.confidence)) * 100)], turn: id)
+                        self.interruptExecution()
+                    }
+                }
+            }
+        }
+    }
+
+    private func stopExecutionBargeIn() {
+        bargeInTimer?.cancel()
+        bargeInTimer = nil
+        bargeInDecoding?.cancel()
+        bargeInDecoding = nil
+        bargeInEngine?.stop()
+        bargeInEngine?.inputNode.removeTap(onBus: 0)
+        bargeInEngine = nil
+        bargeInLevel.discardAudio()
+        lastBargeInVoiced = 0.0
     }
 
     func submit() {
+        if let bargeIn = Self.executionBargeInAction(transcript),
+           phase == .interpreting || phase == .finishing {
+            switch bargeIn {
+            case .mute:
+                CCTrace.event("barge_in.mute", ["typed": 1])
+                mute()
+            case .stop:
+                CCTrace.event("barge_in.stop", ["typed": 1])
+                interruptExecution()
+            }
+            return
+        }
         if whisperInput, phase == .listening {
             checkWhisper(level.snapshot,manual:true)
             return
@@ -1542,26 +1709,38 @@ final class VoiceControl: ObservableObject {
 
     /// Pre-loop stop/speed/direction handler while Doom Scroll is active.
     /// Runs before `isImperativeNegation` so saying "stop" immediately halts scrolling.
-    private func handleAutoScrollVoice(_ text: String, isPartial: Bool) -> Bool {
+    func handleAutoScrollVoice(_ text: String, isPartial: Bool) -> Bool {
         guard isAutoScrolling else { return false }
         let words = VoiceEndpoint.words(text)
         guard !words.isEmpty else { return false }
         let stopPhrases: Set<String> = [
             "stop", "stop scrolling", "stop scroll", "stop doom scroll", "stop doom scrolling",
             "stop auto scroll", "stop auto scrolling", "pause", "pause scrolling",
-            "halt", "cancel", "enough", "wait", "hold on", "freeze"
+            "halt", "cancel", "enough", "wait", "hold on", "freeze",
+            "dont scroll", "don t scroll", "no scroll", "no scrolling",
+            "quit scrolling", "end scroll", "end scrolling"
         ]
-        if stopPhrases.contains(words) || words.hasPrefix("stop ") {
+        let negativeScrollStop = words.contains("scroll") && (
+            words.hasPrefix("dont ") || words.hasPrefix("don t ") ||
+            words.hasPrefix("no ") || words.hasPrefix("quit ") || words.hasPrefix("end ")
+        )
+        if stopPhrases.contains(words) || words.hasPrefix("stop ") || negativeScrollStop {
             stopAutoScroll(reason: "Stopped scrolling.")
             return true
         }
         guard !isPartial else { return false }
-        let fasterPhrases: Set<String> = ["faster", "scroll faster", "go faster", "speed up", "bit faster", "a bit faster"]
+        let fasterPhrases: Set<String> = [
+            "fast", "faster", "scroll fast", "scroll faster", "go fast", "go faster",
+            "speed up", "bit faster", "a bit faster", "more fast", "too slow"
+        ]
         if fasterPhrases.contains(words) {
             _ = adjustAutoScroll(action: "faster")
             return true
         }
-        let slowerPhrases: Set<String> = ["slower", "scroll slower", "go slower", "slow down", "bit slower", "a bit slower"]
+        let slowerPhrases: Set<String> = [
+            "slow", "slower", "scroll slow", "scroll slower", "go slow", "go slower",
+            "slow down", "bit slower", "a bit slower", "more slow", "too fast", "way too fast"
+        ]
         if slowerPhrases.contains(words) {
             _ = adjustAutoScroll(action: "slower")
             return true
@@ -1587,6 +1766,14 @@ final class VoiceControl: ObservableObject {
         answerPending(text: optionIndex == 0 ? "first" : "second")
     }
 
+    #if COMMAND_PANEL_TESTS
+    func testConfigurePendingInVoiceSession(perform: @escaping @MainActor () async throws -> String) {
+        panelOpen = true
+        voiceSession = true
+        ask([.init(name: "Test Action", resolve: perform)])
+    }
+    #endif
+
     private func answerPending(text: String) {
         guard awaitingAnswer, phase != .interpreting, phase != .finishing else { return }
         listeningForPendingAnswer = false
@@ -1600,7 +1787,7 @@ final class VoiceControl: ObservableObject {
                 phase: text == "no" ? .reply : .processing
             )
         }
-        process(text, id: generation, readOnly: false)
+        process(text, id: generation, readOnly: false, fromUI: true)
     }
 
     // Reads can offer a button. Only an explicit switch request can also
@@ -1992,6 +2179,7 @@ final class VoiceControl: ObservableObject {
         let id = generation
         captured = snapshot.timing
         let hints = whisperHints()
+        lastWhisperHints = hints
         status = "Transcribing locally…"
         decoding = Task { [weak self] in
             do {
@@ -2254,6 +2442,39 @@ final class VoiceControl: ObservableObject {
         }
         guard let reading else { return }
         let text = reading.transcript
+        // While Doom Scroll is active, handle stop/speed/direction voice controls immediately
+        // as soon as Whisper finishes (before requestPause 1.2s and before isAmbientNoiseBlip
+        // can discard a crisp ~0.25s "Stop" or "slow" utterance at 35-45% confidence).
+        if isAutoScrolling && !reading.isSilenceHallucination && reading.confidence >= 0.20,
+           handleAutoScrollVoice(text, isPartial: false) {
+            transcript = ""
+            if voiceSession || autoScrollListening { nextUtterance() }
+            return
+        }
+        // Borderline Whisper confidence (42%-54%, e.g. "Doom scroll" at 53%): if the transcript
+        // is an EXACT match for our tiny zero-LLM instant command table, accept it in one pass
+        // instead of rejecting and making the user repeat it 2-3 times.
+        if !verified, !draftInProgress, pending == nil,
+           let fastBorderline = Self.borderlineInstantCommand(
+                text: text,
+                reading: reading,
+                voicedSeconds: captured?.voicedSeconds ?? 0,
+                timing: timing
+           ) {
+            guard !level.snapshot.heardMoreSpeech(than: timing) else { return }
+            stopAudio()
+            guard !level.captureFailed, !level.snapshot.heardMoreSpeech(than: timing) else {
+                transcript = ""
+                fail("Speech continued. Please repeat the whole command.")
+                return
+            }
+            CCTrace.event("whisper.borderline_instant", [
+                "confidence_pct": reading.confidence.isFinite ? Int(min(1, max(0, reading.confidence)) * 100) : 0,
+                "launch": fastBorderline.readOnly ? 0 : 1,
+            ])
+            process(text, id: generation, readOnly: fastBorderline.readOnly)
+            return
+        }
         if !verified, !draftInProgress, pending == nil, !reading.isSilenceHallucination,
            (0.40...1).contains(reading.confidence), (0..<0.35).contains(reading.silence),
            !reading.reliable || offerApp != nil, SpeechChoice.eligible(text),
@@ -2318,40 +2539,34 @@ final class VoiceControl: ObservableObject {
                 CCTrace.event("whisper.retry",["disagreement":1])
                 commandFailed("The two readings disagreed. Please repeat the command.")
             } else {
-                // Genuine multi-word low-confidence speech (30%–54%, e.g. brand/acronym tokens):
-                // forward to the Agentic Planner with uncertainSpeech=true so it can resolve
-                // phonetic ASR typos dynamically against visible windows/installed apps and ask
-                // a safe 1-word Yes/No confirmation instead of silently dropping the command.
-                let wordCount = VoiceEndpoint.words(trimmedText).split(separator: " ").count
-                let agenticReady = useAgenticLoop && agentToolRuntime != nil && (qwenTest || agentLoop.hasLocalPlanner)
-                if pending == nil && agenticReady &&
-                    reading.confidence >= 0.30 && reading.silence < 0.5 &&
-                    (captured?.voicedSeconds ?? 0) >= 0.40 &&
-                    trimmedText.count >= 5 && wordCount >= 2 {
-                    CCTrace.event("whisper.uncertain_to_planner", [
-                        "chars": trimmedText.count,
-                        "words": wordCount,
-                        "confidence_pct": reading.confidence.isFinite ? Int(min(1, max(0, reading.confidence)) * 100) : 0,
-                    ])
-                    stopAudio()
-                    guard !level.captureFailed, !level.snapshot.heardMoreSpeech(than: timing) else {
-                        transcript = ""
-                        fail("Speech continued. Please repeat the whole command.")
-                        return
-                    }
-                    process(text, id: generation, readOnly: true, uncertainASR: true)
+                // While Doom Scroll is active, accept emergency voice controls ("stop", "slower",
+                // "faster", "scroll up/down") even at lower Whisper confidence so short 1-word
+                // "stop" commands never get rejected repeatedly.
+                if isAutoScrolling && reading.confidence >= 0.25 && handleAutoScrollVoice(text, isPartial: false) {
+                    transcript = ""
+                    if voiceSession || autoScrollListening { nextUtterance() }
                     return
                 }
-                // Unclear speech: stay quiet in the inline status bar instead
-                // of popping up a disruptive floating error bubble.
+                // Never forward Whisper-rejected (!reading.reliable) ambient speech to the planner:
+                // low-confidence clips often echo Whisper prompt hints ("anemll, forge, Safari")
+                // and waste multi-step Qwen/Vision turns. Stay quiet in the inline status bar.
                 transcript = ""
-                CCTrace.event("whisper.retry",["disagreement":0])
+                CCTrace.event("whisper.retry", [
+                    "disagreement": 0,
+                    "confidence_pct": reading.confidence.isFinite ? Int(min(1, max(0, reading.confidence)) * 100) : 0,
+                ])
                 status = "Didn’t catch that — listening…"
                 nextUtterance()
             }
             return
         }
         if VoiceCommand.isMute(text) { mute(); return }
+        if Self.isWhisperHintEcho(text, hints: lastWhisperHints) {
+            transcript = ""
+            CCTrace.event("whisper.hint_echo_ignored", ["chars": text.count])
+            nextUtterance()
+            return
+        }
         if isAutoScrolling {
             if handleAutoScrollVoice(text, isPartial: false) {
                 transcript = ""
@@ -2401,6 +2616,9 @@ final class VoiceControl: ObservableObject {
         } else if manual {
             instruction = text
             readOnly = false
+        } else if let fastPause = Self.whisperFastPause(text: text, reading: reading, timing: timing, installed: installed) {
+            instruction = text
+            readOnly = fastPause.readOnly
         } else {
             status = "Running after the pause…"
             guard let pause = timing.confirmedPause(text,installed:installed) else { return }
@@ -2450,6 +2668,76 @@ final class VoiceControl: ObservableObject {
         return found
     }
 
+    /// Accepts borderline Whisper confidence (0.42–0.54) in a single pass ONLY when the
+    /// transcript exactly matches the bounded zero-LLM instant command table (e.g. "Doom scroll",
+    /// "Swipe left", "scroll up", "open rex") so users don't have to repeat exact commands 3 times.
+    static func borderlineInstantCommand(
+        text: String,
+        reading: WhisperReading,
+        voicedSeconds: Double,
+        timing: VoiceEndpoint,
+        resolveInstant: ((String) -> AgentToolCall?)? = nil
+    ) -> (call: AgentToolCall, readOnly: Bool)? {
+        guard !reading.isSilenceHallucination,
+              (0.42..<0.55).contains(reading.confidence),
+              (0..<0.40).contains(reading.silence),
+              voicedSeconds >= 0.25,
+              VoiceCommand.usableText(text),
+              !VoiceCommand.isMute(text),
+              !VoiceCommand.isDictation(text),
+              let instant = resolveInstant?(text) ?? VoiceAgentLoop.instantCommandBeforeObserve(text) else {
+            return nil
+        }
+        if case .openApp = instant {
+            return timing.quiet >= 0.65 ? (instant, false) : nil
+        }
+        return timing.quiet >= 0.45 ? (instant, true) : nil
+    }
+
+    /// Cuts the artificial 0.75–0.87 s post-Whisper wait while preserving `VoiceEndpoint`'s
+    /// full 1.2 s pause for low-confidence or mid-sentence trailing utterances:
+    /// - Tier 1 (quiet >= 0.42 s): exact non-launch instant gestures (`scroll up`, `swipe right`, etc.)
+    /// - Tier 2 (quiet >= 0.65 s): exact instant `open <app>` or tab query
+    /// - Tier 3 (quiet >= 0.68 s): high-confidence (`>= 0.65`) reliable command with non-trailing ending
+    static func whisperFastPause(
+        text: String,
+        reading: WhisperReading,
+        timing: VoiceEndpoint,
+        installed: (String) -> Bool,
+        resolveInstant: ((String) -> AgentToolCall?)? = nil
+    ) -> (readOnly: Bool, tier: Int)? {
+        guard reading.reliable,
+              VoiceCommand.usableText(text),
+              !VoiceCommand.isMute(text),
+              !VoiceCommand.isDictation(text) else { return nil }
+        let words = VoiceEndpoint.words(text).split(separator: " ")
+        guard !words.isEmpty else { return nil }
+        if let instant = resolveInstant?(text) ?? VoiceAgentLoop.instantCommandBeforeObserve(text) {
+            if case .openApp = instant {
+                if timing.quiet >= 0.65 { return (readOnly: false, tier: 2) }
+                return nil
+            }
+            if timing.quiet >= 0.42 { return (readOnly: true, tier: 1) }
+            return nil
+        }
+        if TabQuery.parse(text) != nil, timing.quiet >= 0.65 {
+            return (readOnly: true, tier: 2)
+        }
+        let trailingConnectors: Set<Substring> = [
+            "and", "then", "to", "with", "in", "on", "for", "of", "or",
+            "from", "into", "the", "a", "an", "at", "by", "that", "this"
+        ]
+        if reading.confidence >= 0.65,
+           timing.quiet >= 0.68,
+           let last = words.last, !trailingConnectors.contains(last) {
+            if let name = timing.launchName(text), installed(name) {
+                return (readOnly: false, tier: 3)
+            }
+            return (readOnly: true, tier: 3)
+        }
+        return nil
+    }
+
     private func checkEndpoint(at now: ContinuousClock.Instant = .now) {
         let timing = level.snapshot
         meter = max(level.readMeter(),meter * 0.55)
@@ -2495,6 +2783,12 @@ final class VoiceControl: ObservableObject {
         guard let text else { return }
         // Stop the audio stream immediately. Ignore any queued final callback.
         if VoiceCommand.isMute(text) { mute(); return }
+        if Self.isWhisperHintEcho(text, hints: lastWhisperHints) {
+            transcript = ""
+            CCTrace.event("whisper.hint_echo_ignored", ["chars": text.count])
+            nextUtterance()
+            return
+        }
         self.alternatives = alternatives
         let previous = transcript
         let stableFor = lastRevision.duration(to:.now)
@@ -2642,6 +2936,7 @@ final class VoiceControl: ObservableObject {
         endTimer = nil
         deadline?.cancel()
         deadline = nil
+        stopExecutionBargeIn()
         stopAudio()
     }
 
@@ -3005,12 +3300,27 @@ final class VoiceControl: ObservableObject {
                 || stripped.contains("press cancel")
                 || stripped.contains("hit cancel")
         )
+        // Allow "stop" when used as a conditional stopping criterion inside a positive multi-step
+        // instruction ("... if you see video editor, stop earlier", "scroll until ... and stop when ...")
+        // or an explicit UI control click ("click stop", "press the stop button"), while always
+        // blocking imperative abort commands ("stop", "please stop", "stop scrolling", "stop doing that").
+        let isConditionalOrUIStop = wordSet.contains("stop")
+            && words.count >= 4
+            && words.first != "stop"
+            && !(words.count >= 2 && words[1] == "stop" && ["please", "no", "hey", "ok", "okay", "wait"].contains(words[0]))
+            && (!wordSet.isDisjoint(with: ["if", "when", "until", "once", "button"])
+                || stripped.contains("click stop")
+                || stripped.contains("press stop")
+                || stripped.contains("hit stop"))
         var imperativeBlockers: Set<Substring> = [
             "don", "dont", "never", "without", "avoid", "stop", "cancel",
             "won", "wont", "shouldn", "shouldnt"
         ]
         if isUICancelCommand {
             imperativeBlockers.remove("cancel")
+        }
+        if isConditionalOrUIStop {
+            imperativeBlockers.remove("stop")
         }
         if !wordSet.isDisjoint(with: imperativeBlockers) { return true }
         // Standalone "no" or clause-leading "no ..." (after positive follow-up stripping above)
@@ -3090,7 +3400,10 @@ final class VoiceControl: ObservableObject {
                             directory: DesktopDirectory.Snapshot? = nil) async throws -> String {
         let unmatched = VoiceFailure(directory.map(DesktopDirectory.diagnosticSummary) ??
                                      "No matching action. Name a visible tab, window or installed app.")
-        guard !VoiceCommand.isDictation(text) else { throw unmatched }
+        guard !VoiceCommand.isDictation(text) else {
+            agentLoop.recordRejectedCommand(utterance: text, reason: unmatched.localizedDescription, app: VoiceActions.foregroundApplication()?.localizedName ?? "")
+            throw unmatched
+        }
         // Conjunctions in real labels can look like multiple instructions.
         // Only permit a read-only lookup. Do not relax action eligibility.
         if !ScreenLabels.accepts(text) {
@@ -3098,6 +3411,7 @@ final class VoiceControl: ObservableObject {
             if terms.contains("and"), SpeechChoice.eligible(text),
                ScreenLabels.accepts(terms.filter { $0 != "and" }.joined(separator:" ")),
                let hint = await worldResolve?(text,false) { return hint }
+            agentLoop.recordRejectedCommand(utterance: text, reason: unmatched.localizedDescription, app: VoiceActions.foregroundApplication()?.localizedName ?? "")
             throw unmatched
         }
         // Hop 1: check active app menu bar and cross-app visible windows before
@@ -3296,7 +3610,7 @@ final class VoiceControl: ObservableObject {
 
     private func process(_ text: String, id: UUID, readOnly: Bool = false, clip: SpeechClip? = nil,
                          browserOffer: BrowserInput? = nil, launchOffer: DesktopDirectory.AppEntry? = nil,
-                         uncertainASR: Bool = false, fromPushToTalk: Bool = false) {
+                         uncertainASR: Bool = false, fromPushToTalk: Bool = false, fromUI: Bool = false) {
         logText(whisperInput ? "speech.command" : "panel.command",text)
         listeningForPendingAnswer = false
         if isAutoScrolling && handleAutoScrollVoice(text, isPartial: false) {
@@ -3342,7 +3656,7 @@ final class VoiceControl: ObservableObject {
                 }
             }
         }
-        let typed = !whisperInput && !voiceSession && !readOnly
+        let typed = fromUI || (!whisperInput && !voiceSession && !readOnly)
         let answeringPending = (pending != nil && pending?.answer(text) != nil)
         clearSpokenTurn = whisperInput && (
             (verified && (reading?.confidence ?? 0) >= (answeringPending ? 0.55 : 0.70)) ||
@@ -3359,9 +3673,11 @@ final class VoiceControl: ObservableObject {
         CCTrace.event("turn.start",["speech":whisperInput ? 1:0,"chars":text.count,"qwen":qwenTest ? qwenServer.number:0],turn:id)
         indexing?.cancel()
         indexing = nil
+        let enableBargeIn = voiceSession && whisperInput && !pushToTalkHolding && !fromPushToTalk
         releaseSpeech()
         transcript = text
         phase = .interpreting
+        if enableBargeIn { startExecutionBargeIn(id: id) }
         let tabs = TabQuery.parse(text)
         status = tabs != nil ? "Reading tab titles…" : qwenTest ? "Interpreting command…" :
             "Gemma is interpreting locally. First load may take a minute."
@@ -3387,15 +3703,19 @@ final class VoiceControl: ObservableObject {
                     return
                 }
                 if pending == nil, ["undo","go back","undo tab switch"].contains(VoiceEndpoint.words(text)) {
-                    guard clearTurn, !previewOnly, let undo, .now < undo.until else {
+                    if clearTurn, !previewOnly, let undo, .now < undo.until {
+                        let result = try await undo.choice.perform()
+                        guard generation == id else { return }
+                        CCTrace.event("tabs.voice_undo")
+                        complete(result,status:result)
+                        return
+                    }
+                    // Only stop on "No recent tab switch to undo." for explicit tab-undo commands
+                    // or legacy non-agentic mode; let "go back" fall through to browser Back (⌘[).
+                    if VoiceEndpoint.words(text) != "go back" || !agenticOnline {
                         complete("No recent tab switch to undo.",status:"No change.")
                         return
                     }
-                    let result = try await undo.choice.perform()
-                    guard generation == id else { return }
-                    CCTrace.event("tabs.voice_undo")
-                    complete(result,status:result)
-                    return
                 }
                 if let answer = try await replyToQuestion(text) {
                     guard generation == id else { return }
@@ -3418,6 +3738,11 @@ final class VoiceControl: ObservableObject {
                             return
                         }
                         CCTrace.event("route.negation")
+                        agentLoop.recordRejectedCommand(
+                            utterance: text,
+                            reason: "Blocked before planning (negation/abort guard) — No matching action. Nothing changed. Use Edit to rephrase.",
+                            app: VoiceActions.foregroundApplication()?.localizedName ?? ""
+                        )
                         throw VoiceFailure("No matching action. Nothing changed.")
                     }
                     stopOpinion()
@@ -3685,6 +4010,11 @@ final class VoiceControl: ObservableObject {
                 if !draft, !question,
                    !Set(TabQuery.instructionWords(text).split(separator:" ")).isDisjoint(with:["not","no","never","don","dont","without","avoid","stop","cancel"]) {
                     CCTrace.event("route.negation")
+                    agentLoop.recordRejectedCommand(
+                        utterance: text,
+                        reason: "Blocked before planning (negation/abort guard) — No matching action. Nothing changed. Use Edit to rephrase.",
+                        app: VoiceActions.foregroundApplication()?.localizedName ?? ""
+                    )
                     throw VoiceFailure("No matching action. Nothing changed.")
                 }
                 let remote = consult(text,question:question && tabs == nil)

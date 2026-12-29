@@ -1953,7 +1953,9 @@ final class PanelTabController {
                 guard !targetTokens.isEmpty, !lineTokens.isEmpty else { return false }
                 return targetTokens.allSatisfy { tok in
                     let t = String(tok)
-                    return lineTokens.contains { lt in lt == t || (t.count >= 4 && dice(t, lt) >= 0.55) }
+                    // Only allow fuzzy bigram snapping on 6+ char tokens (e.g. OCR typo in "Notifications"
+                    // or "Downloads"); never equate distinct short words like "chart" vs "chat" or "save" vs "safe".
+                    return lineTokens.contains { lt in lt == t || (t.count >= 6 && lt.count >= 6 && dice(t, lt) >= 0.66) }
                 }
             }
             if let hit = closest(fuzzyHits) {
@@ -2940,7 +2942,7 @@ final class PanelTabController {
                     slider = Self.findExposedSlider(pid: pid, windowBounds: win.bounds, windowID: win.id, targetHint: targetHint)
                 }
                 guard let slider else {
-                    throw VoiceFailure("No exposed AXSlider found in \(appName) — do not guess blind click_at coordinates; focus the player and use keyboard seek keys (press_key [\"5\"] for 50% or [\"right\"]/[\"left\"]) or call look_at_screen to locate the visible scrubber first.")
+                    throw VoiceFailure("No exposed AXSlider found in \(appName) — do not guess blind click_at coordinates; use keyboard seek keys directly via press_key: [\"0\"] for start, [\"5\"] for 50%, [\"9\"] or [\"end\"] for end, [\"left\"]/[\"j\"] to seek back, [\"right\"]/[\"l\"] to seek forward (prefer press_key over look_at_screen).")
                 }
                 let clamped = max(0.0, min(100.0, percent))
                 let frac = clamped / 100.0
