@@ -421,8 +421,8 @@ import Combine
         return image
     }
 
-    private func makeStatusBarSymbol(_ name: String, color: NSColor, accessibilityDescription: String) -> NSImage? {
-        let config = NSImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
+    private func makeStatusBarSymbol(_ name: String, color: NSColor, pointSize: CGFloat = 13, accessibilityDescription: String) -> NSImage? {
+        let config = NSImage.SymbolConfiguration(pointSize: pointSize, weight: .semibold)
             .applying(NSImage.SymbolConfiguration(paletteColors: [color]))
         guard let image = NSImage(systemSymbolName: name, accessibilityDescription: accessibilityDescription)?
             .withSymbolConfiguration(config) else {
@@ -432,27 +432,63 @@ import Combine
         return image
     }
 
+    /// Compact menu-bar icon pairing the ANEMLL robot logo with a crisp status symbol
+    /// (e.g. microphone while listening, sparkles while Qwen/Vision is active) — no wide text label.
+    private func makeStatusBarLogoWithSymbol(
+        isRunning: Bool,
+        symbolName: String,
+        symbolColor: NSColor,
+        accessibilityDescription: String
+    ) -> NSImage {
+        let logo = makeStatusBarIcon(isRunning: isRunning)
+        guard let badge = makeStatusBarSymbol(symbolName, color: symbolColor, pointSize: 12.5, accessibilityDescription: accessibilityDescription) else {
+            return logo
+        }
+        let gap: CGFloat = 2
+        let badgeSize = badge.size
+        let totalW = ceil(logo.size.width + gap + max(13, badgeSize.width))
+        let totalH: CGFloat = 18
+        let combined = NSImage(size: NSSize(width: totalW, height: totalH), flipped: false) { _ in
+            logo.draw(in: NSRect(x: 0, y: 0, width: logo.size.width, height: totalH))
+            let bx = logo.size.width + gap + (max(13, badgeSize.width) - badgeSize.width) / 2
+            let by = (totalH - badgeSize.height) / 2
+            badge.draw(in: NSRect(x: bx, y: by, width: badgeSize.width, height: badgeSize.height))
+            return true
+        }
+        combined.isTemplate = false
+        combined.accessibilityDescription = accessibilityDescription
+        return combined
+    }
+
     private func updateStatusIcon(isRunning: Bool, activity: AgentPointer.Activity?) {
         guard let button = statusItem.button else { return }
         let voice = viewModel.voice
-        // Keep contentTintColor = nil so macOS draws the menu bar title with native
-        // high-contrast light/dark menu bar appearance (white on dark bar, black on light bar),
-        // while the leading SF Symbol carries a crisp palette accent color.
         button.contentTintColor = nil
         if voice.phase != .idle {
             statusItem.length = NSStatusItem.variableLength
-            button.imagePosition = .imageLeading
+            button.title = ""
+            button.imagePosition = .imageOnly
             if let qwenKind = voice.qwenActiveKind {
-                button.image = makeStatusBarSymbol("sparkles", color: .systemGreen, accessibilityDescription: qwenKind)
-                button.title = " " + qwenKind
+                button.image = makeStatusBarLogoWithSymbol(
+                    isRunning: true,
+                    symbolName: "sparkles",
+                    symbolColor: .systemGreen,
+                    accessibilityDescription: "Anemll Agent Host — \(qwenKind)"
+                )
+                button.toolTip = "Anemll Agent Host — \(qwenKind)"
             } else {
                 let isListening = voice.phase == .listening
                 let symbolName = isListening ? "mic.fill" : "waveform"
                 let accent: NSColor = isListening ? .systemRed : .systemBlue
-                button.image = makeStatusBarSymbol(symbolName, color: accent, accessibilityDescription: voice.status)
-                button.title = isListening ? " Listening" : voice.phase == .interpreting ? " Gemma" : " Voice"
+                let stateText = isListening ? "Listening" : (voice.phase == .interpreting ? "Thinking" : "Voice")
+                button.image = makeStatusBarLogoWithSymbol(
+                    isRunning: true,
+                    symbolName: symbolName,
+                    symbolColor: accent,
+                    accessibilityDescription: "Anemll Agent Host — \(stateText)"
+                )
+                button.toolTip = "Anemll Agent Host — \(stateText)"
             }
-            button.toolTip = "Anemll Agent Host — \(voice.phase == .listening ? "Listening" : "Active")"
             return
         }
         statusItem.length = NSStatusItem.squareLength
