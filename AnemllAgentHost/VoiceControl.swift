@@ -3292,10 +3292,21 @@ final class VoiceControl: ObservableObject {
         let words = stripped.split(separator: " ")
         let wordSet = Set(words)
         // Never swallow explicit UI dialog-dismissal commands ("cancel this dialog", "click cancel",
-        // "you have File dialog open, cancel it") as an agent-abort negation.
+        // "you have File dialog open, cancel it") or compound redirect commands ("cancel that and
+        // use stored connection", "cancel it, open Safari") as a pure agent-abort negation.
         let uiCancelContext: Set<Substring> = ["dialog", "dialogue", "sheet", "popup", "prompt", "window", "button", "alert", "file"]
+        let hasPositiveRedirectAfterCancel: Bool = {
+            guard let idx = words.firstIndex(of: "cancel") else { return false }
+            let afterCancel = words.dropFirst(idx + 1)
+            if let sep = afterCancel.firstIndex(where: { $0 == "and" || $0 == "then" }) {
+                let tail = afterCancel.dropFirst(afterCancel.distance(from: afterCancel.startIndex, to: sep) + 1)
+                return tail.count >= 2 && Set(tail).isDisjoint(with: ["don", "dont", "never", "stop", "cancel", "no", "not"])
+            }
+            return false
+        }()
         let isUICancelCommand = wordSet.contains("cancel") && (
             !wordSet.isDisjoint(with: uiCancelContext)
+                || hasPositiveRedirectAfterCancel
                 || stripped.contains("click cancel")
                 || stripped.contains("press cancel")
                 || stripped.contains("hit cancel")

@@ -39,14 +39,14 @@ final class InProcessGemmaVision: @unchecked Sendable {
     var isLoaded: Bool { stateLock.withLock { engine != nil } }
 
     private static let visualBudget = 140
-    private static let describeVisualBudget = 160
+    private static let describeVisualBudget = 200
     private static let expectedVisionBytes = 164_094_920
 
     private static let describeSystemPrompt = """
     You objectively describe what is literally visible inside the main content or video player area of a macOS screenshot.
     Ignore the browser tab bar, address bar, and sidebar video recommendations.
     Reply with ONE short JSON object and nothing else:
-    {"reason":"1-2 concise, factual sentences naming the exact visible application or website, key on-screen text, and main people or scene"}
+    {"reason":"2 concise, factual sentences naming the exact visible application or website, key on-screen text, and main people, setting, and prominent objects or devices"}
     Never guess or invent elements not clearly visible.
     """
 
@@ -269,7 +269,7 @@ final class InProcessGemmaVision: @unchecked Sendable {
         }
 
         // 3. Stream Core AI ANE decode and stop immediately at the first balanced `}` or cancellation.
-        let limit = describeMode ? 88 : 120
+        let limit = describeMode ? 112 : 120
         var out = [Int32](repeating: 0, count: limit)
         var stats = G4Stats()
         var errBuf = [CChar](repeating: 0, count: 4096)

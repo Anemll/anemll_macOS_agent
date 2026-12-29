@@ -6059,7 +6059,7 @@ final class VoiceAgentLoop {
                         }
                         if let note = try await runVisualLook(
                             query: text,
-                            region: "center",
+                            region: "full",
                             mode: "describe",
                             scope: "window",
                             step: step
