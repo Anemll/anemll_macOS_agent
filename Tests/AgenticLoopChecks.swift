@@ -4627,7 +4627,19 @@ struct AgenticLoopChecks {
                          && pttPayloads[1].lastContent.contains("User command: Open Safari"),
                          "PTT prewarm must warm snapshot with max_tokens=1 and reuse prefix on run(): \(pttPayloads)")
 
-            // (8ad) Inline multimodal planner screenshots + paired OCR line edges + post-drag glance + drag_select parsing.
+            // (8ad) Inline multimodal planner screenshots + paired OCR line edges + box coords + long-line preservation + post-selection glance.
+            let wideLine = "You're right, and that points at what is actually wrong. Nothing about the task is hard; the agent attempts it with far less information than you have."
+            let sanitizedWide = AgentWorldSnapshot.OCRItem.sanitizeText(wideLine)
+            precondition(sanitizedWide != nil && sanitizedWide!.hasPrefix("You're right, and that points") && sanitizedWide!.hasSuffix("…") && sanitizedWide!.count == 96,
+                         "Wide prose OCR line (>80 chars) must be preserved via truncation instead of dropped: \(String(describing: sanitizedWide))")
+            precondition(AgentWorldSnapshot.OCRItem.sanitizeText("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig") == nil,
+                         "Secret OCR line must still be redacted")
+            precondition(AgentWorldSnapshot.OCRItem.sanitizeText("contact alice@example.com for details") == nil,
+                         "Email OCR line must still be filtered")
+            let boxedItem = AgentWorldSnapshot.OCRItem(id: 25, text: "You're right", pos: "top", box: "21-91%,14%", x: 400, y: 140, x1: 210, x2: 910)
+            let boxedJSON = String(data: try JSONEncoder().encode(boxedItem), encoding: .utf8) ?? ""
+            precondition(boxedJSON.contains("\"box\":\"21-91%,14%\"") && !boxedJSON.contains("\"pos\""),
+                         "OCRItem with box must encode compact window-relative box and omit coarse pos: \(boxedJSON)")
             let parsedDragSelect = AgentToolCall.parse(raw: #"{"tool":"drag_select","from_id":35,"to_id":80}"#)
             precondition(parsedDragSelect == .drag(fromXPct: 0, fromYPct: 0, toXPct: 0, toYPct: 0, fromAnchorID: 35, fromControlID: nil, toAnchorID: 80, toControlID: nil, mode: "select"),
                          "drag_select with from_id/to_id must parse with mode='select': \(String(describing: parsedDragSelect))")
@@ -4644,11 +4656,11 @@ struct AgenticLoopChecks {
                 let raw = String(data: body, encoding: .utf8) ?? ""
                 if mmStep == 1 {
                     step1HadImage = raw.contains("data:image\\/jpeg;base64,") || raw.contains("data:image/jpeg;base64,")
-                    step1HadOCR = raw.contains("How to improve further") && raw.contains("from the test set.")
+                    step1HadOCR = raw.contains("How to improve further") && raw.contains("from the test set.") && raw.contains("21-72%,40%")
                     return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"drag\",\"from_anchor_id\":1,\"to_anchor_id\":2,\"mode\":\"select\",\"done\":false}"}}]}"#.utf8)
                 }
                 if mmStep == 2 {
-                    step2HadPostDragImage = raw.contains("Post-drag verification screenshot") && (raw.contains("data:image\\/jpeg;base64,") || raw.contains("data:image/jpeg;base64,"))
+                    step2HadPostDragImage = raw.contains("Post-selection verification screenshot") && (raw.contains("data:image\\/jpeg;base64,") || raw.contains("data:image/jpeg;base64,"))
                     return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"press_key\",\"keys\":[\"cmd\",\"c\"],\"done\":true}"}}]}"#.utf8)
                 }
                 return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"reply\",\"text\":\"Copied.\",\"done\":true}"}}]}"#.utf8)
@@ -4664,8 +4676,8 @@ struct AgenticLoopChecks {
                 },
                 readScreen: { _ in
                     [
-                        .init(id: 1, text: "How to improve further", pos: "center", x: 300, y: 400, x1: 200, x2: 400),
-                        .init(id: 2, text: "from the test set.", pos: "center", x: 300, y: 700, x1: 200, x2: 360)
+                        .init(id: 1, text: "How to improve further", pos: "center", box: "21-72%,40%", x: 300, y: 400, x1: 200, x2: 400),
+                        .init(id: 2, text: "from the test set.", pos: "center", box: "21-50%,70%", x: 300, y: 700, x1: 200, x2: 360)
                     ]
                 },
                 captureScreen: { _ in AgentVisualFrame(jpegData: Data([0xFF, 0xD8, 0xFF]), cleanJpegData: Data([0xFF, 0xD8, 0xFF, 0xE0]), width: 1280, height: 800, bounds: CGRect(x: 0, y: 0, width: 1280, height: 800), windowID: 420, pid: 42, appName: "Rex", redactedCount: 0, verifyPoint: nil) },
@@ -4680,6 +4692,55 @@ struct AgenticLoopChecks {
             _ = try await mmLoop.run("drag-select the message and copy it", server: .m6, runtime: mmRT, useLocalGemma: false)
             precondition(step1HadImage && step1HadOCR && step2HadPostDragImage,
                          "Inline multimodal planner must attach image+OCR on Step 1 and post-drag image on Step 2 (img1=\(step1HadImage), ocr1=\(step1HadOCR), img2=\(step2HadPostDragImage))")
+
+            // (8ae) No-op scroll detection on opaque/partial surface + delta omits unchanged screen_text.
+            let scrollLoop = VoiceAgentLoop()
+            scrollLoop.enableInlineMultimodalVision = true
+            var scrollStep = 0
+            var step2SawNoopMsg = false
+            var step2HadDupImage = false
+            var step2OmittedSameOCR = false
+            scrollLoop.transport = { body, _ in
+                scrollStep += 1
+                let raw = String(data: body, encoding: .utf8) ?? ""
+                if scrollStep == 1 {
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"scroll\",\"direction\":\"down\",\"done\":false}"}}]}"#.utf8)
+                }
+                if scrollStep == 2 {
+                    step2SawNoopMsg = raw.contains("did not move after scrolling down")
+                    // Only Step 1 message should contain the image; Step 2 must NOT attach a duplicate image!
+                    let imgCount = raw.components(separatedBy: "base64,").count - 1
+                    step2HadDupImage = imgCount > 1
+                    // Step 2 delta JSON must omit identical screen_text!
+                    let lastUserChunk = raw.components(separatedBy: "Tool result:").last ?? ""
+                    step2OmittedSameOCR = !lastUserChunk.contains("screen_text")
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"reply\",\"text\":\"At bottom.\",\"done\":true}"}}]}"#.utf8)
+                }
+                return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"reply\",\"text\":\"Done.\",\"done\":true}"}}]}"#.utf8)
+            }
+            let fixedOCR: [AgentWorldSnapshot.OCRItem] = [
+                .init(id: 1, text: "First line of message", pos: "top", box: "21-80%,15%", x: 400, y: 150, x1: 210, x2: 800),
+                .init(id: 2, text: "Last line of message", pos: "bottom", box: "21-70%,80%", x: 400, y: 800, x1: 210, x2: 700),
+            ]
+            let scrollRT = AgentToolRuntime(
+                observe: { _ in
+                    AgentWorldSnapshot(
+                        frontApp: "Rex", appProfile: "terminal", frontWindow: "M5.net: macOS_agent",
+                        environment: .init(readability: "partial", embeddedSurface: false, hasSheetOrDialog: false),
+                        tabs: [], controls: [], runningApps: ["Rex"], installedApps: ["Rex"],
+                        frontPID: 42, frontWindowID: 420
+                    )
+                },
+                readScreen: { _ in fixedOCR },
+                captureScreen: { _ in AgentVisualFrame(jpegData: Data([0xFF, 0xD8, 0xFF]), cleanJpegData: Data([0xFF, 0xD8, 0xFF, 0xE0]), width: 1024, height: 680, bounds: CGRect(x: 0, y: 0, width: 1024, height: 680), windowID: 420, pid: 42, appName: "Rex", redactedCount: 0, verifyPoint: nil) },
+                execute: { _, _, _ in "Scrolled down in Rex." },
+                confirm: { _, _ in },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            _ = try await scrollLoop.run("scroll down and read", server: .m6, runtime: scrollRT, useLocalGemma: false)
+            precondition(step2SawNoopMsg && !step2HadDupImage && step2OmittedSameOCR,
+                         "No-op scroll must notify planner, skip duplicate screenshot, and omit identical screen_text (noop=\(step2SawNoopMsg), dupImg=\(step2HadDupImage), omittedOCR=\(step2OmittedSameOCR))")
         }
 
         print("AgenticLoopChecks: instant layer, guided step-by-step Yes/No mode, imperative-only negation guard (incl. contrastive X-not-Y), rolling 24s audio window, in-player media verification, Installer/ModelManager + slim JeffV4 + SHA-256 + RAM profile, continuous salience-weighted World Model memory, request identity (35B new/continue/retry), question click-block, bare-homepage & multi-clause & residual-goal continuation, 20-step/16-vision iterative video scrub + un-gridded describe Vision + set_slider/drag/click_at + .noText local Vision, browser-aware open_url + press_key count, Jeff v4 hierarchical schema + EmbeddingGemma 2 hybrid semantic shortlist, SecretRedactor pixel masking, configurable URL API + Keychain/payload/fallback checks, focusedContainer verification, resume from verified step, privacy-safe StepRecord history, DeltaSnapshot cleared/coverage/jitter/window diffs, treeFingerprint + outcome-specific verification + Gemma step 5+ full-snapshot compaction + calm-settle + mismatch hooks, offline local Gemma 4 E2B planner fallback + Qwen-outage failover, window transition OCR reset, dynamic read_screen re-observation, Phase 2B balanced-Jeff fast-path (literal/semantic/escalation/confirm), append-only cross-turn KV prefix cache, Workflow-v2 (Qwen race, GoalChecklist, Blocked-State Guard, Artifact Identity, Wait loop, Jeff Sub-Goal Ranker, Active Menu Surface + Split Button + Bound Target Identity + WF5 Surface-Owner/Region + 36-Control Anchor Survival + Save Destination Guard + Cross-Surface Drag), Qwen activity indicator, post-confirmation continuation, parallel Jeff, Whisper hints, Safari active-tab verify, Order History & Delete safety, look_at_screen Vision + anti-hallucination gate, privacy gate, M5->M6B failover, safety gates, and 22-tool JSON loop passed")

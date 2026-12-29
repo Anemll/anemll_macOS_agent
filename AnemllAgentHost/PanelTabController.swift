@@ -214,8 +214,8 @@ final class PanelTabController {
                   let info = ScreenAndInput.getWindowInfo(windowID:wid),
                   let stamp = ScreenAndInput.WindowStamp(id:wid,pid:pid,info:info), stamp.onScreen,
                   let lines = try? await DisplayReading.visibleLines(stamp) else { return [] }
-            return lines.prefix(128).map { line in
-                DesktopWorldModel.OCRAnchor(text:String(line.text.prefix(135)),x:line.x+line.w/2,
+            return lines.prefix(160).map { line in
+                DesktopWorldModel.OCRAnchor(text:String(line.text.prefix(160)),x:line.x+line.w/2,
                                             y:line.y+line.h/2,w:line.w,confidence:line.confidence)
             }
         }
@@ -1704,27 +1704,35 @@ final class PanelTabController {
         let originX = Int(win.bounds.minX.rounded())
         let originY = Int(win.bounds.minY.rounded())
         let size = win.bounds.size
-        let allItems: [(text: String, pos: String, x: Int, y: Int, x1: Int?, x2: Int?)] = anchors.compactMap { anchor in
-            guard !SecretRedactor.containsSensitiveSecret(anchor.text),
-                  let safeText = QwenPrivacy.name(anchor.text) ?? (anchor.text.count <= 80 && !anchor.text.contains("@") ? anchor.text : nil) else {
+        let allItems: [(text: String, pos: String, box: String?, x: Int, y: Int, x1: Int?, x2: Int?)] = anchors.compactMap { anchor in
+            guard let safeText = AgentWorldSnapshot.OCRItem.sanitizeText(anchor.text) else {
                 return nil
             }
             let pos = Self.spatialPosition(x: anchor.x, y: anchor.y, in: size)
+            let box: String? = {
+                guard size.width > 1, size.height > 1 else { return nil }
+                let leftX = anchor.w > 0 ? max(0, anchor.x - anchor.w / 2) : anchor.x
+                let rightX = anchor.w > 0 ? min(Int(size.width), anchor.x + anchor.w / 2) : anchor.x
+                let x1Pct = max(0, min(100, Int((Double(leftX) / Double(size.width) * 100.0).rounded())))
+                let x2Pct = max(0, min(100, Int((Double(rightX) / Double(size.width) * 100.0).rounded())))
+                let yPct = max(0, min(100, Int((Double(anchor.y) / Double(size.height) * 100.0).rounded())))
+                return "\(x1Pct)-\(x2Pct)%,\(yPct)%"
+            }()
             let cx = originX + anchor.x
             let cy = originY + anchor.y
             let x1 = anchor.w > 0 ? (cx - anchor.w / 2) : nil
             let x2 = anchor.w > 0 ? (cx + anchor.w / 2) : nil
-            return (text: safeText, pos: pos, x: cx, y: cy, x1: x1, x2: x2)
+            return (text: safeText, pos: pos, box: box, x: cx, y: cy, x1: x1, x2: x2)
         }
-        let ocrCap = 96
-        let selected: [(text: String, pos: String, x: Int, y: Int, x1: Int?, x2: Int?)]
+        let ocrCap = 120
+        let selected: [(text: String, pos: String, box: String?, x: Int, y: Int, x1: Int?, x2: Int?)]
         if allItems.count <= ocrCap {
             selected = allItems
         } else {
             // Rank against current + recent utterance while preserving short left-edge
             // UI labels (e.g. sidebar lists) so terminal prose never crowds them out.
             let words: [Substring] = VoiceEndpoint.words(utterance).split(separator: " ").filter { $0.count >= 2 }
-            func score(_ item: (text: String, pos: String, x: Int, y: Int, x1: Int?, x2: Int?)) -> Int {
+            func score(_ item: (text: String, pos: String, box: String?, x: Int, y: Int, x1: Int?, x2: Int?)) -> Int {
                 let terms = VoiceEndpoint.words(item.text).split(separator: " ")
                 var best = 0
                 for term in terms where term.count >= 2 {
@@ -1746,7 +1754,7 @@ final class PanelTabController {
             selected = indices.map { allItems[$0] }
         }
         let numbered: [AgentWorldSnapshot.OCRItem] = selected.enumerated().map { idx, item in
-            .init(id: idx + 1, text: item.text, pos: item.pos, x: item.x, y: item.y, x1: item.x1, x2: item.x2)
+            .init(id: idx + 1, text: item.text, pos: item.pos, box: item.box, x: item.x, y: item.y, x1: item.x1, x2: item.x2)
         }
         CCTrace.event("agent.ocr", ["items": numbered.count, "raw": allItems.count])
         return numbered
@@ -1860,8 +1868,8 @@ final class PanelTabController {
                 imageBounds: regionBounds,
                 sensitiveScreenRects: ocrSecrets
             ) else { return nil }
-            let scaled = CaptureImage(regionImage, maxDimension: 1024, mode: .scale)
-            let cleanJPEG = try? CaptureImage.jpegData(scaled.image, quality: 0.80)
+            let scaled = CaptureImage(regionImage, maxDimension: 896, mode: .scale)
+            let cleanJPEG = try? CaptureImage.jpegData(scaled.image, quality: 0.76)
             let gridded = CaptureImage.annotatedWithGrid(scaled.image) ?? scaled.image
             let jpeg = try CaptureImage.jpegData(gridded, quality: 0.78)
             return AgentVisualFrame(
@@ -2106,8 +2114,8 @@ final class PanelTabController {
                 return nil
             }
             let redactedCount = sensitiveRects.count
-            let scaled = CaptureImage(regionImage, maxDimension: 1024, mode: .scale)
-            let cleanJPEG = try? CaptureImage.jpegData(scaled.image, quality: 0.80)
+            let scaled = CaptureImage(regionImage, maxDimension: 896, mode: .scale)
+            let cleanJPEG = try? CaptureImage.jpegData(scaled.image, quality: 0.76)
             let gridded = CaptureImage.annotatedWithGrid(scaled.image) ?? scaled.image
             let jpeg = try CaptureImage.jpegData(gridded, quality: 0.78)
 
@@ -2978,11 +2986,13 @@ final class PanelTabController {
                 let dragStart = src.point
                 let dragEnd = refinedEnd
                 let hoverMs = isTextSelectDrag ? 0 : 340
-                let useShiftBypass = isTextSelectDrag && snapshot.appProfile == "terminal"
-                let dragFlags: CGEventFlags = useShiftBypass ? .maskShift : []
+                let canUseTUIBlockBypass = isTextSelectDrag
+                    && (snapshot.appProfile == "terminal" || (snapshot.environment.readability != "readable" && snapshot.controls.count <= 12))
                 let beforeDragPB = isTextSelectDrag ? NSPasteboard.general.changeCount : 0
+                // Stage 1: native plain drag first (respects split-pane clipping in Rex/Herdr/editors
+                // with zero sidebar bleed and auto-copies cleanly when TUI mouse reporting is off).
                 let ok = await Task.detached(priority: .userInitiated) {
-                    ScreenAndInput.drag(from: dragStart, to: dragEnd, steps: 24, hoverMs: hoverMs, flags: dragFlags)
+                    ScreenAndInput.drag(from: dragStart, to: dragEnd, steps: 24, hoverMs: hoverMs, flags: [])
                 }.value
                 if let win, !dst.onDesktop {
                     self.cursorOverlay?.indicateAction(to: .screen(refinedEnd, surface: .init(id: win.id, pid: pid)), activity: .press)
@@ -2991,11 +3001,53 @@ final class PanelTabController {
                 if let win { self.world.invalidateWindow(pid: pid, windowID: win.id) }
                 if isTextSelectDrag {
                     try? await Task.sleep(for: .milliseconds(80))
-                    let afterDragPB = NSPasteboard.general.changeCount
+                    var afterDragPB = NSPasteboard.general.changeCount
+                    var usedBlockBypass = false
+                    // Stage 2 (generic TUI mouse-reporting fallback): if plain drag didn't auto-copy
+                    // on a terminal/low-control surface, test a non-mutating Cmd+C; if clipboard STILL
+                    // didn't change, the foreground TUI consumed plain mouse events — retry with
+                    // Shift+Option rectangular block drag bounded strictly to the target pane column
+                    // so we bypass TUI mouse reporting WITHOUT wrapping across any left sidebar!
+                    if afterDragPB == beforeDragPB && canUseTUIBlockBypass {
+                        _ = Self.sendHotkey(["cmd", "c"])
+                        try? await Task.sleep(for: .milliseconds(80))
+                        afterDragPB = NSPasteboard.general.changeCount
+                        if afterDragPB == beforeDragPB {
+                            usedBlockBypass = true
+                            let minY = min(dragStart.y, dragEnd.y) - 10
+                            let maxY = max(dragStart.y, dragEnd.y) + 10
+                            let paneLeft = min(dragStart.x, dragEnd.x)
+                            let maxLineX2 = ocr
+                                .filter { item in
+                                    let iy = CGFloat(item.y)
+                                    let ix1 = CGFloat(item.x1 ?? item.x)
+                                    return iy >= minY && iy <= maxY && ix1 >= paneLeft - 40
+                                }
+                                .compactMap { $0.x2 }
+                                .max()
+                            let blockStart = CGPoint(x: paneLeft, y: dragStart.y)
+                            let blockEndX: CGFloat = {
+                                let candidate = max(dragEnd.x, maxLineX2.map { CGFloat($0 + 6) } ?? dragEnd.x)
+                                if let win { return min(win.bounds.maxX - 4, candidate) }
+                                return candidate
+                            }()
+                            let blockEnd = CGPoint(x: blockEndX, y: dragEnd.y)
+                            _ = await Task.detached(priority: .userInitiated) {
+                                ScreenAndInput.drag(from: blockStart, to: blockEnd, steps: 24, hoverMs: 0, flags: [.maskShift, .maskAlternate])
+                            }.value
+                            try? await Task.sleep(for: .milliseconds(80))
+                            afterDragPB = NSPasteboard.general.changeCount
+                            if afterDragPB == beforeDragPB {
+                                _ = Self.sendHotkey(["cmd", "c"])
+                                try? await Task.sleep(for: .milliseconds(80))
+                                afterDragPB = NSPasteboard.general.changeCount
+                            }
+                        }
+                    }
                     if afterDragPB != beforeDragPB {
                         let chars = NSPasteboard.general.string(forType: .string)?.count ?? 0
-                        CCTrace.event("agent.clipboard_drag", ["changed": 1, "chars": chars, "shift": useShiftBypass ? 1 : 0])
-                        return "Drag-selected from “\(src.label)” to “\(dst.label)” in \(appName) (clipboard auto-copied: \(chars) chars)."
+                        CCTrace.event("agent.clipboard_drag", ["changed": 1, "chars": chars, "shift": usedBlockBypass ? 1 : 0, "block": usedBlockBypass ? 1 : 0])
+                        return "Drag-selected from “\(src.label)” to “\(dst.label)” in \(appName) (clipboard copied: \(chars) chars)."
                     }
                     return "Drag-selected from “\(src.label)” to “\(dst.label)” in \(appName)."
                 }

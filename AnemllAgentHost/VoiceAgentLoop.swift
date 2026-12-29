@@ -224,17 +224,21 @@ struct AgentWorldSnapshot: Codable, Equatable, Sendable {
         let pos: String?
         /// Explicit perception surface: "window", "menu", or "desktop".
         let scope: String?
+        /// Compact window-relative coordinates `"x1-x2%,y%"` (e.g. `"21-88%,18%"`)
+        /// so multimodal planners map visual layout directly to exact `anchor_id` lines.
+        let box: String?
         // Screen coordinates kept on host for verified clicking & line-edge drag selection; omitted from LLM JSON.
         let x: Int
         let y: Int
         let x1: Int?
         let x2: Int?
 
-        init(id: Int = 0, text: String, pos: String? = nil, scope: String? = nil, x: Int, y: Int, x1: Int? = nil, x2: Int? = nil) {
+        init(id: Int = 0, text: String, pos: String? = nil, scope: String? = nil, box: String? = nil, x: Int, y: Int, x1: Int? = nil, x2: Int? = nil) {
             self.id = id
             self.text = text
             self.pos = pos
             self.scope = scope
+            self.box = box
             self.x = x
             self.y = y
             self.x1 = x1
@@ -242,7 +246,7 @@ struct AgentWorldSnapshot: Codable, Equatable, Sendable {
         }
 
         enum CodingKeys: String, CodingKey {
-            case id, text, pos, scope
+            case id, text, pos, box, scope
         }
 
         init(from decoder: Decoder) throws {
@@ -250,6 +254,7 @@ struct AgentWorldSnapshot: Codable, Equatable, Sendable {
             id = try c.decodeIfPresent(Int.self, forKey: .id) ?? 0
             text = try c.decode(String.self, forKey: .text)
             pos = try c.decodeIfPresent(String.self, forKey: .pos)
+            box = try c.decodeIfPresent(String.self, forKey: .box)
             scope = try c.decodeIfPresent(String.self, forKey: .scope)
             x = 0
             y = 0
@@ -261,8 +266,30 @@ struct AgentWorldSnapshot: Codable, Equatable, Sendable {
             var c = encoder.container(keyedBy: CodingKeys.self)
             if id > 0 { try c.encode(id, forKey: .id) }
             try c.encode(text, forKey: .text)
-            if let pos, !pos.isEmpty { try c.encode(pos, forKey: .pos) }
+            if let box, !box.isEmpty {
+                try c.encode(box, forKey: .box)
+            } else if let pos, !pos.isEmpty {
+                try c.encode(pos, forKey: .pos)
+            }
             if let scope, !scope.isEmpty, scope != "window" { try c.encode(scope, forKey: .scope) }
+        }
+
+        /// Privacy-safe OCR text formatter for `screen_text`: preserves every non-secret visible line
+        /// (including wide 80-160+ char terminal/document prose lines) by truncating cleanly instead
+        /// of dropping long lines, while keeping exact full-line `x1..x2` bounds on the host.
+        static func sanitizeText(_ raw: String, maxChars: Int = 96) -> String? {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty,
+                  !SecretRedactor.containsSensitiveSecret(trimmed),
+                  !trimmed.contains("@") else {
+                return nil
+            }
+            if let short = QwenPrivacy.name(trimmed) {
+                return short
+            }
+            guard VoiceCommand.usableText(trimmed) else { return nil }
+            if trimmed.count <= maxChars { return trimmed }
+            return String(trimmed.prefix(max(1, maxChars - 1))) + "…"
         }
     }
 
@@ -1697,7 +1724,7 @@ final class VoiceAgentLoop {
     }
     private var pttWarmTask: Task<Void, Never>? = nil
     private var pttWarmState: PTTWarmState? = nil
-    private static let idleCompactRemoteTokens = 8500
+    private static let idleCompactRemoteTokens = 10500
     private static let idleCompactLocalForgeTokens = 4500
     /// Short circuit-breaker cooldown after repeated planner timeouts/failures (prevents 5x15s stalls).
     private var consecutivePlannerFailures: Int = 0
@@ -1705,7 +1732,7 @@ final class VoiceAgentLoop {
     private var plannerCooldownUntil: ContinuousClock.Instant? = nil
     var plannerFailureThreshold: Int = 2
     var plannerCooldownSeconds: Int = 25
-    private static let maxQwenSessionTokens = 11500
+    private static let maxQwenSessionTokens = 14500
     private static let maxQwenSessionMessages = 64
     private static let maxLocalForgeSessionTokens = 6000
     private static let maxLocalForgeSessionMessages = 32
@@ -2766,8 +2793,8 @@ final class VoiceAgentLoop {
     - {"tool":"switch_tab","index":2} | {"tool":"close_tab"} | {"tool":"close_window","app":"..."} | {"tool":"quit_app","name":"..."}
     - {"tool":"switch_space","direction":"main"|"left"|"right"|"mission_control"} — use `"main"` when `front_fullscreen:true`
     - {"tool":"click","target":"Home","double_click":false,"control_id":"c4"} — pass EITHER `control_id` (from `controls`) OR `anchor_id` (an exact ID from `screen_text`, never invented), never both; `double_click:true` for list rows
-    - {"tool":"click_at","x_pct":35,"y_pct":62,"double_click":false} — window-relative % point ONLY after locating it via `look_at_screen` (never guess blind coordinates)
-    - {"tool":"drag","from_x_pct":15,"from_y_pct":50,"to_x_pct":50,"to_y_pct":50} — or {"tool":"drag","from_anchor_id":35,"to_anchor_id":80,"mode":"select"} (text selection uses exact start-line left edge to end-line right edge; for text taller than one pane, click the start line, scroll to the end, then click the end line with `"shift":true` before `cmd+c`; use `from_anchor_id`/`to_control_id` for desktop/Finder moves)
+    - {"tool":"click_at","x_pct":35,"y_pct":62,"double_click":false} — window-relative % point ONLY from an attached screenshot/`box` or `look_at_screen` (never guess blind coordinates)
+    - {"tool":"drag","from_x_pct":15,"from_y_pct":50,"to_x_pct":50,"to_y_pct":50} — or {"tool":"drag","from_anchor_id":35,"to_anchor_id":80,"mode":"select"} (drags start-line left edge to end-line right edge; use the screenshot + `screen_text` `box` coordinates so selection spans the ENTIRE requested message/block from its very first line to its last body line, excluding trailing status/timing/recap footers; if the start is scrolled above the top of the pane, scroll up first, click its left edge via `click_at` using its `box` x1%/y%, scroll down to the end, then click the end line with `"shift":true` before `cmd+c`; use `from_anchor_id`/`to_control_id` for desktop/Finder moves)
     - {"tool":"set_slider","percent":50,"target":"seek","inspect":false} — set exposed AXSlider 0..100%; `scrub`/`seek` ALWAYS targets a video/media timeline (NEVER page `scroll`): if currently on a video search results page, click/open the matching video first, then prefer `set_slider` (for iterative visual searches across videos, pass `"inspect":true` on `set_slider` or seek `press_key` to seek AND visually describe the new frame in ONE step, avoiding separate `look_at_screen` turns) or focused seek keys (`["9"]`/`["end"]`, `["5"]`, `["left"]`/`["j"]`) if no slider is exposed
     - {"tool":"type_text","text":"...","submit":false,"replace":false} — types into the currently focused field ONLY (click a field first if unfocused; `replace:true` ONLY in browser search/URL bars; never pass a `"target"` key)
     - {"tool":"press_key","keys":["cmd","l"],"count":1} — `count` 1..10 repeats cleanly (`["5"]`, `["9"]`, `["right"]`, `["left"]`, `["j"]`, `["space"]`, `["cmd","p"]`)
@@ -3824,7 +3851,9 @@ final class VoiceAgentLoop {
             windows: surfaceChanged || windowsChanged ? current.windows : nil,
             runningApps: appList(\.runningApps),
             installedApps: appList(\.installedApps),
-            screenText: current.screenText ?? (previous.screenText == nil ? nil : [])
+            screenText: (current.screenText == previous.screenText)
+                ? nil
+                : (current.screenText ?? (previous.screenText == nil ? nil : []))
         )
         if let data = try? JSONEncoder().encode(delta), let s = String(data: data, encoding: .utf8) {
             return s
@@ -3848,7 +3877,8 @@ final class VoiceAgentLoop {
         explicitRetry: Bool,
         openTasksCutoff: ContinuousClock.Instant,
         useLocalGemma: Bool = false,
-        guidedMode: Bool = false
+        guidedMode: Bool = false,
+        resumedAfterConfirmation: Bool = false
     ) async throws -> Outcome {
         let stepLimit = useLocalGemma ? Self.localMaxSteps : Self.maxSteps
         var currentTaskID = initialTaskID
@@ -3905,7 +3935,8 @@ final class VoiceAgentLoop {
         var pendingInlineImageHint: String? = nil
         var lastAutoVisionSurfaceKey: String? = nil
         var inlineImagesAttachedThisTurn = 0
-        let maxInlineImagesPerTurn = 4
+        let maxAutoInlineImagesPerTurn = 5
+        let maxTotalInlineImagesPerTurn = 8
         var narrationRetries = 0
         var lastPromptTokens = 0
         var mismatchRetries = 0
@@ -4441,9 +4472,10 @@ final class VoiceAgentLoop {
 
         var lastSeenFrontApp = initialSnapshot?.frontApp ?? ""
         var lastSeenFrontWindow = initialSnapshot?.frontWindow ?? ""
+        var endedPausedForConfirmation = false
         defer {
             runtime.onQwenActivity?(nil)
-            if !useLocalGemma {
+            if !useLocalGemma && !endedPausedForConfirmation {
                 scheduleIdleCompactionIfNeeded(server: server, lastFrontApp: lastSeenFrontApp, lastFrontWindow: lastSeenFrontWindow)
             }
         }
@@ -4508,7 +4540,7 @@ final class VoiceAgentLoop {
             let autoVisionSurfaceKey = "\(snapshot.frontPID ?? 0):\(snapshot.frontWindowID ?? 0):\(snapshot.frontWindow)"
             let shouldAutoAttachInlineVision = canAttachInlineVision
                 && pendingInlineImageBase64 == nil
-                && inlineImagesAttachedThisTurn < maxInlineImagesPerTurn
+                && inlineImagesAttachedThisTurn < maxAutoInlineImagesPerTurn
                 && isOpaqueOrPartialSurface
                 && !(step == 1 && usedPTTWarmPrefix)
                 && lastAutoVisionSurfaceKey != autoVisionSurfaceKey
@@ -4530,7 +4562,7 @@ final class VoiceAgentLoop {
                 if let frame {
                     let jpeg = frame.cleanJpegData ?? frame.jpegData
                     pendingInlineImageBase64 = jpeg.base64EncodedString()
-                    pendingInlineImageHint = "Attached live screenshot of the front window paired with numbered screen_text lines above. Use exact anchor_id numbers from screen_text (for text drag-select, pass {\"tool\":\"drag\",\"from_anchor_id\":start,\"to_anchor_id\":end,\"mode\":\"select\"})."
+                    pendingInlineImageHint = "Attached live screenshot of the front window paired with numbered screen_text lines (each with window-relative box \"x1-x2%,y%\"). Match visual layout to exact anchor_id numbers. In grouped sidebars/lists where a group header has child items underneath it, click the specific child item label (not a repeated group header). When selecting a message/section, scan UPWARD from the bottom of the last reply all the way to the user prompt / turn boundary (e.g. '>' or '❯' or sender marker) that started that turn — include EVERY paragraph, heading, and numbered/bulleted list below that user prompt (NOT just the final paragraph!), ending on the last body line above any status/timing/recap footer. Only scroll up if the message start is cut off above the top edge; do NOT scroll down if the input prompt/bottom is already visible."
                     CCTrace.event("agent.inline_vision", ["step": step, "bytes": jpeg.count, "reason": 1, "ocr": lastOCR.count])
                 }
             }
@@ -4619,7 +4651,7 @@ final class VoiceAgentLoop {
             // force a COMPLETE current desktop snapshot so the planner never receives a delta referencing
             // discarded intermediate messages.
             let willCompactLocal = useLocalGemma && step > 1 && messages.count >= 9
-            let willCompactRemote = !useLocalGemma && step > 1 && lastPromptTokens >= 11_000
+            let willCompactRemote = !useLocalGemma && step > 1 && lastPromptTokens >= 12_800
             let willCompact = willCompactLocal || willCompactRemote
             let useDeltaForStep = (step > 1 && !willCompact) || (step == 1 && appendingSessionPrefix)
             let snapJSON: String
@@ -5219,6 +5251,7 @@ final class VoiceAgentLoop {
                 if !VoiceCommand.isQuestion(text),
                    step < stepLimit,
                    narrationRetries < 1,
+                   !(resumedAfterConfirmation && stepDone),
                    (!pendingTypedGoals.isEmpty && !(stepDone && visionCalls > 0) && !Self.looksLikeMissingTargetClaim(answer))
                    || Self.looksLikeUnexecutedActionNarration(answer) {
                     narrationRetries += 1
@@ -5432,7 +5465,7 @@ final class VoiceAgentLoop {
                 // into the planner stream (~560 ms, ~98% KV cache hit) instead of calling a separate
                 // cache-evicting `qwen-vl` request! Keep blind local Gemma for `mode == "describe"`
                 // or when inline vision is disabled / budget exhausted.
-                if canAttachInlineVision && mode != "describe" && inlineImagesAttachedThisTurn < maxInlineImagesPerTurn {
+                if canAttachInlineVision && mode != "describe" && inlineImagesAttachedThisTurn < maxTotalInlineImagesPerTurn {
                     let effectiveScope = scope == "desktop" ? "desktop" : "window"
                     runtime.onProgress(effectiveScope == "desktop" ? "Looking at desktop…" : "Looking at screen…")
                     let captured: AgentVisualFrame? = effectiveScope == "desktop"
@@ -6045,20 +6078,47 @@ final class VoiceAgentLoop {
                             runtime.onWorldMismatch?(call.safeHistoryLabel, diag, false)
                         }
                     }
-                    self.mutateTask(id: boundTaskID) {
-                        if let idx = $0.steps.lastIndex(where: { $0.step == step && $0.status == .proposed }) {
-                            $0.steps[idx].status = verifiedAfterConfirm ? .verified : .contradicted
-                            $0.steps[idx].detail = String((verifyNote ?? confirmedResult).prefix(120))
+                    self.mutateTask(id: boundTaskID) { rec in
+                        if let idx = rec.steps.lastIndex(where: { $0.step == step && $0.status == .proposed }) {
+                            rec.steps[idx].status = verifiedAfterConfirm ? .verified : .contradicted
+                            rec.steps[idx].detail = String((verifyNote ?? confirmedResult).prefix(120))
                         } else {
-                            $0.steps.append(.init(step: step, tool: call.safeHistoryLabel, status: verifiedAfterConfirm ? .verified : .contradicted, detail: String((verifyNote ?? confirmedResult).prefix(120))))
+                            rec.steps.append(.init(step: step, tool: call.safeHistoryLabel, status: verifiedAfterConfirm ? .verified : .contradicted, detail: String((verifyNote ?? confirmedResult).prefix(120))))
                         }
-                        $0.pending = verifiedAfterConfirm ? nil : verifyNote
+                        if verifiedAfterConfirm && self.enableGoalChecklist {
+                            let isPasteOrType: Bool = {
+                                if case .typeText = call { return true }
+                                if case .pressKey(let keys, _) = call,
+                                   AgentToolCall.canonicalKeys(keys) == ["cmd", "v"] { return true }
+                                return false
+                            }()
+                            let pendingIndices = rec.checklist.indices.filter { rec.checklist[$0].status == "pending" }
+                            if let idx = pendingIndices.first,
+                               (isPasteOrType || pendingIndices.count == 1) {
+                                rec.checklist[idx].status = "verified"
+                                rec.checklist[idx].evidence = String(confirmedResult.prefix(120))
+                            }
+                        }
+                        rec.pending = verifiedAfterConfirm ? nil : verifyNote
                     }
                     let isTerminalAutoScroll: Bool = {
                         if case .autoScroll = call { return true }
                         return false
                     }()
-                    let shouldContinue = !isTerminalAutoScroll && (!boundDone || !verifiedAfterConfirm) && resumeStep <= stepLimit
+                    let isFinalPasteComplete: Bool = {
+                        guard verifiedAfterConfirm else { return false }
+                        let isPaste: Bool = {
+                            if case .pressKey(let keys, _) = call,
+                               AgentToolCall.canonicalKeys(keys) == ["cmd", "v"] { return true }
+                            return false
+                        }()
+                        guard isPaste else { return false }
+                        guard self.enableGoalChecklist, let rec = self.task(id: boundTaskID), !rec.checklist.isEmpty else {
+                            return false
+                        }
+                        return rec.checklist.allSatisfy { $0.status == "verified" }
+                    }()
+                    let shouldContinue = !isTerminalAutoScroll && !isFinalPasteComplete && (!boundDone || !verifiedAfterConfirm) && resumeStep <= stepLimit
                     if !shouldContinue {
                         self.mutateTask(id: boundTaskID) {
                             let stillPending = self.enableGoalChecklist && $0.checklist.contains(where: { $0.status != "verified" })
@@ -6094,7 +6154,8 @@ final class VoiceAgentLoop {
                         explicitRetry: false,
                         openTasksCutoff: openTasksCutoff,
                         useLocalGemma: useLocalGemma,
-                        guidedMode: guidedMode
+                        guidedMode: guidedMode,
+                        resumedAfterConfirmation: true
                     )
                     switch continuation {
                     case .replied(let msg), .pausedForConfirmation(let msg):
@@ -6107,6 +6168,7 @@ final class VoiceAgentLoop {
                 let hasRealReceipts = !receipts.isEmpty && summarySoFar != "No action taken." && !summarySoFar.hasPrefix("Stopped before completing")
                 let fullPrompt = hasRealReceipts ? summarySoFar + ". " + prompt : prompt
                 recordMemory(goal: text, app: snapshot.frontApp, outcome: fullPrompt)
+                endedPausedForConfirmation = true
                 return .pausedForConfirmation(fullPrompt)
             }
 
@@ -6117,6 +6179,7 @@ final class VoiceAgentLoop {
                 stepRecordIndex = $0.steps.count - 1
             }
             do {
+                let preScrollOCRSignature = lastOCRSignature
                 let result = try await runtime.execute(call, snapshot, false)
                 try Task.checkCancellation()
                 didExecuteAction = true
@@ -6164,21 +6227,81 @@ final class VoiceAgentLoop {
                     return false
                 }()
                 if !keepsWindowOCRLayout {
-                    lastOCR = []
-                    if case .drag = call { lastDesktopOCR = [] }
-                    didReadScreen = false
-                    ocrReadsOnSurface = 0
-                    desktopOCRReadsOnSurface = 0
-                    lastOCRSignature = ""
-                    unchangedConsecutiveOCRReads = 0
-                    consecutiveVisionWithoutAction = 0
-                    failedLocateCallsOnSurface = 0
-                    // Clicking or scrolling inside a low-control/terminal surface can change pane
-                    // contents without changing windowID/title — attach a fresh inline screenshot next step.
-                    switch call {
-                    case .click, .scroll:
-                        if isOpaqueOrPartialSurface { lastAutoVisionSurfaceKey = nil }
-                    default: break
+                    var surfaceOCRUnchanged = false
+                    let checkOpaqueNoop: Bool = {
+                        switch call {
+                        case .scroll, .click: return isOpaqueOrPartialSurface && !preScrollOCRSignature.isEmpty
+                        default: return false
+                        }
+                    }()
+                    if checkOpaqueNoop {
+                        if runtime.settleDelay > .zero {
+                            try? await Task.sleep(for: min(runtime.settleDelay, .milliseconds(160)))
+                        }
+                        let postActionOCR = await runtime.readScreen(ocrQueryContext)
+                        if !postActionOCR.isEmpty {
+                            let postSig = ocrSignature(postActionOCR)
+                            if postSig == preScrollOCRSignature {
+                                surfaceOCRUnchanged = true
+                                lastOCR = postActionOCR
+                                lastOCRSignature = postSig
+                                if case .scroll(let scrollDir, _) = call {
+                                    receipts.append("Screen content did not move after scrolling \(scrollDir) (already at the \(scrollDir) edge) — do NOT scroll \(scrollDir) again.")
+                                    CCTrace.event("agent.scroll_noop", ["step": step])
+                                } else {
+                                    var alreadyActiveTarget = false
+                                    if case .click(let clickedTarget, _, _, _) = call {
+                                        let tNorm = VoiceEndpoint.words(clickedTarget)
+                                        let wNorm = VoiceEndpoint.words(snapshot.frontWindow)
+                                        if !tNorm.isEmpty && (wNorm.contains(tNorm) || snapshot.frontWindow.localizedCaseInsensitiveContains(clickedTarget)) {
+                                            alreadyActiveTarget = true
+                                            mutateTask(id: currentTaskID) { rec in
+                                                if let idx = rec.checklist.firstIndex(where: { $0.status == "pending" }) {
+                                                    rec.checklist[idx].status = "verified"
+                                                    rec.checklist[idx].evidence = "Already on \(snapshot.frontWindow)"
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if alreadyActiveTarget {
+                                        receipts.append("Already on “\(snapshot.frontWindow)” — proceed directly to the next step (do NOT click that tab/pane again).")
+                                    } else {
+                                        receipts.append("Screen content did not change after \(call.previewDescription) — you may already be on that view or clicked a non-switching header; inspect the current screenshot and pick a different target or proceed.")
+                                    }
+                                    CCTrace.event("agent.click_noop", ["step": step, "already_active": alreadyActiveTarget ? 1 : 0])
+                                }
+                            } else {
+                                lastOCR = postActionOCR
+                                lastOCRSignature = postSig
+                                lastAutoVisionSurfaceKey = nil
+                            }
+                        }
+                    }
+                    if !surfaceOCRUnchanged {
+                        let keptFreshOpaqueOCR: Bool = {
+                            switch call {
+                            case .scroll, .click: return checkOpaqueNoop && !lastOCR.isEmpty
+                            default: return false
+                            }
+                        }()
+                        if !keptFreshOpaqueOCR {
+                            lastOCR = []
+                            lastOCRSignature = ""
+                        }
+                        if case .drag = call { lastDesktopOCR = [] }
+                        didReadScreen = false
+                        ocrReadsOnSurface = 0
+                        desktopOCRReadsOnSurface = 0
+                        unchangedConsecutiveOCRReads = 0
+                        consecutiveVisionWithoutAction = 0
+                        failedLocateCallsOnSurface = 0
+                        // Clicking or scrolling inside a low-control/terminal surface can change pane
+                        // contents without changing windowID/title — attach a fresh inline screenshot next step.
+                        switch call {
+                        case .click, .scroll:
+                            if isOpaqueOrPartialSurface { lastAutoVisionSurfaceKey = nil }
+                        default: break
+                        }
                     }
                 }
 
@@ -6672,14 +6795,14 @@ final class VoiceAgentLoop {
                     return false
                 }()
                 if didExecuteAction, !stepDone, canAttachInlineVision,
-                   inlineImagesAttachedThisTurn < maxInlineImagesPerTurn,
+                   inlineImagesAttachedThisTurn < maxTotalInlineImagesPerTurn,
                    shouldPostSelectionGlance {
                     // Post-selection visual verification glance (Claude's #3): let Qwen see the actual
                     // highlight in-stream (~560 ms, 98%+ KV hit) before pressing cmd+c.
                     if let frame = await runtime.captureScreen("full") {
                         let jpeg = frame.cleanJpegData ?? frame.jpegData
                         pendingInlineImageBase64 = jpeg.base64EncodedString()
-                        pendingInlineImageHint = "Post-selection verification screenshot attached: confirm the highlight covers the intended text before pressing cmd+c (or adjust/extend it)."
+                        pendingInlineImageHint = "Post-selection verification screenshot attached: inspect the actual highlight in the image. Scan UPWARD above the highlighted block — if there are still paragraphs, headings, or lists belonging to the SAME reply between the prior user prompt and your highlight, your selection only grabbed a tail paragraph and MUST be re-dragged from the VERY FIRST line of the reply! Also exclude trailing status/timing/recap footers. Only proceed to copy/switch once the highlight spans the ENTIRE requested message."
                         CCTrace.event("agent.inline_vision", ["step": step, "bytes": jpeg.count, "reason": 3])
                     }
                 }

@@ -177,6 +177,19 @@ enum ScreenAndInput {
         return info
     }
 
+    private static func postModifiers(_ flags: CGEventFlags, down: Bool) {
+        if flags.contains(.maskShift),
+           let ev = CGEvent(keyboardEventSource: nil, virtualKey: 56, keyDown: down) {
+            ev.flags = down ? flags : []
+            ev.post(tap: .cghidEventTap)
+        }
+        if flags.contains(.maskAlternate),
+           let ev = CGEvent(keyboardEventSource: nil, virtualKey: 58, keyDown: down) {
+            ev.flags = down ? flags : []
+            ev.post(tap: .cghidEventTap)
+        }
+    }
+
     static func click(at point: CGPoint, button: CGMouseButton = .left, flags: CGEventFlags = []) -> Bool {
         let (downType, upType): (CGEventType, CGEventType) = switch button {
         case .left: (.leftMouseDown, .leftMouseUp)
@@ -190,9 +203,20 @@ enum ScreenAndInput {
 
         down.setIntegerValueField(.mouseEventClickState, value: 1)
         up.setIntegerValueField(.mouseEventClickState, value: 1)
+        let holdMods = flags.contains(.maskShift) || flags.contains(.maskAlternate)
         if !flags.isEmpty {
             down.flags = flags
             up.flags = flags
+        }
+        if holdMods {
+            postModifiers(flags, down: true)
+            usleep(20_000)
+        }
+        defer {
+            if holdMods {
+                usleep(20_000)
+                postModifiers(flags, down: false)
+            }
         }
 
         down.post(tap: .cghidEventTap)
@@ -243,6 +267,7 @@ enum ScreenAndInput {
         else { return false }
         down.setIntegerValueField(.mouseEventClickState, value: 1)
         up.setIntegerValueField(.mouseEventClickState, value: 1)
+        let holdMods = flags.contains(.maskShift) || flags.contains(.maskAlternate)
         if !flags.isEmpty {
             move.flags = flags
             down.flags = flags
@@ -252,6 +277,17 @@ enum ScreenAndInput {
         // 1. Move to source and dwell briefly before pressing down.
         move.post(tap: .cghidEventTap)
         usleep(50_000)
+
+        if holdMods {
+            postModifiers(flags, down: true)
+            usleep(25_000)
+        }
+        defer {
+            if holdMods {
+                usleep(25_000)
+                postModifiers(flags, down: false)
+            }
+        }
 
         // 2. Press down and hold so Finder/AppKit selects the source item cleanly.
         down.post(tap: .cghidEventTap)
