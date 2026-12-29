@@ -1605,6 +1605,11 @@ final class Phase2BWorkflow {
                     tasks[idx].status = .unresolved
                 }
                 return tasks[idx]
+            case .wait(let secs):
+                let delayMs = min(max(Int(secs * 1000), 10), 250)
+                try? await Task.sleep(for: .milliseconds(delayMs))
+                cachedSnapshot = await runtime.observe(queryForRanking)
+                continue
             case .readScreen:
                 if !stepRefreshed && maxRefreshPerStep > 0 {
                     stepRefreshed = true
@@ -1973,6 +1978,13 @@ enum BaselineRunner {
         semanticScorer: VoiceAgentLoop.SemanticScorer? = nil
     ) async throws -> (hostClaimedCompleted: Bool, verifiedSteps: Int, jeffSamples: [[String: Int]], qwenCalls: Int, firstVerifiedMs: Int, totalMs: Int) {
         let loop = VoiceAgentLoop()
+        // Historical pre-v2 baseline control (before exp/workflow-v2 host-owned checklist & guards).
+        loop.enableGoalChecklist = false
+        loop.enableBlockedStateGuard = false
+        loop.enableArtifactTracking = false
+        loop.enableWaitOutcome = false
+        loop.enableJeffSubstituteVeto = false
+        loop.enableMultiStepFastPath = false
         var samples: [[String: Int]] = []
         let qwenCounter = LockedCounter()
         loop.onJeffSample = { samples.append($0) }

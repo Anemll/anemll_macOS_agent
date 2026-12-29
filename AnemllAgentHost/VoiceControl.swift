@@ -2934,7 +2934,7 @@ final class VoiceControl: ObservableObject {
         if tokens.contains("order") { return true }
         let sensitivePhrases = [
             "shut down", "log out", "sign out", "empty trash", "force quit",
-            "close other tabs", "close all tabs", "close all windows"
+            "close all", "close other", "close other tabs", "close all tabs", "close all windows"
         ]
         return sensitivePhrases.contains { norm.contains($0) }
     }
@@ -2975,10 +2975,22 @@ final class VoiceControl: ObservableObject {
         }
         let words = stripped.split(separator: " ")
         let wordSet = Set(words)
-        let imperativeBlockers: Set<Substring> = [
+        // Never swallow explicit UI dialog-dismissal commands ("cancel this dialog", "click cancel",
+        // "you have File dialog open, cancel it") as an agent-abort negation.
+        let uiCancelContext: Set<Substring> = ["dialog", "dialogue", "sheet", "popup", "prompt", "window", "button", "alert", "file"]
+        let isUICancelCommand = wordSet.contains("cancel") && (
+            !wordSet.isDisjoint(with: uiCancelContext)
+                || stripped.contains("click cancel")
+                || stripped.contains("press cancel")
+                || stripped.contains("hit cancel")
+        )
+        var imperativeBlockers: Set<Substring> = [
             "don", "dont", "never", "without", "avoid", "stop", "cancel",
             "won", "wont", "shouldn", "shouldnt"
         ]
+        if isUICancelCommand {
+            imperativeBlockers.remove("cancel")
+        }
         if !wordSet.isDisjoint(with: imperativeBlockers) { return true }
         // Standalone "no" or clause-leading "no ..." (after positive follow-up stripping above)
         // is a refusal, whereas mid-sentence "there is no sound" is descriptive.
@@ -3376,8 +3388,14 @@ final class VoiceControl: ObservableObject {
                 if agenticOnline, let makeRuntime = agentToolRuntime {
                     let requireConfirmForUncertainSpeech = browserOffer != nil || uncertainASR
                     // Universal imperative-only pre-loop negation guard (blocks "don't/do not/never/stop/cancel",
-                    // allows past-tense failure feedback like "you didn't search ..." so the planner can finish the goal).
+                    // allows past-tense failure feedback like "you didn't search ..." and explicit UI dialog
+                    // dismissal like "cancel this dialog"). If auto-scroll is active, "stop" halts scrolling immediately.
                     if Self.isImperativeNegation(text) {
+                        if isAutoScrolling {
+                            stopAutoScroll(reason: "Stopped scrolling.")
+                            complete("Stopped scrolling.", status: "Stopped scrolling.")
+                            return
+                        }
                         CCTrace.event("route.negation")
                         throw VoiceFailure("No matching action. Nothing changed.")
                     }

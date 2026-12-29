@@ -159,7 +159,9 @@ final class PanelTabController {
             AgentToolRuntime(
                 observe: { text in await self?.observeAgentSnapshot(for: text) ?? AgentWorldSnapshot(frontApp: "", frontWindow: "", tabs: [], controls: [], runningApps: [], installedApps: [], screenText: nil) },
                 readScreen: { text in await self?.readAgentScreenOCR(for: text) ?? [] },
+                readDesktopScreen: { text in await self?.readAgentDesktopOCR(for: text) ?? [] },
                 captureScreen: { region in await self?.captureAgentWindowJPEG(region: region) },
+                captureDesktopScreen: { region in await self?.captureAgentDesktopJPEG(region: region) },
                 execute: { call, snapshot, confirmed in
                     guard let self else { throw CancellationError() }
                     return try await self.executeAgentTool(call, snapshot: snapshot, confirmed: confirmed)
@@ -1283,6 +1285,8 @@ final class PanelTabController {
         var menuItems = [String]()
 
         var hasSheetOrDialog = false
+        var hasOpenMenu = false
+        var openMenuItemCount = 0
         var focusedContainer: String? = nil
         var regionCounts = [String: Int]()
         let frontIsPasswordManager = SecretRedactor.isPasswordManager(
@@ -1353,7 +1357,10 @@ final class PanelTabController {
                     guard ctrl.label.count <= 80, let safe = QwenPrivacy.name(ctrl.label) else { return nil }
                     if let exp = frontExposure, !exp.regions.isEmpty, (ctrl.x != 0 || ctrl.y != 0) {
                         let ptRect = CGRect(x: CGFloat(ctrl.x - 1), y: CGFloat(ctrl.y - 1), width: 2, height: 2)
-                        if !exp.contains(ptRect) {
+                        let visibleInParent = exp.contains(ptRect)
+                        let visibleInMenu = (ctrl.container == "menu" || ctrl.role == kAXMenuItemRole)
+                            && AgentPointer.isPointInOwnedTransientOverlay(pid: pid, point: CGPoint(x: ctrl.x, y: ctrl.y), parentBounds: local.bounds)
+                        if !visibleInParent && !visibleInMenu {
                             occludedCount += 1
                             return nil
                         }
@@ -1412,14 +1419,36 @@ final class PanelTabController {
                         label: item.safe,
                         role: item.raw.role,
                         container: item.raw.container,
+                        owner: item.raw.owner,
                         pos: pos,
                         order: ord,
                         near: near,
+                        enabled: item.raw.enabled ? nil : false,
+                        actions: item.raw.actions.isEmpty ? nil : item.raw.actions,
+                        selectedValue: item.raw.selectedValue.flatMap { QwenPrivacy.name($0) },
                         x: item.raw.x,
-                        y: item.raw.y
+                        y: item.raw.y,
+                        isDefault: item.raw.isDefault ? true : nil,
+                        isCancel: item.raw.isCancel ? true : nil
                     ))
                 }
-                if enriched.count <= 36 {
+                let liveMenuControls = enriched.filter { $0.owner == "menu" || $0.container == "menu" || $0.role == kAXMenuItemRole }
+                let hasMenuOverlay = AgentPointer.activePopupMenuExposure(pid: pid, parentBounds: local.bounds) != nil
+                if !liveMenuControls.isEmpty || hasMenuOverlay {
+                    hasOpenMenu = true
+                    openMenuItemCount = liveMenuControls.count
+                }
+                let sheetOwnedControls = enriched.filter { $0.owner == "sheet" }
+                // Active Surface Scoping:
+                // 1) Open popup menu owns input -> scope strictly to live menu items.
+                // 2) Active modal sheet owns input -> prioritize sheet-owned controls (including its
+                //    own sidebar list, Where: popup, Save/Cancel buttons) so parent-window controls
+                //    behind the sheet never crowd out the Save dialog's 36-control budget!
+                if !liveMenuControls.isEmpty {
+                    controlItems = Array(liveMenuControls.prefix(36))
+                } else if hasSheetOrDialog && !sheetOwnedControls.isEmpty {
+                    controlItems = Array(sheetOwnedControls.prefix(36))
+                } else if enriched.count <= 36 {
                     controlItems = enriched
                 } else {
                     // Universal rank-before-cut: always preserve visible interactive input fields
@@ -1508,16 +1537,18 @@ final class PanelTabController {
                 }
             }
             // Include up to 12 utterance-relevant enabled menu paths so the planner doesn't guess.
-            // Filter out transient 3rd-level dynamic history/recent/bookmark entries unless explicitly requested.
+            // Zero hardcoded English allowlists: in native apps, retain 3rd-level menu paths (e.g.
+            // File -> Open Recent -> <host>) for local lexical + EmbeddingGemma ranking; in browsers,
+            // prune massive 3rd-level History/Bookmarks submenus unless a leaf/submenu overlaps the utterance.
             let normUtterance = VoiceEndpoint.words(text)
-            let wantsDynamicHistory = ["recent", "recently", "closed", "bookmark", "bookmarks", "browser history"].contains { normUtterance.contains($0) }
+            let uttWords = Set(normUtterance.split(separator: " ").map(String.init).filter { $0.count >= 2 })
             let enabledMenus = scan.menus.filter { entry in
                 guard entry.enabled else { return false }
-                if !wantsDynamicHistory, entry.path.count >= 3 {
+                if appProfile == "browser", entry.path.count >= 3 {
                     let top = entry.path[0].lowercased()
-                    let sub = entry.path[1].lowercased()
-                    if top == "history" || top == "bookmarks" || sub.contains("recent") {
-                        return false
+                    if top == "history" || top == "bookmarks" {
+                        let entryWords = Set(VoiceEndpoint.words(entry.displayPath).split(separator: " ").map(String.init).filter { $0.count >= 2 })
+                        return !entryWords.isDisjoint(with: uttWords)
                     }
                 }
                 return true
@@ -1551,15 +1582,26 @@ final class PanelTabController {
             hierarchy.append(frontWindowTitle + suffix)
         }
         if hasSheetOrDialog { hierarchy.append("active dialog/sheet") }
+        if hasOpenMenu { hierarchy.append("active popup menu") }
         let regionSummaries: [AgentWorldSnapshot.RegionSummary]? = regionCounts.isEmpty
             ? nil
             : regionCounts.keys.sorted().map { .init(name: $0, count: regionCounts[$0]!) }
+        let desktopExposureNow = AgentPointer.desktopExposure(displayBounds: CGDisplayBounds(CGMainDisplayID()))
+        let desktopDisplayBounds = CGDisplayBounds(CGMainDisplayID())
+        let desktopArea = max(1.0, desktopDisplayBounds.width * desktopDisplayBounds.height)
+        let desktopExposedArea = desktopExposureNow.regions.reduce(0.0) { $0 + ($1.width * $1.height) }
+        let desktopExposedPct = Int(((desktopExposedArea / desktopArea) * 100.0).rounded())
+        let activeSurface: String? = hasOpenMenu ? "menu" : (hasSheetOrDialog ? "sheet" : nil)
         let envContext = AgentWorldSnapshot.EnvironmentContext(
             readability: readability,
             embeddedSurface: embeddedSurface,
             hasSheetOrDialog: hasSheetOrDialog,
             hierarchy: hierarchy,
-            regions: regionSummaries
+            regions: regionSummaries,
+            desktopExposedPct: desktopExposedPct > 0 ? desktopExposedPct : nil,
+            hasOpenMenu: hasOpenMenu ? true : nil,
+            activeSurface: activeSurface,
+            menuItemCount: hasOpenMenu ? openMenuItemCount : nil
         )
 
         let effectiveWindowTitle = frontWindowTitle.isEmpty
@@ -1608,13 +1650,37 @@ final class PanelTabController {
         }
         pages.scene.refresh()
         guard let win = world.model.frontWindow else {
-            CCTrace.event("agent.ocr", ["items": 0, "raw": 0])
-            return []
+            // Zero standard windows on the active Space (e.g. bare Finder desktop):
+            // fall back cleanly to strictly exposed desktop OCR instead of returning empty!
+            return await readAgentDesktopOCR(for: utterance)
         }
         let ocrApp = runtime.applications().first(where: { $0.processIdentifier == win.pid })
         if SecretRedactor.isPasswordManager(bundleID: ocrApp?.bundleIdentifier, appName: win.appName, windowTitle: win.title) {
             CCTrace.event("agent.ocr", ["items": 0, "raw": 0, "blocked_pw_mgr": 1])
             return []
+        }
+        // Active Popup Menu Scope: when an owned popup menu (layer >= 25, e.g. Print sheet's
+        // PDF ▾ NSMenu at layer 101) currently owns input, OCR strictly the active popup menu
+        // surface (including parts extending beyond `win.bounds`) and exclude underlying sheet
+        // buttons so Print/Cancel cannot leak into `screen_text`!
+        if let menuRes = try? await DisplayReading.visiblePopupMenuLines(pid: win.pid, parentBounds: win.bounds, accurate: false),
+           !menuRes.lines.isEmpty {
+            let rawMenuItems: [AgentWorldSnapshot.OCRItem] = menuRes.lines.compactMap { line -> AgentWorldSnapshot.OCRItem? in
+                guard !SecretRedactor.containsSensitiveSecret(line.text),
+                      let safeText = QwenPrivacy.name(line.text) ?? (line.text.count <= 80 && !line.text.contains("@") ? line.text : nil) else {
+                    return nil
+                }
+                let cx = line.x + line.w / 2
+                let cy = line.y + line.h / 2
+                return AgentWorldSnapshot.OCRItem(id: 0, text: safeText, pos: "menu", scope: "menu", x: cx, y: cy)
+            }
+            let menuItems: [AgentWorldSnapshot.OCRItem] = rawMenuItems.prefix(48).enumerated().map { idx, item in
+                AgentWorldSnapshot.OCRItem(id: idx + 1, text: item.text, pos: item.pos, scope: "menu", x: item.x, y: item.y)
+            }
+            if !menuItems.isEmpty {
+                CCTrace.event("agent.ocr", ["items": menuItems.count, "raw": menuRes.lines.count, "menu_scope": 1])
+                return menuItems
+            }
         }
         guard let anchors = await world.ocrProvider?(win.id, win.pid) else {
             CCTrace.event("agent.ocr", ["items": 0, "raw": 0])
@@ -1666,6 +1732,235 @@ final class PanelTabController {
         }
         CCTrace.event("agent.ocr", ["items": numbered.count, "raw": allItems.count])
         return numbered
+    }
+
+    /// Privacy-safe OCR over strictly EXPOSED desktop pixels outside all visible windows,
+    /// password managers, and AnemllAgentHost panels. Uses accurate Apple Vision OCR so small
+    /// two-line desktop icon labels (e.g. right side of desktop) are recovered reliably.
+    private func readAgentDesktopOCR(for utterance: String = "") async -> [AgentWorldSnapshot.OCRItem] {
+        guard CGPreflightScreenCaptureAccess() else {
+            CCTrace.event("agent.ocr_desktop", ["items": 0, "denied": 1])
+            return []
+        }
+        guard let res = try? await DisplayReading.visibleDesktopLines(accurate: true) else {
+            CCTrace.event("agent.ocr_desktop", ["items": 0, "failed": 1])
+            return []
+        }
+        let originX = res.displayBounds.minX
+        let originY = res.displayBounds.minY
+        let size = res.displayBounds.size
+        let allItems: [(text: String, pos: String, x: Int, y: Int)] = res.lines.compactMap { line in
+            guard !SecretRedactor.containsSensitiveSecret(line.text),
+                  let safeText = QwenPrivacy.name(line.text) ?? (line.text.count <= 80 && !line.text.contains("@") ? line.text : nil) else {
+                return nil
+            }
+            let cx = line.x + line.w / 2
+            let cy = line.y + line.h / 2
+            let pos = "desktop " + Self.spatialPosition(x: cx - Int(originX.rounded()), y: cy - Int(originY.rounded()), in: size)
+            return (text: safeText, pos: pos, x: cx, y: cy)
+        }
+        let selected: [(text: String, pos: String, x: Int, y: Int)]
+        if allItems.count <= 48 {
+            selected = allItems
+        } else {
+            let words: [Substring] = VoiceEndpoint.words(utterance).split(separator: " ").filter { $0.count >= 2 }
+            let scored = allItems.enumerated().map { idx, item -> (idx: Int, score: Int) in
+                let terms = VoiceEndpoint.words(item.text).split(separator: " ")
+                var best = 0
+                for t in terms where t.count >= 2 {
+                    for w in words {
+                        if w == t { best = max(best, 100) }
+                        else if t.hasPrefix(w) || w.hasPrefix(t) { best = max(best, 50) }
+                    }
+                }
+                return (idx, best)
+            }
+            let top = scored.sorted { $0.score == $1.score ? $0.idx < $1.idx : $0.score > $1.score }.prefix(48)
+            selected = top.map(\.idx).sorted().map { allItems[$0] }
+        }
+        let numbered = selected.enumerated().map { idx, item in
+            AgentWorldSnapshot.OCRItem(id: 501 + idx, text: item.text, pos: item.pos, scope: "desktop", x: item.x, y: item.y)
+        }
+        CCTrace.event("agent.ocr_desktop", ["items": numbered.count, "raw": allItems.count, "exposed_pct": res.exposedPct])
+        return numbered
+    }
+
+    /// Captures ONLY strictly exposed desktop pixels on the active display (painting EVERY window,
+    /// password manager, and AnemllAgentHost panel solid black) for explicit `scope:"desktop"` Vision.
+    private func captureAgentDesktopJPEG(region: String = "full") async -> AgentVisualFrame? {
+        guard CGPreflightScreenCaptureAccess() else {
+            CCTrace.event("agent.vision_blocked", ["denied": 1, "desktop": 1])
+            return nil
+        }
+        guard !IsSecureEventInputEnabled() else {
+            CCTrace.event("agent.vision_blocked", ["private": 1, "desktop": 1])
+            return nil
+        }
+        let mainID = CGMainDisplayID()
+        let displayBounds = CGDisplayBounds(mainID)
+        guard !displayBounds.isEmpty else { return nil }
+        let view = AgentPointer.desktopExposure(displayBounds: displayBounds)
+        guard !view.regions.isEmpty else {
+            CCTrace.event("agent.vision_blocked", ["covered": 1, "desktop": 1])
+            return nil
+        }
+        do {
+            let capture = try await ScreenCaptureBackend.frameSource(for: .display(mainID))
+            let displayImage = try await capture()
+            try Task.checkCancellation()
+            guard displayBounds == CGDisplayBounds(mainID) else { return nil }
+            let scaleX = CGFloat(displayImage.width) / displayBounds.width
+            let scaleY = CGFloat(displayImage.height) / displayBounds.height
+            guard let ctx = CGContext(
+                data: nil,
+                width: displayImage.width,
+                height: displayImage.height,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return nil }
+            ctx.setFillColor(red: 0, green: 0, blue: 0, alpha: 1)
+            ctx.fill(CGRect(x: 0, y: 0, width: displayImage.width, height: displayImage.height))
+            for r in view.regions {
+                let visible = r.intersection(displayBounds)
+                guard !visible.isEmpty else { continue }
+                let px = (visible.minX - displayBounds.minX) * scaleX
+                let pyTop = (visible.minY - displayBounds.minY) * scaleY
+                let pw = visible.width * scaleX
+                let ph = visible.height * scaleY
+                let subRect = CGRect(x: px, y: pyTop, width: pw, height: ph).integral
+                guard let sub = displayImage.cropping(to: subRect) else { continue }
+                let pyBottom = CGFloat(displayImage.height) - subRect.maxY
+                ctx.draw(sub, in: CGRect(x: subRect.minX, y: pyBottom, width: subRect.width, height: subRect.height))
+            }
+            guard let exposedImage = ctx.makeImage() else { return nil }
+            let (rawRegionImage, regionBounds) = CaptureImage.cropRegion(exposedImage, bounds: displayBounds, region: region)
+            let ocrSecrets = Self.findSensitiveOCRRects(in: rawRegionImage, imageBounds: regionBounds)
+            guard let regionImage = SecretRedactor.maskSensitiveRects(
+                in: rawRegionImage,
+                imageBounds: regionBounds,
+                sensitiveScreenRects: ocrSecrets
+            ) else { return nil }
+            let scaled = CaptureImage(regionImage, maxDimension: 1024, mode: .scale)
+            let cleanJPEG = try? CaptureImage.jpegData(scaled.image, quality: 0.80)
+            let gridded = CaptureImage.annotatedWithGrid(scaled.image) ?? scaled.image
+            let jpeg = try CaptureImage.jpegData(gridded, quality: 0.78)
+            return AgentVisualFrame(
+                jpegData: jpeg,
+                cleanJpegData: cleanJPEG,
+                width: scaled.image.width,
+                height: scaled.image.height,
+                bounds: regionBounds,
+                windowID: 0,
+                pid: 0,
+                appName: "Desktop",
+                redactedCount: ocrSecrets.count,
+                verifyPoint: Self.makeVisualPointVerifier(cleanCrop: regionImage, regionBounds: regionBounds)
+            )
+        } catch {
+            return nil
+        }
+    }
+
+    /// Shared accurate-OCR patch refiner & hallucination guard used by BOTH window and exposed
+    /// desktop Vision captures (`captureAgentWindowJPEG` & `captureAgentDesktopJPEG`).
+    private static func makeVisualPointVerifier(cleanCrop: CGImage, regionBounds: CGRect) -> @Sendable (Double, Double, String) -> AgentVisualVerification {
+        return { xPct, yPct, label in
+            let targetNorm = VoiceEndpoint.words(label)
+            guard targetNorm.count >= 2 else { return .noText }
+            let cw = CGFloat(cleanCrop.width), ch = CGFloat(cleanCrop.height)
+            let rx1 = max(0, (xPct / 100.0 - 0.25)) * cw
+            let ry1 = max(0, (yPct / 100.0 - 0.14)) * ch
+            let rx2 = min(1, (xPct / 100.0 + 0.25)) * cw
+            let ry2 = min(1, (yPct / 100.0 + 0.14)) * ch
+            let patchPx = CGRect(x: rx1, y: ry1, width: max(1, rx2 - rx1), height: max(1, ry2 - ry1)).integral
+            guard let patch = cleanCrop.cropping(to: patchPx) else { return .noText }
+            let patchBounds = CGRect(
+                x: regionBounds.minX + (patchPx.minX / cw) * regionBounds.width,
+                y: regionBounds.minY + (patchPx.minY / ch) * regionBounds.height,
+                width: (patchPx.width / cw) * regionBounds.width,
+                height: (patchPx.height / ch) * regionBounds.height
+            )
+            let req = VNRecognizeTextRequest()
+            req.recognitionLevel = .accurate
+            req.usesLanguageCorrection = false
+            guard (try? VNImageRequestHandler(cgImage: patch, options: [:]).perform([req])) != nil else { return .noText }
+            let lines: [(text: String, norm: String, pt: CGPoint)] = (req.results ?? []).compactMap { obs in
+                guard let s = obs.topCandidates(1).first?.string else { return nil }
+                let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return nil }
+                let bb = obs.boundingBox
+                let pt = CGPoint(
+                    x: patchBounds.minX + bb.midX * patchBounds.width,
+                    y: patchBounds.minY + (1.0 - bb.midY) * patchBounds.height
+                )
+                return (trimmed, VoiceEndpoint.words(trimmed), pt)
+            }
+            guard !lines.isEmpty else { return .noText }
+
+            let sortedLines = lines.sorted { $0.pt.y < $1.pt.y }
+            var groupedPairs = [(text: String, norm: String, pt: CGPoint)]()
+            if sortedLines.count >= 2 {
+                for i in 0..<(sortedLines.count - 1) {
+                    let a = sortedLines[i]
+                    for j in (i + 1)..<sortedLines.count {
+                        let b = sortedLines[j]
+                        let dy = b.pt.y - a.pt.y
+                        if dy > 44 { break }
+                        guard dy >= 4, abs(b.pt.x - a.pt.x) <= 140 else { continue }
+                        let combinedText = "\(a.text) \(b.text)"
+                        let combinedNorm = "\(a.norm) \(b.norm)".trimmingCharacters(in: .whitespaces)
+                        let mid = CGPoint(x: (a.pt.x + b.pt.x) * 0.5, y: (a.pt.y + b.pt.y) * 0.5)
+                        groupedPairs.append((combinedText, combinedNorm, mid))
+                    }
+                }
+            }
+            let candidates = lines + groupedPairs
+            let rawPt = CGPoint(
+                x: regionBounds.minX + (xPct / 100.0) * regionBounds.width,
+                y: regionBounds.minY + (yPct / 100.0) * regionBounds.height
+            )
+            func closest(_ hits: [(text: String, norm: String, pt: CGPoint)]) -> (text: String, norm: String, pt: CGPoint)? {
+                hits.min { hypot($0.pt.x - rawPt.x, $0.pt.y - rawPt.y) < hypot($1.pt.x - rawPt.x, $1.pt.y - rawPt.y) }
+            }
+            if let hit = closest(candidates.filter { $0.norm == targetNorm }) {
+                return .snapped(hit.pt, matchedText: hit.text)
+            }
+            let targetTokens = Set(targetNorm.split(separator: " "))
+            if let hit = closest(candidates.filter {
+                let lt = Set($0.norm.split(separator: " "))
+                return !targetTokens.isEmpty && targetTokens.isSubset(of: lt)
+            }) {
+                return .snapped(hit.pt, matchedText: hit.text)
+            }
+            func bigrams(_ s: String) -> [String] {
+                let chars = Array(s.filter { !$0.isWhitespace })
+                guard chars.count >= 2 else { return [] }
+                return (0..<(chars.count - 1)).map { String([chars[$0], chars[$0 + 1]]) }
+            }
+            func dice(_ a: String, _ b: String) -> Double {
+                let ba = bigrams(a), bb = bigrams(b)
+                guard !ba.isEmpty, !bb.isEmpty else { return 0 }
+                var counts = [String: Int]()
+                for g in ba { counts[g, default: 0] += 1 }
+                var shared = 0
+                for g in bb where (counts[g] ?? 0) > 0 { shared += 1; counts[g]! -= 1 }
+                return Double(2 * shared) / Double(ba.count + bb.count)
+            }
+            let fuzzyHits = candidates.filter { line in
+                let lineTokens = line.norm.split(separator: " ").map(String.init)
+                guard !targetTokens.isEmpty, !lineTokens.isEmpty else { return false }
+                return targetTokens.allSatisfy { tok in
+                    let t = String(tok)
+                    return lineTokens.contains { lt in lt == t || (t.count >= 4 && dice(t, lt) >= 0.55) }
+                }
+            }
+            if let hit = closest(fuzzyHits) {
+                return .snapped(hit.pt, matchedText: hit.text)
+            }
+            return .mismatch(observedText: lines.map(\.text))
+        }
     }
 
     /// Captures ONLY the exposed, visible pixels of the active front window
@@ -1796,123 +2091,7 @@ final class PanelTabController {
             let gridded = CaptureImage.annotatedWithGrid(scaled.image) ?? scaled.image
             let jpeg = try CaptureImage.jpegData(gridded, quality: 0.78)
 
-            // Fast (<30 ms) accurate OCR patch verifier on the clean un-gridded crop:
-            // 1) snaps Vision's grid-guided (x_pct, y_pct) onto the exact text box center
-            //    when a matching label exists within ±14% vertically / ±25% horizontally;
-            // 2) rejects hallucinated VLM labels when the pixels clearly show unrelated text.
-            let cleanCrop = regionImage
-            let verifier: @Sendable (Double, Double, String) -> AgentVisualVerification = { xPct, yPct, label in
-                let targetNorm = VoiceEndpoint.words(label)
-                guard targetNorm.count >= 2 else { return .noText }
-                let cw = CGFloat(cleanCrop.width), ch = CGFloat(cleanCrop.height)
-                let rx1 = max(0, (xPct / 100.0 - 0.25)) * cw
-                let ry1 = max(0, (yPct / 100.0 - 0.14)) * ch
-                let rx2 = min(1, (xPct / 100.0 + 0.25)) * cw
-                let ry2 = min(1, (yPct / 100.0 + 0.14)) * ch
-                let patchPx = CGRect(x: rx1, y: ry1, width: max(1, rx2 - rx1), height: max(1, ry2 - ry1)).integral
-                guard let patch = cleanCrop.cropping(to: patchPx) else { return .noText }
-                let patchBounds = CGRect(
-                    x: regionBounds.minX + (patchPx.minX / cw) * regionBounds.width,
-                    y: regionBounds.minY + (patchPx.minY / ch) * regionBounds.height,
-                    width: (patchPx.width / cw) * regionBounds.width,
-                    height: (patchPx.height / ch) * regionBounds.height
-                )
-                let req = VNRecognizeTextRequest()
-                req.recognitionLevel = .accurate
-                req.usesLanguageCorrection = false
-                guard (try? VNImageRequestHandler(cgImage: patch, options: [:]).perform([req])) != nil else { return .noText }
-                let lines: [(text: String, norm: String, pt: CGPoint)] = (req.results ?? []).compactMap { obs in
-                    guard let s = obs.topCandidates(1).first?.string else { return nil }
-                    let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !trimmed.isEmpty else { return nil }
-                    let bb = obs.boundingBox
-                    let pt = CGPoint(
-                        x: patchBounds.minX + bb.midX * patchBounds.width,
-                        y: patchBounds.minY + (1.0 - bb.midY) * patchBounds.height
-                    )
-                    return (trimmed, VoiceEndpoint.words(trimmed), pt)
-                }
-                guard !lines.isEmpty else { return .noText }
-
-                // Include adjacent vertically-stacked line pairs so two-line grouped rows
-                // (e.g. "macOS_agent" above "claude") verify and snap to the row midpoint
-                // while still requiring every distinguishing target token to exist in pixels.
-                let sortedLines = lines.sorted { $0.pt.y < $1.pt.y }
-                var groupedPairs = [(text: String, norm: String, pt: CGPoint)]()
-                if sortedLines.count >= 2 {
-                    for i in 0..<(sortedLines.count - 1) {
-                        let a = sortedLines[i]
-                        for j in (i + 1)..<sortedLines.count {
-                            let b = sortedLines[j]
-                            let dy = b.pt.y - a.pt.y
-                            if dy > 44 { break }
-                            guard dy >= 4, abs(b.pt.x - a.pt.x) <= 140 else { continue }
-                            let combinedText = "\(a.text) \(b.text)"
-                            let combinedNorm = "\(a.norm) \(b.norm)".trimmingCharacters(in: .whitespaces)
-                            let mid = CGPoint(x: (a.pt.x + b.pt.x) * 0.5, y: (a.pt.y + b.pt.y) * 0.5)
-                            groupedPairs.append((combinedText, combinedNorm, mid))
-                        }
-                    }
-                }
-                let candidates = lines + groupedPairs
-
-                let rawPt = CGPoint(
-                    x: regionBounds.minX + (xPct / 100.0) * regionBounds.width,
-                    y: regionBounds.minY + (yPct / 100.0) * regionBounds.height
-                )
-                func closest(_ hits: [(text: String, norm: String, pt: CGPoint)]) -> (text: String, norm: String, pt: CGPoint)? {
-                    hits.min { hypot($0.pt.x - rawPt.x, $0.pt.y - rawPt.y) < hypot($1.pt.x - rawPt.x, $1.pt.y - rawPt.y) }
-                }
-
-                // 1. Exact normalized match.
-                let exact = candidates.filter { $0.norm == targetNorm }
-                if let hit = closest(exact) {
-                    return .snapped(hit.pt, matchedText: hit.text)
-                }
-                // 2. Token subset match.
-                let targetTokens = Set(targetNorm.split(separator: " "))
-                let tokenHits = candidates.filter {
-                    let lt = Set($0.norm.split(separator: " "))
-                    return !targetTokens.isEmpty && targetTokens.isSubset(of: lt)
-                }
-                if let hit = closest(tokenHits) {
-                    return .snapped(hit.pt, matchedText: hit.text)
-                }
-                // 3. Per-token bigram Dice similarity >= 0.55 on ALL target words (so every
-                //    distinguishing word must actually be present: "claLide" matches "claude"
-                //    while "Agent · Click" is rejected for "Agent: Claude").
-                func bigrams(_ s: String) -> [String] {
-                    let chars = Array(s.filter { !$0.isWhitespace })
-                    guard chars.count >= 2 else { return [] }
-                    return (0..<(chars.count - 1)).map { String([chars[$0], chars[$0 + 1]]) }
-                }
-                func dice(_ a: String, _ b: String) -> Double {
-                    let ba = bigrams(a), bb = bigrams(b)
-                    guard !ba.isEmpty, !bb.isEmpty else { return 0 }
-                    var counts = [String: Int]()
-                    for g in ba { counts[g, default: 0] += 1 }
-                    var shared = 0
-                    for g in bb where (counts[g] ?? 0) > 0 {
-                        shared += 1
-                        counts[g]! -= 1
-                    }
-                    return Double(2 * shared) / Double(ba.count + bb.count)
-                }
-                let fuzzyHits = candidates.filter { line in
-                    let lineTokens = line.norm.split(separator: " ").map(String.init)
-                    guard !targetTokens.isEmpty, !lineTokens.isEmpty else { return false }
-                    return targetTokens.allSatisfy { tok in
-                        let t = String(tok)
-                        return lineTokens.contains { lt in
-                            lt == t || (t.count >= 4 && dice(t, lt) >= 0.55)
-                        }
-                    }
-                }
-                if let hit = closest(fuzzyHits) {
-                    return .snapped(hit.pt, matchedText: hit.text)
-                }
-                return .mismatch(observedText: lines.map(\.text))
-            }
+            let verifier = Self.makeVisualPointVerifier(cleanCrop: regionImage, regionBounds: regionBounds)
 
             return AgentVisualFrame(
                 jpegData: jpeg,
@@ -2261,6 +2440,11 @@ final class PanelTabController {
                    let liveWin = self.world.model.frontWindow, liveWin.pid == pid, liveWin.id != expectedWin {
                     throw VoiceFailure("Active window in \(appName) changed since observation. Re-observing.")
                 }
+                // Serialized writer modal-scope recheck: if a modal sheet/dialog appeared after observation,
+                // refuse to dispatch a click against the now-blocked parent window!
+                if !snapshot.environment.hasSheetOrDialog && AgentPointer.hasSheetOrDialog(pid: pid) {
+                    throw VoiceFailure("A dialog or sheet appeared in \(appName) before clicking. Re-observing.")
+                }
                 // If the planner tried to click a tab strip entry for the tab that is ALREADY active,
                 // tell it clearly so it inspects the current page instead of looping on the tab bar.
                 if let activeTab = snapshot.tabs.first(where: \.active),
@@ -2280,7 +2464,13 @@ final class PanelTabController {
                 let matchedControlByID: AgentWorldSnapshot.ControlItem? = {
                     guard let controlID, let ctrl = snapshot.controls.first(where: { $0.id == controlID }),
                           ctrl.x > 0 || ctrl.y > 0 else { return nil }
-                    let targetNorm = VoiceEndpoint.words(target)
+                    let rawTrim = target.trimmingCharacters(in: .whitespacesAndNewlines)
+                    // Literal ID-only click (e.g. `{"tool":"click","control_id":"c6"}` where `target`
+                    // was omitted or echoed as `"c6"`): accept directly by exact scoped control ID!
+                    if rawTrim.isEmpty || rawTrim.caseInsensitiveCompare(controlID) == .orderedSame || rawTrim.hasPrefix("#") {
+                        return ctrl
+                    }
+                    let targetNorm = VoiceEndpoint.words(rawTrim)
                     let labelNorm = VoiceEndpoint.words(ctrl.label)
                     guard !targetNorm.isEmpty, !labelNorm.isEmpty else { return ctrl }
                     if labelNorm == targetNorm || labelNorm.contains(targetNorm) || targetNorm.contains(labelNorm) {
@@ -2290,9 +2480,36 @@ final class PanelTabController {
                     let lWords = Set(labelNorm.split(separator: " ").filter { $0.count >= 3 })
                     return !tWords.isEmpty && !tWords.isDisjoint(with: lWords) ? ctrl : nil
                 }()
-                if let controlID, let ctrl = matchedControlByID {
+                if let controlID {
+                    guard let ctrl = matchedControlByID else {
+                        let actualLabel = snapshot.controls.first(where: { $0.id == controlID })?.label ?? "unknown"
+                        throw VoiceFailure("Refused click: control_id \(controlID) (“\(actualLabel)”) does not match requested target “\(target)”. Nothing clicked.")
+                    }
+                    guard ctrl.enabled != false else {
+                        throw VoiceFailure("Refused click: control “\(ctrl.label)” (\(controlID)) is disabled.")
+                    }
                     if !confirmed && VoiceControl.isSensitiveAction(ctrl.label) {
                         throw VoiceFailure("Refused unconfirmed click on sensitive control “\(ctrl.label)”.")
+                    }
+                    // For split buttons / AXMenuButton / AXPopUpButton offering AXShowMenu when no menu
+                    // is open yet, invoke AXShowMenu directly before falling back to a screen click so
+                    // the disclosure menu opens deterministically instead of firing the primary face.
+                    if !doubleClick,
+                       snapshot.environment.hasOpenMenu != true,
+                       (ctrl.actions?.contains("show_menu") == true),
+                       (ctrl.role == "AXMenuButton" || ctrl.role == "AXPopUpButton"),
+                       let focus = try? AgentPointer.focusedIdentity(pid: pid),
+                       let (verb, point) = try? AgentPointer.pressNativeControl(
+                           pid: pid, expectedFocus: focus, label: ctrl.label, role: ctrl.role,
+                           activate: true, preferShowMenu: true, isCurrent: { !Task.isCancelled }
+                       ) {
+                        if let win = self.world.model.frontWindow, win.pid == pid {
+                            if let point {
+                                self.cursorOverlay?.indicateAction(to: .screen(point, surface: .init(id: win.id, pid: pid)), activity: .press)
+                            }
+                            self.world.invalidateWindow(pid: pid, windowID: win.id)
+                        }
+                        return "\(verb) “\(ctrl.label)” in \(appName)."
                     }
                     // Pre-act fresh AX re-find (Skyfall/Freefall/DeskDive rule): never blindly click
                     // stale snapshot coordinates. Re-locate the live control in AX first; if the live
@@ -2332,9 +2549,19 @@ final class PanelTabController {
                     let preClickWin = self.world.model.frontWindow?.pid == pid ? self.world.model.frontWindow : nil
                     let preClickWinID = preClickWin?.id ?? snapshot.frontWindowID
                     let preClickBounds = preClickWin?.bounds
+                    let isMenuControl = (ctrl.container == "menu" || ctrl.role == kAXMenuItemRole)
+                    func isControlPointExposed(winID: CGWindowID, winBounds: CGRect) -> Bool {
+                        if winBounds.contains(pt),
+                           AgentPointer.exposure(pid: pid, bounds: winBounds, id: winID)?.contains(CGRect(x: pt.x - 1, y: pt.y - 1, width: 2, height: 2)) == true {
+                            return true
+                        }
+                        if isMenuControl {
+                            return AgentPointer.isPointInOwnedTransientOverlay(pid: pid, point: pt, parentBounds: winBounds)
+                        }
+                        return false
+                    }
                     if let win = preClickWin {
-                        guard win.bounds.contains(pt),
-                              AgentPointer.exposure(pid: pid, bounds: win.bounds, id: win.id)?.contains(CGRect(x: pt.x - 1, y: pt.y - 1, width: 2, height: 2)) == true else {
+                        guard isControlPointExposed(winID: win.id, winBounds: win.bounds) else {
                             throw VoiceFailure("Control “\(ctrl.label)” (\(controlID)) is covered or outside \(appName).")
                         }
                         self.cursorOverlay?.indicateAction(to: .screen(pt, surface: .init(id: win.id, pid: pid)), activity: .press)
@@ -2354,8 +2581,7 @@ final class PanelTabController {
                         if let preClickBounds, liveWin.bounds != preClickBounds {
                             throw VoiceFailure("Target window moved or resized during pointer motion before clicking “\(ctrl.label)”. Re-observing.")
                         }
-                        guard liveWin.bounds.contains(pt),
-                              AgentPointer.exposure(pid: pid, bounds: liveWin.bounds, id: liveWin.id)?.contains(CGRect(x: pt.x - 1, y: pt.y - 1, width: 2, height: 2)) == true else {
+                        guard isControlPointExposed(winID: liveWin.id, winBounds: liveWin.bounds) else {
                             throw VoiceFailure("Control “\(ctrl.label)” (\(controlID)) became covered before click. Re-observing.")
                         }
                     }
@@ -2370,36 +2596,64 @@ final class PanelTabController {
                     return "\(doubleClick ? "Double-clicked" : "Clicked") “\(ctrl.label)” in \(appName)."
                 }
                 // 0b. If the model selected a specific numbered OCR/visual anchor (`anchor_id`), click it directly
-                //     after verifying exposure and sensitivity (disambiguates duplicate labels like Rex rows).
-                if let anchorID, let hit = ocr.first(where: { $0.id == anchorID }) {
+                //     after verifying target-identity agreement, exposure, and sensitivity (never fall through!).
+                if let anchorID {
+                    guard let hit = ocr.first(where: { $0.id == anchorID }) else {
+                        throw VoiceFailure("Anchor #\(anchorID) is no longer visible. Re-observing.")
+                    }
+                    let tTrim = target.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let isLiteralAnchorTarget = tTrim == "#\(anchorID)" || tTrim == "\(anchorID)"
+                    if !isLiteralAnchorTarget, !tTrim.isEmpty, !hit.text.isEmpty,
+                       tTrim.caseInsensitiveCompare(hit.text) != .orderedSame,
+                       !VoiceAgentLoop.hasLexicalOverlap(query: tTrim, label: hit.text) {
+                        throw VoiceFailure("Refused click: anchor #\(anchorID) (“\(hit.text)”) does not match requested target “\(tTrim)”. Nothing clicked.")
+                    }
                     if !confirmed && VoiceControl.isSensitiveAction(hit.text) {
                         throw VoiceFailure("Refused unconfirmed click on sensitive control “\(hit.text)”.")
                     }
                     let pt = CGPoint(x: hit.x, y: hit.y)
-                    let preClickWin = self.world.model.frontWindow?.pid == pid ? self.world.model.frontWindow : nil
+                    let isDesktopAnchor = (hit.scope == "desktop") || (hit.pos?.hasPrefix("desktop") == true)
+                    let preClickWin = isDesktopAnchor ? nil : (self.world.model.frontWindow?.pid == pid ? self.world.model.frontWindow : nil)
                     let preClickWinID = preClickWin?.id ?? snapshot.frontWindowID
                     let preClickBounds = preClickWin?.bounds
-                    if let win = preClickWin {
-                        guard win.bounds.contains(pt),
-                              AgentPointer.exposure(pid: pid, bounds: win.bounds, id: win.id)?.contains(CGRect(x: pt.x - 1, y: pt.y - 1, width: 2, height: 2)) == true else {
+                    func isAnchorPointExposed(winID: CGWindowID, winBounds: CGRect) -> Bool {
+                        if winBounds.contains(pt),
+                           AgentPointer.exposure(pid: pid, bounds: winBounds, id: winID)?.contains(CGRect(x: pt.x - 1, y: pt.y - 1, width: 2, height: 2)) == true {
+                            return true
+                        }
+                        return AgentPointer.isPointInOwnedTransientOverlay(pid: pid, point: pt, parentBounds: winBounds)
+                    }
+                    if isDesktopAnchor {
+                        let deskBounds = CGDisplayBounds(CGMainDisplayID())
+                        guard AgentPointer.desktopExposure(displayBounds: deskBounds).contains(CGRect(x: pt.x - 1, y: pt.y - 1, width: 2, height: 2)) else {
+                            throw VoiceFailure("Desktop target “\(hit.text)” is covered. Re-observing.")
+                        }
+                    } else if let win = preClickWin {
+                        guard isAnchorPointExposed(winID: win.id, winBounds: win.bounds) else {
                             throw VoiceFailure("Target “\(hit.text)” is covered or outside the active \(appName) window.")
                         }
                         self.cursorOverlay?.indicateAction(to: .screen(pt, surface: .init(id: win.id, pid: pid)), activity: .press)
                         try? await Task.sleep(for: .milliseconds(160))
                     }
-                    guard self.runtime.foreground()?.processIdentifier == pid else {
-                        throw VoiceFailure("Active app changed before clicking “\(hit.text)”. Re-observing.")
+                    if !isDesktopAnchor {
+                        guard self.runtime.foreground()?.processIdentifier == pid else {
+                            throw VoiceFailure("Active app changed before clicking “\(hit.text)”. Re-observing.")
+                        }
                     }
                     self.pages.scene.refresh()
-                    if let liveWin = self.world.model.frontWindow, liveWin.pid == pid {
+                    if isDesktopAnchor {
+                        let deskBounds = CGDisplayBounds(CGMainDisplayID())
+                        guard AgentPointer.desktopExposure(displayBounds: deskBounds).contains(CGRect(x: pt.x - 1, y: pt.y - 1, width: 2, height: 2)) else {
+                            throw VoiceFailure("Desktop target “\(hit.text)” became covered before click. Re-observing.")
+                        }
+                    } else if let liveWin = self.world.model.frontWindow, liveWin.pid == pid {
                         if let preClickWinID, liveWin.id != preClickWinID {
                             throw VoiceFailure("Active window changed before clicking “\(hit.text)”. Re-observing.")
                         }
                         if let preClickBounds, liveWin.bounds != preClickBounds {
                             throw VoiceFailure("Target window moved or resized during pointer motion before clicking “\(hit.text)”. Re-observing.")
                         }
-                        guard liveWin.bounds.contains(pt),
-                              AgentPointer.exposure(pid: pid, bounds: liveWin.bounds, id: liveWin.id)?.contains(CGRect(x: pt.x - 1, y: pt.y - 1, width: 2, height: 2)) == true else {
+                        guard isAnchorPointExposed(winID: liveWin.id, winBounds: liveWin.bounds) else {
                             throw VoiceFailure("Target “\(hit.text)” became covered before click. Re-observing.")
                         }
                     }
@@ -2519,7 +2773,7 @@ final class PanelTabController {
                 return "\(doubleClick ? "Double-clicked" : "Clicked") (\(Int(xPct.rounded()))%, \(Int(yPct.rounded()))%) in \(appName)."
             }
 
-        case .drag(let fx, let fy, let tx, let ty):
+        case .drag(let fx, let fy, let tx, let ty, let fromAnchorID, let fromControlID, let toAnchorID, let toControlID):
             let app = try verifyBoundForeground(snapshot: snapshot)
             let pid = app.processIdentifier
             let appName = app.localizedName ?? "app"
@@ -2531,33 +2785,122 @@ final class PanelTabController {
             try await Task.sleep(for: .milliseconds(60))
             pages.scene.refresh()
             return try await ActionCoordinator.shared.perform {
-                guard let win = self.world.model.frontWindow, win.pid == pid else {
-                    throw VoiceFailure("No active \(appName) window found.")
-                }
-                if let expectedWin = snapshot.frontWindowID, win.id != expectedWin {
+                let win = self.world.model.frontWindow?.pid == pid ? self.world.model.frontWindow : nil
+                if let expectedWin = snapshot.frontWindowID, let win, win.id != expectedWin {
                     throw VoiceFailure("Active window in \(appName) changed since observation. Re-observing.")
                 }
-                let start = CGPoint(
-                    x: win.bounds.minX + (fx / 100.0) * win.bounds.width,
-                    y: win.bounds.minY + (fy / 100.0) * win.bounds.height
-                )
-                let end = CGPoint(
-                    x: win.bounds.minX + (tx / 100.0) * win.bounds.width,
-                    y: win.bounds.minY + (ty / 100.0) * win.bounds.height
-                )
-                let exposure = AgentPointer.exposure(pid: pid, bounds: win.bounds, id: win.id)
-                guard win.bounds.contains(start), win.bounds.contains(end),
-                      exposure?.contains(CGRect(x: start.x - 1, y: start.y - 1, width: 2, height: 2)) == true,
-                      exposure?.contains(CGRect(x: end.x - 1, y: end.y - 1, width: 2, height: 2)) == true else {
-                    throw VoiceFailure("Drag path is covered or outside \(appName).")
+                let deskBounds = CGDisplayBounds(CGMainDisplayID())
+                let deskExp = AgentPointer.desktopExposure(displayBounds: deskBounds)
+                let winExp = win.flatMap { AgentPointer.exposure(pid: pid, bounds: $0.bounds, id: $0.id) }
+                func resolveEndpoint(anchorID: Int?, controlID: String?, pctX: Double, pctY: Double, roleName: String) throws -> (point: CGPoint, label: String, onDesktop: Bool) {
+                    if let aid = anchorID {
+                        guard let hit = ocr.first(where: { $0.id == aid }) else {
+                            throw VoiceFailure("Drag \(roleName) anchor #\(aid) is not in the current turn’s screen_text — call read_screen (scope:\"window\" or \"desktop\") or use a live control_id from controls, then retry drag.")
+                        }
+                        let pt = CGPoint(x: hit.x, y: hit.y)
+                        let ptRect = CGRect(x: pt.x - 1, y: pt.y - 1, width: 2, height: 2)
+                        let isDesk = (hit.scope == "desktop") || (hit.pos?.hasPrefix("desktop") == true)
+                        if isDesk {
+                            guard deskExp.contains(ptRect) else {
+                                throw VoiceFailure("Desktop drag \(roleName) “\(hit.text)” is covered. Re-observing.")
+                            }
+                            return (pt, hit.text, true)
+                        } else {
+                            guard let win, win.bounds.contains(pt), winExp?.contains(ptRect) == true else {
+                                throw VoiceFailure("Drag \(roleName) “\(hit.text)” is covered or outside \(appName).")
+                            }
+                            return (pt, hit.text, false)
+                        }
+                    }
+                    if let cid = controlID {
+                        guard let ctrl = snapshot.controls.first(where: { $0.id == cid }), ctrl.x > 0 || ctrl.y > 0 else {
+                            throw VoiceFailure("Drag \(roleName) control \(cid) is not visible.")
+                        }
+                        let pt = CGPoint(x: ctrl.x, y: ctrl.y)
+                        let ptRect = CGRect(x: pt.x - 1, y: pt.y - 1, width: 2, height: 2)
+                        guard let win, win.bounds.contains(pt), winExp?.contains(ptRect) == true else {
+                            throw VoiceFailure("Drag \(roleName) “\(ctrl.label)” is covered or outside \(appName).")
+                        }
+                        return (pt, ctrl.label, false)
+                    }
+                    guard let win else { throw VoiceFailure("No active \(appName) window found for percentage drag.") }
+                    let pt = CGPoint(
+                        x: win.bounds.minX + (pctX / 100.0) * win.bounds.width,
+                        y: win.bounds.minY + (pctY / 100.0) * win.bounds.height
+                    )
+                    let ptRect = CGRect(x: pt.x - 1, y: pt.y - 1, width: 2, height: 2)
+                    guard win.bounds.contains(pt), winExp?.contains(ptRect) == true else {
+                        throw VoiceFailure("Drag \(roleName) point is covered or outside \(appName).")
+                    }
+                    return (pt, "(\(Int(pctX.rounded()))%, \(Int(pctY.rounded()))%)", false)
                 }
-                self.cursorOverlay?.indicateAction(to: .screen(start, surface: .init(id: win.id, pid: pid)), activity: .move)
+
+                let src = try resolveEndpoint(anchorID: fromAnchorID, controlID: fromControlID, pctX: fx, pctY: fy, roleName: "source")
+                let dst = try resolveEndpoint(anchorID: toAnchorID, controlID: toControlID, pctX: tx, pctY: ty, roleName: "destination")
+                // Generic AX icon-container refinement: when dragging onto an OCR caption (e.g. a folder
+                // name sitting below its folder icon in icon view or on the desktop), inspect the enclosing
+                // AX icon container at that point and target the icon graphic center if it's a compact icon/cell.
+                let refinedEnd: CGPoint = {
+                    guard toAnchorID != nil, AXIsProcessTrusted() else { return dst.point }
+                    let sys = AXUIElementCreateSystemWide()
+                    AXUIElementSetMessagingTimeout(sys, 0.08)
+                    var hitEl: AXUIElement?
+                    guard AXUIElementCopyElementAtPosition(sys, Float(dst.point.x), Float(dst.point.y), &hitEl) == .success,
+                          let el = hitEl else { return dst.point }
+                    func axFrame(_ e: AXUIElement) -> CGRect? {
+                        var posVal: CFTypeRef?, sizeVal: CFTypeRef?
+                        guard AXUIElementCopyAttributeValue(e, kAXPositionAttribute as CFString, &posVal) == .success,
+                              AXUIElementCopyAttributeValue(e, kAXSizeAttribute as CFString, &sizeVal) == .success,
+                              let pv = posVal, CFGetTypeID(pv) == AXValueGetTypeID(),
+                              let sv = sizeVal, CFGetTypeID(sv) == AXValueGetTypeID() else { return nil }
+                        var p = CGPoint.zero, s = CGSize.zero
+                        guard AXValueGetValue(pv as! AXValue, .cgPoint, &p),
+                              AXValueGetValue(sv as! AXValue, .cgSize, &s),
+                              s.width > 0, s.height > 0 else { return nil }
+                        return CGRect(origin: p, size: s)
+                    }
+                    var roleVal: CFTypeRef?
+                    let hitRole = (AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &roleVal) == .success ? roleVal as? String : nil) ?? ""
+                    // If OCR landed on the text caption below an icon, inspect its immediate parent icon container.
+                    var candidateEl = el
+                    if hitRole == kAXStaticTextRole || hitRole == kAXTextFieldRole {
+                        var parVal: CFTypeRef?
+                        if AXUIElementCopyAttributeValue(el, kAXParentAttribute as CFString, &parVal) == .success,
+                           let par = parVal, CFGetTypeID(par) == AXUIElementGetTypeID() {
+                            candidateEl = (par as! AXUIElement)
+                        }
+                    }
+                    if let f = axFrame(candidateEl),
+                       f.width >= 32 && f.width <= 180 && f.height >= 44 && f.height <= 160 {
+                        // Upper-middle of a compact icon+label container lands squarely on the icon graphic!
+                        let iconCenter = CGPoint(x: f.midX, y: f.minY + f.height * 0.38)
+                        let icRect = CGRect(x: iconCenter.x - 1, y: iconCenter.y - 1, width: 2, height: 2)
+                        if dst.onDesktop {
+                            if deskExp.contains(icRect) { return iconCenter }
+                        } else if let win, win.bounds.contains(iconCenter), winExp?.contains(icRect) == true {
+                            return iconCenter
+                        }
+                    }
+                    return dst.point
+                }()
+                guard hypot(src.point.x - refinedEnd.x, src.point.y - refinedEnd.y) >= 10.0 else {
+                    throw VoiceFailure("Refused zero-length drag from “\(src.label)” to “\(dst.label)” (same screen location).")
+                }
+                if let win, !src.onDesktop {
+                    self.cursorOverlay?.indicateAction(to: .screen(src.point, surface: .init(id: win.id, pid: pid)), activity: .move)
+                }
                 try? await Task.sleep(for: .milliseconds(120))
-                let ok = ScreenAndInput.drag(from: start, to: end)
-                self.cursorOverlay?.indicateAction(to: .screen(end, surface: .init(id: win.id, pid: pid)), activity: .press)
-                guard ok else { throw VoiceFailure("Couldn’t drag in \(appName).") }
-                self.world.invalidateWindow(pid: pid, windowID: win.id)
-                return "Dragged from (\(Int(fx.rounded()))%, \(Int(fy.rounded()))%) to (\(Int(tx.rounded()))%, \(Int(ty.rounded()))%) in \(appName)."
+                let dragStart = src.point
+                let dragEnd = refinedEnd
+                let ok = await Task.detached(priority: .userInitiated) {
+                    ScreenAndInput.drag(from: dragStart, to: dragEnd, steps: 24, hoverMs: 340)
+                }.value
+                if let win, !dst.onDesktop {
+                    self.cursorOverlay?.indicateAction(to: .screen(refinedEnd, surface: .init(id: win.id, pid: pid)), activity: .press)
+                }
+                guard ok else { throw VoiceFailure("Couldn’t drag “\(src.label)” to “\(dst.label)”.") }
+                if let win { self.world.invalidateWindow(pid: pid, windowID: win.id) }
+                return "Dragged “\(src.label)” to “\(dst.label)”."
             }
 
         case .setSlider(let percent, let targetHint):
@@ -2632,10 +2975,12 @@ final class PanelTabController {
                 throw VoiceFailure("A password field or password manager is active — please enter that yourself.")
             }
             return try await ActionCoordinator.shared.perform {
-                // In native browsers (Safari/Chrome), refuse blind paste into an unfocused
-                // web page body so the planner clicks the search/input control first or uses open_url.
-                if snapshot.appProfile == "browser", !Self.isFocusedEditableTextInput(pid: pid) {
-                    throw VoiceFailure("No text field is focused in \(appName). Click the search or input field first, or use open_url.")
+                // In native browsers (Safari/Chrome) and Finder, refuse blind paste when no editable
+                // text field is focused (prevents accidental typing into Finder lists during inspection,
+                // while preserving real paste into terminals/Electron/editors per AGENTS.md Rule 3).
+                if (snapshot.appProfile == "browser" || appName.caseInsensitiveCompare("Finder") == .orderedSame),
+                   !Self.isFocusedEditableTextInput(pid: pid) {
+                    throw VoiceFailure("No text field is focused in \(appName). Click the search or input field first.")
                 }
                 if let win = self.world.model.frontWindow, win.pid == pid {
                     let center = CGPoint(x: win.bounds.midX, y: win.bounds.midY)
@@ -2652,10 +2997,30 @@ final class PanelTabController {
         case .pressKey(let keys, let count):
             let app = try verifyBoundForeground(snapshot: snapshot)
             let pid = app.processIdentifier
+            let appName = app.localizedName ?? "app"
             let repeatCount = max(1, min(10, count))
             voice.releasePanelFocus?()
             try await Task.sleep(for: .milliseconds(40))
             return try await ActionCoordinator.shared.perform {
+                if AgentPointer.hasSheetOrDialog(pid: pid) {
+                    let modalSnap = AgentWorldSnapshot(
+                        frontApp: appName,
+                        appProfile: snapshot.appProfile,
+                        frontWindow: snapshot.frontWindow,
+                        environment: .init(
+                            readability: snapshot.environment.readability,
+                            embeddedSurface: snapshot.environment.embeddedSurface,
+                            hasSheetOrDialog: true
+                        ),
+                        tabs: [],
+                        controls: snapshot.controls,
+                        runningApps: [],
+                        installedApps: []
+                    )
+                    if let violation = VoiceAgentLoop.modalScopeViolation(call: .pressKey(keys: keys, count: count), snapshot: modalSnap) {
+                        throw VoiceFailure(violation)
+                    }
+                }
                 for i in 0..<repeatCount {
                     guard Self.sendHotkey(keys) else {
                         throw VoiceFailure("Unsupported or failed key combination: \(keys.joined(separator: "+")).")
@@ -2668,7 +3033,7 @@ final class PanelTabController {
                     self.world.invalidateWindow(pid: pid, windowID: win.id)
                 }
                 let suffix = repeatCount > 1 ? " ×\(repeatCount)" : ""
-                return "Pressed \(keys.joined(separator: "+"))\(suffix) in \(app.localizedName ?? "app")."
+                return "Pressed \(keys.joined(separator: "+"))\(suffix) in \(appName)."
             }
 
         case .pressMenu(let path):
@@ -2677,6 +3042,9 @@ final class PanelTabController {
             let appName = app.localizedName ?? "app"
             voice.releasePanelFocus?()
             return try await ActionCoordinator.shared.perform {
+                if AgentPointer.hasSheetOrDialog(pid: pid) {
+                    throw VoiceFailure("Blocked by open dialog/sheet in \(appName): parent menu “\(path.joined(separator: " → "))” cannot receive input until the dialog is resolved.")
+                }
                 _ = try DesktopDirectory.pressMenuItem(pid: pid, path: path, allowConfirmed: confirmed)
                 if let win = self.world.model.frontWindow, win.pid == pid {
                     self.world.invalidateWindow(pid: pid, windowID: win.id)
@@ -2774,7 +3142,7 @@ final class PanelTabController {
             }
             return "Copied to clipboard."
 
-        case .readScreen, .lookAtScreen, .askUser, .reply, .ignore:
+        case .wait, .readScreen, .readDesktop, .lookAtScreen, .askUser, .reply, .ignore:
             return ""
         }
     }

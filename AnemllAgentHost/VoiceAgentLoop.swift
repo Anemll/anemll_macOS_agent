@@ -15,38 +15,57 @@ struct AgentWorldSnapshot: Codable, Equatable, Sendable {
         let id: String          // unique host-owned ID ("c1", "c2", ...); disambiguates duplicates
         let label: String
         let role: String
-        let container: String?  // real AX container ("toolbar", "web page", "sidebar list", "table", "dialog")
+        let container: String?  // real AX local region ("toolbar", "web page", "sidebar list", "table", "dialog")
+        let owner: String?      // immutable owning surface ("window", "sheet", "menu") — separate from local region!
         let pos: String?        // geometric position ("top left", "left", "center", "bottom right")
         let order: String?      // ordinal when label repeats (e.g. "2 of 3")
         let near: [String]?     // neighboring sibling labels for list/row items
-        // Host-side verified Quartz screen coordinates (omitted from LLM JSON).
+        let enabled: Bool?      // nil/true = enabled; false = visible but disabled (not clickable!)
+        let actions: [String]?  // live AX capabilities (e.g. ["press", "show_menu"])
+        let selectedValue: String? // current selected option on non-text popup buttons (e.g. Where: "tmp")
+        // Host-side verified Quartz screen coordinates & dialog button semantics (omitted from LLM JSON).
         let x: Int
         let y: Int
+        let isDefault: Bool?
+        let isCancel: Bool?
 
         init(
             id: String = "",
             label: String,
             role: String,
             container: String? = nil,
+            owner: String? = nil,
             pos: String? = nil,
             order: String? = nil,
             near: [String]? = nil,
+            enabled: Bool? = nil,
+            actions: [String]? = nil,
+            selectedValue: String? = nil,
             x: Int = 0,
-            y: Int = 0
+            y: Int = 0,
+            isDefault: Bool? = nil,
+            isCancel: Bool? = nil
         ) {
             self.id = id
             self.label = label
             self.role = role
             self.container = container
+            self.owner = owner
             self.pos = pos
             self.order = order
             self.near = near
+            self.enabled = enabled
+            self.actions = actions
+            self.selectedValue = selectedValue
             self.x = x
             self.y = y
+            self.isDefault = isDefault
+            self.isCancel = isCancel
         }
 
         enum CodingKeys: String, CodingKey {
-            case id, label, role, container, pos, order, near
+            case id, label, role, container, owner, pos, order, near, enabled, actions
+            case selectedValue = "selected"
         }
 
         init(from decoder: Decoder) throws {
@@ -55,11 +74,17 @@ struct AgentWorldSnapshot: Codable, Equatable, Sendable {
             label = try c.decode(String.self, forKey: .label)
             role = try c.decode(String.self, forKey: .role)
             container = try c.decodeIfPresent(String.self, forKey: .container)
+            owner = try c.decodeIfPresent(String.self, forKey: .owner)
             pos = try c.decodeIfPresent(String.self, forKey: .pos)
             order = try c.decodeIfPresent(String.self, forKey: .order)
             near = try c.decodeIfPresent([String].self, forKey: .near)
+            enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled)
+            actions = try c.decodeIfPresent([String].self, forKey: .actions)
+            selectedValue = try c.decodeIfPresent(String.self, forKey: .selectedValue)
             x = 0
             y = 0
+            isDefault = nil
+            isCancel = nil
         }
 
         func encode(to encoder: Encoder) throws {
@@ -68,9 +93,13 @@ struct AgentWorldSnapshot: Codable, Equatable, Sendable {
             try c.encode(label, forKey: .label)
             try c.encode(role, forKey: .role)
             if let container, !container.isEmpty, container != "window" { try c.encode(container, forKey: .container) }
+            if let owner, !owner.isEmpty, owner != "window" { try c.encode(owner, forKey: .owner) }
             if let pos, !pos.isEmpty { try c.encode(pos, forKey: .pos) }
             if let order, !order.isEmpty { try c.encode(order, forKey: .order) }
             if let near, !near.isEmpty { try c.encode(near, forKey: .near) }
+            if enabled == false { try c.encode(false, forKey: .enabled) }
+            if let actions, !actions.isEmpty { try c.encode(actions, forKey: .actions) }
+            if let selectedValue, !selectedValue.isEmpty { try c.encode(selectedValue, forKey: .selectedValue) }
         }
 
         /// Formats this control in the confirmed Jeff v4 merged structured format
@@ -91,9 +120,13 @@ struct AgentWorldSnapshot: Codable, Equatable, Sendable {
                 && label == other.label
                 && role == other.role
                 && container == other.container
+                && owner == other.owner
                 && pos == other.pos
                 && order == other.order
                 && near == other.near
+                && enabled == other.enabled
+                && actions == other.actions
+                && selectedValue == other.selectedValue
         }
     }
 
@@ -139,19 +172,35 @@ struct AgentWorldSnapshot: Codable, Equatable, Sendable {
         let hasSheetOrDialog: Bool  // detected by AX role/subrole (AXSheet / AXDialog)
         let hierarchy: [String]?    // e.g. ["Local Desktop", "Screen Sharing", "Remote Mac (opaque surface)"]
         let regions: [RegionSummary]?
+        /// Percentage (0..100) of the active display's exposed desktop visible outside all windows.
+        let desktopExposedPct: Int?
+        /// True when a transient popup menu (e.g. split-button dropdown or context menu) currently owns input.
+        let hasOpenMenu: Bool?
+        /// Active input-owning surface: "menu", "sheet", or nil/"window".
+        let activeSurface: String?
+        /// Count of live exposed items in the open popup menu (when `hasOpenMenu == true`).
+        let menuItemCount: Int?
 
         init(
             readability: String,
             embeddedSurface: Bool,
             hasSheetOrDialog: Bool,
             hierarchy: [String]? = nil,
-            regions: [RegionSummary]? = nil
+            regions: [RegionSummary]? = nil,
+            desktopExposedPct: Int? = nil,
+            hasOpenMenu: Bool? = nil,
+            activeSurface: String? = nil,
+            menuItemCount: Int? = nil
         ) {
             self.readability = readability
             self.embeddedSurface = embeddedSurface
             self.hasSheetOrDialog = hasSheetOrDialog
             self.hierarchy = hierarchy
             self.regions = regions
+            self.desktopExposedPct = desktopExposedPct
+            self.hasOpenMenu = hasOpenMenu
+            self.activeSurface = activeSurface
+            self.menuItemCount = menuItemCount
         }
 
         enum CodingKeys: String, CodingKey {
@@ -160,6 +209,10 @@ struct AgentWorldSnapshot: Codable, Equatable, Sendable {
             case hasSheetOrDialog = "has_sheet_or_dialog"
             case hierarchy
             case regions
+            case desktopExposedPct = "desktop_exposed_pct"
+            case hasOpenMenu = "has_open_menu"
+            case activeSurface = "active_surface"
+            case menuItemCount = "menu_item_count"
         }
 
         static let standard = EnvironmentContext(readability: "readable", embeddedSurface: false, hasSheetOrDialog: false)
@@ -169,20 +222,23 @@ struct AgentWorldSnapshot: Codable, Equatable, Sendable {
         let id: Int
         let text: String
         let pos: String?
+        /// Explicit perception surface: "window", "menu", or "desktop".
+        let scope: String?
         // Screen coordinates kept on host for verified clicking; omitted from LLM JSON.
         let x: Int
         let y: Int
 
-        init(id: Int = 0, text: String, pos: String? = nil, x: Int, y: Int) {
+        init(id: Int = 0, text: String, pos: String? = nil, scope: String? = nil, x: Int, y: Int) {
             self.id = id
             self.text = text
             self.pos = pos
+            self.scope = scope
             self.x = x
             self.y = y
         }
 
         enum CodingKeys: String, CodingKey {
-            case id, text, pos
+            case id, text, pos, scope
         }
 
         init(from decoder: Decoder) throws {
@@ -190,6 +246,7 @@ struct AgentWorldSnapshot: Codable, Equatable, Sendable {
             id = try c.decodeIfPresent(Int.self, forKey: .id) ?? 0
             text = try c.decode(String.self, forKey: .text)
             pos = try c.decodeIfPresent(String.self, forKey: .pos)
+            scope = try c.decodeIfPresent(String.self, forKey: .scope)
             x = 0
             y = 0
         }
@@ -199,6 +256,7 @@ struct AgentWorldSnapshot: Codable, Equatable, Sendable {
             if id > 0 { try c.encode(id, forKey: .id) }
             try c.encode(text, forKey: .text)
             if let pos, !pos.isEmpty { try c.encode(pos, forKey: .pos) }
+            if let scope, !scope.isEmpty, scope != "window" { try c.encode(scope, forKey: .scope) }
         }
     }
 
@@ -252,9 +310,17 @@ struct AgentWorldSnapshot: Codable, Equatable, Sendable {
         mix(frontApp)
         mix(frontWindow)
         mix(environment.hasSheetOrDialog ? "sheet:1" : "sheet:0")
+        mix(environment.hasOpenMenu == true ? "menu:1" : "menu:0")
+        if let surf = environment.activeSurface, !surf.isEmpty { mix("surface:\(surf)") }
+        if let mc = environment.menuItemCount { mix("menu_items:\(mc)") }
         let activeTab = tabs.first(where: \.active)?.title ?? ""
         mix("active_tab:\(activeTab)")
-        let sortedControls = controls.map { "\($0.role)|\($0.container ?? "")|\($0.label)" }.sorted()
+        let sortedControls = controls.map { ctrl in
+            let en = ctrl.enabled == false ? "0" : "1"
+            let acts = (ctrl.actions ?? []).joined(separator: ",")
+            let sel = ctrl.selectedValue ?? ""
+            return "\(ctrl.role)|\(ctrl.owner ?? "")|\(ctrl.container ?? "")|\(ctrl.label)|\(en)|\(acts)|\(sel)"
+        }.sorted()
         for sig in sortedControls {
             mix(sig)
         }
@@ -494,7 +560,16 @@ enum AgentToolCall: Equatable, Sendable {
     case switchSpace(direction: String)
     case click(target: String, doubleClick: Bool = false, anchorID: Int? = nil, controlID: String? = nil)
     case clickAt(xPct: Double, yPct: Double, doubleClick: Bool = false)
-    case drag(fromXPct: Double, fromYPct: Double, toXPct: Double, toYPct: Double)
+    case drag(
+        fromXPct: Double = 0,
+        fromYPct: Double = 0,
+        toXPct: Double = 0,
+        toYPct: Double = 0,
+        fromAnchorID: Int? = nil,
+        fromControlID: String? = nil,
+        toAnchorID: Int? = nil,
+        toControlID: String? = nil
+    )
     case setSlider(percent: Double, target: String? = nil)
     case typeText(text: String, submit: Bool, replace: Bool = false)
     case pressKey(keys: [String], count: Int = 1)
@@ -502,8 +577,10 @@ enum AgentToolCall: Equatable, Sendable {
     case scroll(direction: String, amount: String = "half")
     case autoScroll(action: String = "start", direction: String = "down", speed: String = "medium")
     case clipboardSet(text: String)
+    case wait(seconds: Double)
     case readScreen
-    case lookAtScreen(query: String, region: String = "full", mode: String = "locate")
+    case readDesktop
+    case lookAtScreen(query: String, region: String = "full", mode: String = "locate", scope: String = "window")
     case askUser(question: String)
     case reply(text: String)
     case ignore
@@ -641,6 +718,29 @@ enum AgentToolCall: Equatable, Sendable {
                 guard let v, v.isFinite, (0.0...100.0).contains(v) else { return nil }
                 return v
             }
+            func intVal(_ key: String) -> Int? {
+                (obj[key] as? Int) ?? (obj[key] as? String).flatMap(Int.init)
+            }
+            let fromAnchor = intVal("from_anchor_id")
+            let fromControl = str("from_control_id")
+            let toAnchor = intVal("to_anchor_id")
+            let toControl = str("to_control_id")
+            let hasFromRef = fromAnchor != nil || fromControl != nil
+            let hasToRef = toAnchor != nil || toControl != nil
+            if hasFromRef || hasToRef {
+                let fx = pctVal("from_x_pct") ?? 0
+                let fy = pctVal("from_y_pct") ?? 0
+                let tx = pctVal("to_x_pct") ?? 0
+                let ty = pctVal("to_y_pct") ?? 0
+                let hasFrom = hasFromRef || (pctVal("from_x_pct") != nil && pctVal("from_y_pct") != nil)
+                let hasTo = hasToRef || (pctVal("to_x_pct") != nil && pctVal("to_y_pct") != nil)
+                guard hasFrom && hasTo else { return nil }
+                return .drag(
+                    fromXPct: fx, fromYPct: fy, toXPct: tx, toYPct: ty,
+                    fromAnchorID: fromAnchor, fromControlID: fromControl,
+                    toAnchorID: toAnchor, toControlID: toControl
+                )
+            }
             guard let fx = pctVal("from_x_pct"), let fy = pctVal("from_y_pct"),
                   let tx = pctVal("to_x_pct"), let ty = pctVal("to_y_pct") else { return nil }
             return .drag(fromXPct: fx, fromYPct: fy, toXPct: tx, toYPct: ty)
@@ -691,8 +791,21 @@ enum AgentToolCall: Equatable, Sendable {
         case "clipboard_set":
             guard let content = obj["text"] as? String, !content.isEmpty, VoiceCommand.usableText(content) else { return nil }
             return .clipboardSet(text: content)
+        case "wait":
+            let secs = (obj["seconds"] as? Double)
+                ?? (obj["seconds"] as? Int).map(Double.init)
+                ?? (obj["seconds"] as? String).flatMap(Double.init)
+                ?? 1.0
+            let clamped = min(max(secs, 0.25), 5.0)
+            return .wait(seconds: clamped)
         case "read_screen":
+            let rawScope = (str("scope") ?? "window").lowercased()
+            if rawScope == "desktop" || rawScope == "display" {
+                return .readDesktop
+            }
             return .readScreen
+        case "read_desktop":
+            return .readDesktop
         case "look_at_screen":
             let q = str("query") ?? str("target") ?? "Describe the visible UI and locate the requested element."
             let rawRegion = (str("region") ?? "full").lowercased()
@@ -704,7 +817,9 @@ enum AgentToolCall: Equatable, Sendable {
             } else {
                 mode = Self.infersDescribeVisionMode(q) ? "describe" : "locate"
             }
-            return .lookAtScreen(query: String(q.prefix(240)), region: region, mode: mode)
+            let rawScope = (str("scope") ?? "window").lowercased()
+            let scope = (rawScope == "desktop" || rawScope == "display") ? "desktop" : "window"
+            return .lookAtScreen(query: String(q.prefix(240)), region: region, mode: mode, scope: scope)
         case "ask_user":
             guard let q = str("question") else { return nil }
             return .askUser(question: q)
@@ -781,6 +896,22 @@ enum AgentToolCall: Equatable, Sendable {
     @MainActor func requiresConfirmation(snapshot: AgentWorldSnapshot) -> Bool {
         switch self {
         case .click(let target, _, let anchorID, let controlID):
+            let resolvedLabel: String = {
+                if let controlID, let ctrl = snapshot.controls.first(where: { $0.id == controlID }) {
+                    return ctrl.label
+                }
+                if let anchorID, let item = snapshot.screenText?.first(where: { $0.id == anchorID }) {
+                    return item.text
+                }
+                return target
+            }()
+            if snapshot.environment.hasSheetOrDialog {
+                let lower = resolvedLabel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let conflictButtons: Set<String> = ["replace", "overwrite", "keep both", "try again", "retry", "discard", "don't save", "dont save"]
+                if conflictButtons.contains(lower) {
+                    return true
+                }
+            }
             if let anchorID, let item = snapshot.screenText?.first(where: { $0.id == anchorID }),
                VoiceControl.isSensitiveAction(item.text) {
                 return true
@@ -874,7 +1005,13 @@ enum AgentToolCall: Equatable, Sendable {
             }
         case .click(let target, let dbl, _, _): return "\(dbl ? "Double-clicking" : "Clicking") \(target)…"
         case .clickAt(let x, let y, let dbl): return "\(dbl ? "Double-clicking" : "Clicking") (\(Int(x.rounded()))%, \(Int(y.rounded()))%)…"
-        case .drag(let fx, let fy, let tx, let ty): return "Dragging (\(Int(fx.rounded()))%, \(Int(fy.rounded()))%) → (\(Int(tx.rounded()))%, \(Int(ty.rounded()))%)…"
+        case .drag(let fx, let fy, let tx, let ty, let fa, let fc, let ta, let tc):
+            if fa != nil || fc != nil || ta != nil || tc != nil {
+                let src = fc ?? fa.map { "#\($0)" } ?? "(\(Int(fx.rounded()))%, \(Int(fy.rounded()))%)"
+                let dst = tc ?? ta.map { "#\($0)" } ?? "(\(Int(tx.rounded()))%, \(Int(ty.rounded()))%)"
+                return "Dragging \(src) → \(dst)…"
+            }
+            return "Dragging (\(Int(fx.rounded()))%, \(Int(fy.rounded()))%) → (\(Int(tx.rounded()))%, \(Int(ty.rounded()))%)…"
         case .setSlider(let pct, _): return "Setting slider to \(Int(pct.rounded()))%…"
         case .typeText: return "Typing…"
         case .pressKey(let keys, let count):
@@ -893,8 +1030,10 @@ enum AgentToolCall: Equatable, Sendable {
             default: return "Starting doom scroll \(dir) (\(speed))…"
             }
         case .clipboardSet: return "Copying to clipboard…"
+        case .wait: return "Waiting for operation…"
         case .readScreen: return "Reading screen…"
-        case .lookAtScreen: return "Looking at screen…"
+        case .readDesktop: return "Reading exposed desktop…"
+        case .lookAtScreen(_, _, _, let scope): return scope == "desktop" ? "Looking at desktop…" : "Looking at screen…"
         case .askUser: return "Asking…"
         case .reply: return "Done"
         case .ignore: return ""
@@ -904,10 +1043,43 @@ enum AgentToolCall: Equatable, Sendable {
     /// True for tools that mutate desktop/app state (never dispatched on plain questions).
     var isMutating: Bool {
         switch self {
-        case .readScreen, .lookAtScreen, .askUser, .reply, .ignore:
+        case .wait, .readScreen, .readDesktop, .lookAtScreen, .askUser, .reply, .ignore:
             return false
         default:
             return true
+        }
+    }
+
+    /// True for tools that structurally commit/submit a dialog (AXDefaultButton, Return key, or menu).
+    /// Zero hardcoded English button labels — driven strictly by macOS Accessibility roles.
+    func isCommitAction(snapshot: AgentWorldSnapshot) -> Bool {
+        switch self {
+        case .pressKey(let keys, _):
+            return Self.canonicalKeys(keys) == ["return"]
+        case .click(_, _, _, let cid):
+            if let cid, let ctrl = snapshot.controls.first(where: { $0.id == cid }) {
+                return ctrl.role == "AXDefaultButton" || ctrl.isDefault == true
+            }
+            return false
+        case .pressMenu:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// True for tools that structurally cancel a sheet/dialog (Escape key or AXCancelButton).
+    func isCancelAction(snapshot: AgentWorldSnapshot) -> Bool {
+        switch self {
+        case .pressKey(let keys, _):
+            return Self.canonicalKeys(keys) == ["escape"]
+        case .click(_, _, _, let cid):
+            if let cid, let ctrl = snapshot.controls.first(where: { $0.id == cid }) {
+                return ctrl.role == "AXCancelButton" || ctrl.isCancel == true
+            }
+            return false
+        default:
+            return false
         }
     }
 
@@ -926,7 +1098,13 @@ enum AgentToolCall: Equatable, Sendable {
         case .switchSpace(let dir): return "switch_space(\(dir))"
         case .click(let target, let dbl, _, _): return "\(dbl ? "double_click" : "click")(\(String(target.prefix(36))))"
         case .clickAt(let x, let y, let dbl): return "\(dbl ? "double_click_at" : "click_at")(\(Int(x.rounded()))%,\(Int(y.rounded()))%)"
-        case .drag(let fx, let fy, let tx, let ty): return "drag(\(Int(fx.rounded()))%,\(Int(fy.rounded()))%->\(Int(tx.rounded()))%,\(Int(ty.rounded()))%)"
+        case .drag(let fx, let fy, let tx, let ty, let fa, let fc, let ta, let tc):
+            if fa != nil || fc != nil || ta != nil || tc != nil {
+                let src = fc ?? fa.map { "#\($0)" } ?? "\(Int(fx.rounded()))%,\(Int(fy.rounded()))%"
+                let dst = tc ?? ta.map { "#\($0)" } ?? "\(Int(tx.rounded()))%,\(Int(ty.rounded()))%"
+                return "drag(\(src)->\(dst))"
+            }
+            return "drag(\(Int(fx.rounded()))%,\(Int(fy.rounded()))%->\(Int(tx.rounded()))%,\(Int(ty.rounded()))%)"
         case .setSlider(let pct, _): return "set_slider(\(Int(pct.rounded()))%)"
         case .typeText(_, let submit, let replace): return "type_text(submit=\(submit), replace=\(replace))"
         case .pressKey(let keys, let count):
@@ -936,8 +1114,12 @@ enum AgentToolCall: Equatable, Sendable {
         case .scroll(let dir, let amount): return "scroll(\(dir), \(amount))"
         case .autoScroll(let action, let dir, let speed): return action == "start" ? "auto_scroll(\(dir), \(speed))" : "auto_scroll(\(action))"
         case .clipboardSet: return "clipboard_set"
+        case .wait(let s): return "wait(\(String(format: "%.1fs", s)))"
         case .readScreen: return "read_screen"
-        case .lookAtScreen(_, let region, let mode): return mode == "describe" ? "look_at_screen(describe,\(region))" : "look_at_screen(\(region))"
+        case .readDesktop: return "read_screen(desktop)"
+        case .lookAtScreen(_, let region, let mode, let scope):
+            let scopeTag = scope == "desktop" ? "desktop," : ""
+            return mode == "describe" ? "look_at_screen(\(scopeTag)describe,\(region))" : "look_at_screen(\(scopeTag)\(region))"
         case .askUser: return "ask_user"
         case .reply: return "reply"
         case .ignore: return "ignore"
@@ -960,7 +1142,12 @@ enum AgentToolCall: Equatable, Sendable {
             return "\(dbl ? "double_click" : "click")(\(target)\(suffix))"
         case .clickAt(let x, let y, let dbl):
             return "\(dbl ? "double_click_at" : "click_at")(\(Int(x.rounded()))%, \(Int(y.rounded()))%)"
-        case .drag(let fx, let fy, let tx, let ty):
+        case .drag(let fx, let fy, let tx, let ty, let fa, let fc, let ta, let tc):
+            if fa != nil || fc != nil || ta != nil || tc != nil {
+                let src = fc ?? fa.map { "#\($0)" } ?? "\(Int(fx.rounded()))%,\(Int(fy.rounded()))%"
+                let dst = tc ?? ta.map { "#\($0)" } ?? "\(Int(tx.rounded()))%,\(Int(ty.rounded()))%"
+                return "drag(\(src) -> \(dst))"
+            }
             return "drag(\(Int(fx.rounded()))%,\(Int(fy.rounded()))% -> \(Int(tx.rounded()))%,\(Int(ty.rounded()))%)"
         case .setSlider(let pct, let target):
             return target.map { "set_slider(\($0), \(Int(pct.rounded()))%)" } ?? "set_slider(\(Int(pct.rounded()))%)"
@@ -972,8 +1159,11 @@ enum AgentToolCall: Equatable, Sendable {
         case .scroll(let dir, let amount): return amount == "half" ? "scroll(\(dir))" : "scroll(\(dir), \(amount))"
         case .autoScroll(let action, let dir, let speed): return action == "start" ? "auto_scroll(\(dir), \(speed))" : "auto_scroll(\(action))"
         case .clipboardSet: return "clipboard_set()"
+        case .wait(let s): return "wait(\(String(format: "%.1fs", s)))"
         case .readScreen: return "read_screen()"
-        case .lookAtScreen(let q, let region, let mode): return "look_at_screen(\(mode),\(region): \(q.prefix(44)))"
+        case .readDesktop: return "read_screen(scope=desktop)"
+        case .lookAtScreen(let q, let region, let mode, let scope):
+            return "look_at_screen(\(scope),\(mode),\(region): \(q.prefix(44)))"
         case .askUser(let q): return "ask_user(\(q))"
         case .reply(let text): return text
         case .ignore: return "ignore()"
@@ -981,12 +1171,25 @@ enum AgentToolCall: Equatable, Sendable {
     }
 }
 
+/// Privacy-safe filesystem verification receipt for newly saved/exported files
+/// (records ONLY filename, folder path, byte size, and mtime — never reads file contents).
+struct VerifiedFileArtifact: Equatable, Sendable {
+    let fileName: String
+    let folderPath: String
+    let byteSize: Int64
+    let modifiedAt: Date
+}
+
 /// Host-supplied runtime closures for executing the macOS primitives.
 /// Keeps VoiceAgentLoop pure Swift and independently unit-testable.
 struct AgentToolRuntime {
     var observe: @MainActor (String) async -> AgentWorldSnapshot
     var readScreen: @MainActor (String) async -> [AgentWorldSnapshot.OCRItem]
+    /// Optional exposed-desktop OCR closure (reads ONLY desktop pixels visible outside all windows).
+    var readDesktopScreen: (@MainActor (String) async -> [AgentWorldSnapshot.OCRItem])? = nil
     var captureScreen: @MainActor (String) async -> AgentVisualFrame? = { _ in nil }
+    /// Optional exposed-desktop Vision capture closure (masks out all windows, exposing only desktop pixels).
+    var captureDesktopScreen: (@MainActor (String) async -> AgentVisualFrame?)? = nil
     var execute: @MainActor (AgentToolCall, AgentWorldSnapshot, Bool) async throws -> String
     var confirm: @MainActor (String, @escaping @MainActor () async throws -> String) -> Void
     var onProgress: @MainActor (String) -> Void
@@ -999,6 +1202,10 @@ struct AgentToolRuntime {
     var onWorldMismatch: (@MainActor (String, DesktopWorldModel.Diagnosis, Bool) -> Void)? = nil
     /// Read existing state only. A stale observation invalidates telemetry, never an action.
     var shadowSnapshotCurrent: (@MainActor (AgentWorldSnapshot) -> Bool)? = nil
+    /// Optional filesystem artifact verifier (`(expectedName, folderHint, sinceDate) -> VerifiedFileArtifact?`).
+    /// In live macOS runs, nil falls back to `VoiceAgentLoop.defaultVerifySavedFile(...)`; unit tests
+    /// can inject a deterministic temp-directory verifier without touching user home folders.
+    var verifySavedFile: (@MainActor (String?, String?, Date) async -> VerifiedFileArtifact?)? = nil
     var settleDelay: Duration = .milliseconds(250)
     var verifyRetryDelay: Duration = .milliseconds(350)
 }
@@ -1117,7 +1324,8 @@ final class VoiceAgentLoop {
     /// and the minimal 3-command Retry/Why panel.
     struct TaskRecord: Identifiable, Equatable, Sendable {
         let id: String              // e.g. "t1", "t2"
-        let utterance: String       // what was heard (<=120 chars, no screen/clipboard content)
+        let utterance: String       // compact UI preview (<=120 chars, no screen/clipboard content)
+        var fullUtterance: String = "" // complete private in-memory request (up to 2048 chars for retries)
         var goal: String
         var app: String
         var status: String          // "active" | "awaiting_clarification" | "failed" | "completed"
@@ -1129,6 +1337,43 @@ final class VoiceAgentLoop {
         var retryCount: Int
         // Only user turns explicitly linked to this goal. Never infer an action from recalled text.
         var clarifications: [String] = []
+        /// Host-owned required outcome checklist for multi-step tasks.
+        var checklist: [GoalItem] = []
+        /// Host-owned output artifact identities created during this task (e.g. newly saved files/windows).
+        var artifacts: [TaskArtifact] = []
+
+        struct GoalItem: Codable, Equatable, Sendable {
+            enum ExpectedEffect: String, Codable, Equatable, Sendable {
+                case anyChange = "any_change"
+                case appActive = "app_active"
+                case windowOrTabChanged = "window_or_tab_changed"
+                case dialogOpened = "dialog_opened"
+                case dialogClosed = "dialog_closed"
+                case fileCreated = "file_created"
+                case controlChanged = "control_changed"
+                case screenInspected = "screen_inspected"
+            }
+
+            let id: String          // "g1", "g2", ...
+            var description: String
+            var expect: ExpectedEffect = .anyChange
+            var target: String? = nil
+            var status: String      // "pending" | "verified" | "blocked"
+            var evidence: String?
+        }
+
+        struct TaskArtifact: Codable, Equatable, Sendable {
+            let id: String          // "art_1", "art_2", ...
+            let kind: String        // "file" | "window" | "tab"
+            let name: String
+            /// Privacy-safe destination alias (e.g. "Downloads", "Desktop", or app name — NEVER an absolute path).
+            var location: String?
+            /// Private local-only directory path (NEVER serialized into planner prompts or trace logs).
+            var localPath: String? = nil
+            let createdAtStep: Int
+            var verifiedOnDisk: Bool = false
+            var byteSize: Int64? = nil
+        }
 
         var clarificationSummary: String {
             guard !clarifications.isEmpty else { return "" }
@@ -1136,7 +1381,46 @@ final class VoiceAgentLoop {
         }
 
         var retrievalQuery: String {
-            (clarifications.reversed() + [goal]).joined(separator: " ")
+            let base = fullUtterance.isEmpty ? goal : fullUtterance
+            return (clarifications.reversed() + [base]).joined(separator: " ")
+        }
+
+        /// Active unchecked sub-goal for Jeff/EmbeddingGemma ranking (never hands the full
+        /// multi-step sentence to Jeff once a structured checklist is active).
+        var activeSubGoal: String {
+            if let next = checklist.first(where: { $0.status == "pending" }) {
+                if !clarifications.isEmpty {
+                    return (clarifications.reversed() + [next.description]).joined(separator: " ")
+                }
+                return next.description
+            }
+            return retrievalQuery
+        }
+
+        var hasPendingChecklistItems: Bool {
+            checklist.contains { $0.status == "pending" }
+        }
+
+        var checklistSummary: String {
+            guard checklist.count >= 2 || (checklist.count == 1 && checklist[0].expect != .anyChange) else { return "" }
+            let parts = checklist.map { item -> String in
+                switch item.status {
+                case "verified": return "\(item.id):done(\(item.description))"
+                case "blocked": return "\(item.id):blocked(\(item.description))"
+                default: return "\(item.id):pending(\(item.description))"
+                }
+            }
+            return "[" + parts.joined(separator: ", ") + "]"
+        }
+
+        var artifactSummary: String {
+            guard !artifacts.isEmpty else { return "" }
+            let parts = artifacts.map { art -> String in
+                let loc = art.location.map { " in \($0)" } ?? ""
+                let diskTag = art.verifiedOnDisk ? " [verified on disk]" : ""
+                return "\(art.id): \(art.kind) \"\(art.name)\"\(loc)\(diskTag) (step \(art.createdAtStep))"
+            }
+            return "[" + parts.joined(separator: ", ") + "]"
         }
 
         var verifiedSteps: [String] {
@@ -1180,14 +1464,69 @@ final class VoiceAgentLoop {
     var balancedJeffFastPathOverride: Bool? = nil
     /// Grace window (ms) to wait for concurrent balanced Jeff V4 after Stage A returns.
     var balancedJeffGraceMs: Int = 150
+    /// Disabled by default in workflow-v2: semantic fast-path caused 28/124 false positives;
+    /// literal exact-match + Jeff agreement stays enabled (61/61).
+    var allowSemanticFastPath: Bool = false
+    /// Controls whether Qwen is raced in parallel against the local literal fast-path.
+    /// `coldOnly` preserves Forge's warm KV prefix on literal hits while still racing cold turns;
+    /// `always` races every literal-overlap turn and cancels Qwen on hit; `off` runs sequentially.
+    enum FastPathRaceMode: String, Sendable {
+        case off
+        case coldOnly
+        case always
+    }
+    var fastPathRaceMode: FastPathRaceMode = .off
+    /// Host-owned multi-step completion tracking (derives required outcomes, ticks them off on
+    /// concrete verification, refuses premature `done:true`, and stops once all are verified).
+    var enableGoalChecklist: Bool = true
+    /// Halts and asks the user when a post-action conflict/error dialog appears or an artifact
+    /// substitute / repeated verification failure occurs instead of letting Qwen improvise.
+    var enableBlockedStateGuard: Bool = true
+    /// Tracks newly created files/windows/tabs as host-owned `art_N` identities.
+    var enableArtifactTracking: Bool = true
+    /// Bounded wait-poll loop when slow operations show progress/busy indicators.
+    var enableWaitOutcome: Bool = true
+    var maxWaitPolls: Int = 4
+    /// Uses balanced Jeff V4 + EmbeddingGemma on the active sub-goal to rank a compact control
+    /// shortlist for Qwen ONLY when controls exceed 28 (avoids blinding Qwen on normal 10-28 control screens).
+    var enableJeffRankerForQwen: Bool = false
+    var qwenRankedShortlistLimit: Int = 14
+    /// When true, balanced Jeff V4 vetoes zero-lexical-overlap clicks when `none >= 0.65 && proposed < 0.12`.
+    /// Default false (log-only shadow telemetry `agent.jeff_veto_shadow`) so indirect semantic clicks
+    /// ("spreadsheet from Microsoft" -> Excel) are never falsely blocked into Yes/No prompts.
+    var enableJeffSubstituteVeto: Bool = false
+    /// When true, target-vs-control_id lexical mismatch halts the turn; default false (log-only
+    /// `agent.control_id_mismatch_shadow`) so valid synonyms ("Sign In" -> "Log In") never abort turns.
+    /// Nonexistent `control_id` (not present in snapshot) is ALWAYS rejected deterministically.
+    var enforceMisboundControlGuard: Bool = false
+    /// Allows the verified literal-only fast path to fire on individual sub-goal steps of a host-owned
+    /// multi-step checklist (skipping sheets with editable text fields and falling back to Qwen on any miss).
+    var enableMultiStepFastPath: Bool = true
     /// Append-only Qwen/Forge session transcript for KV/DeltaNet prefix cache reuse across turns.
     /// Keeps every prior turn byte-identical at the start and appends only new/changed state at the end.
     private var qwenSessionMessages: [[String: String]] = []
     private var qwenSessionServer: QwenAdvisor.Server? = nil
     private var qwenSessionTokens: Int = 0
     private var qwenSessionSnapshot: AgentWorldSnapshot? = nil
-    private static let maxQwenSessionTokens = 8500
-    private static let maxQwenSessionMessages = 22
+    /// Short circuit-breaker cooldown after repeated planner timeouts/failures (prevents 5x15s stalls).
+    private var consecutivePlannerFailures: Int = 0
+    private var plannerFailureServer: QwenAdvisor.Server? = nil
+    private var plannerCooldownUntil: ContinuousClock.Instant? = nil
+    var plannerFailureThreshold: Int = 2
+    var plannerCooldownSeconds: Int = 25
+    private static let maxQwenSessionTokens = 12000
+    private static let maxQwenSessionMessages = 32
+    private static let maxLocalForgeSessionTokens = 6500
+    private static let maxLocalForgeSessionMessages = 16
+    /// Enables real macOS `FileManager` verification when a `.fileCreated` subgoal or Save sheet
+    /// completes (checks standard user folders or injected `runtime.verifySavedFile`).
+    var enableFilesystemArtifactVerification: Bool = {
+        #if COMMAND_PANEL_TESTS
+        return false
+        #else
+        return true
+        #endif
+    }()
     /// Enabled by default in the live host; off by default in isolated unit tests unless explicitly enabled.
     var enableCrossTurnPrefixCache: Bool = {
         #if COMMAND_PANEL_TESTS
@@ -1231,6 +1570,541 @@ final class VoiceAgentLoop {
         return try? JSONDecoder().decode(Phase2BIntent.self, from: Data(text[start...end].utf8))
     }
 
+    /// True when the active sub-goal shares any meaningful lexical word or 4-char stem prefix
+    /// with the proposed control label (used to protect legitimate semantic/literal clicks from Jeff veto).
+    static func hasLexicalOverlap(query: String, label: String) -> Bool {
+        let stop: Set<String> = ["the", "and", "for", "this", "that", "with", "from", "into", "open", "click", "press", "select", "show", "make", "change", "check", "go", "to", "in", "on", "my", "a", "an"]
+        let qWords = VoiceEndpoint.words(query).split(separator: " ").map(String.init).filter { $0.count >= 3 && !stop.contains($0) }
+        let lWords = VoiceEndpoint.words(label).split(separator: " ").map(String.init).filter { $0.count >= 3 }
+        guard !qWords.isEmpty && !lWords.isEmpty else { return false }
+        for qw in qWords {
+            for lw in lWords {
+                if qw == lw || (qw.count >= 4 && lw.hasPrefix(qw)) || (lw.count >= 4 && qw.hasPrefix(lw)) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    /// Pure visibility-first pre-gate (< 0.05 ms, zero hardcoded verb lists):
+    /// true iff at least one currently visible control's normalized label words all appear in the
+    /// user's request. When false, the literal exact-match fast path cannot hit, so we skip Gemma
+    /// intent completely and dispatch Qwen immediately with zero serial latency or ANE contention.
+    static func hasLiteralControlOverlap(request: String, controls: [AgentWorldSnapshot.ControlItem]) -> Bool {
+        let reqWords = Set(VoiceEndpoint.words(request).split(separator: " ").map(String.init))
+        guard !reqWords.isEmpty else { return false }
+        return controls.contains { ctrl in
+            let labelWords = VoiceEndpoint.words(ctrl.label).split(separator: " ").map(String.init)
+            guard !labelWords.isEmpty else { return false }
+            return labelWords.allSatisfy { reqWords.contains($0) }
+        }
+    }
+
+    /// Structured model-generated plan extractor validated strictly by Swift (zero sentence splitting,
+    /// zero hardcoded English verb/extension heuristics). Maps `expect` strictly to `ExpectedEffect`.
+    static func parseValidatedPlan(raw: String, utterance: String = "") -> [TaskRecord.GoalItem]? {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.hasPrefix("```") {
+            if let nl = text.firstIndex(of: "\n") { text = String(text[text.index(after: nl)...]) }
+            if let endFence = text.range(of: "```", options: .backwards) { text = String(text[..<endFence.lowerBound]) }
+        }
+        guard let start = text.firstIndex(of: "{"), let end = text.lastIndex(of: "}"), start < end,
+              let data = String(text[start...end]).data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rawPlan = obj["plan"] as? [Any], !rawPlan.isEmpty else { return nil }
+
+        var items: [TaskRecord.GoalItem] = []
+        for entry in rawPlan.prefix(6) {
+            let desc: String
+            var exp: TaskRecord.GoalItem.ExpectedEffect = .controlChanged
+            var target: String? = nil
+            if let s = entry as? String {
+                desc = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            } else if let dict = entry as? [String: Any],
+                      let g = (dict["goal"] as? String ?? dict["description"] as? String ?? dict["step"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !g.isEmpty {
+                desc = g
+                if let rawExp = (dict["expect"] as? String ?? dict["outcome"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                   let parsed = TaskRecord.GoalItem.ExpectedEffect(rawValue: rawExp) {
+                    exp = parsed
+                }
+                if let rawTgt = (dict["target"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !rawTgt.isEmpty {
+                    target = String(rawTgt.prefix(80))
+                }
+            } else {
+                continue
+            }
+            guard !desc.isEmpty else { continue }
+            items.append(TaskRecord.GoalItem(
+                id: "g\(items.count + 1)",
+                description: String(desc.prefix(100)),
+                expect: exp,
+                target: target,
+                status: "pending",
+                evidence: nil
+            ))
+        }
+        return !items.isEmpty ? items : nil
+    }
+
+    /// Back-compat wrapper returning plain goal descriptions from `parseValidatedPlan`.
+    static func parsePlanSteps(raw: String) -> [String]? {
+        parseValidatedPlan(raw: raw)?.map(\.description)
+    }
+
+    /// Privacy-safe Swift `FileManager` check verifying that a real file matching `expectedName` or
+    /// extension was created/modified at or after `since` in the requested macOS folder.
+    /// Reads ONLY metadata (filename, size, mtime) — never reads file contents.
+    static func defaultVerifySavedFile(
+        expectedName: String?,
+        folderHint: String?,
+        since: Date,
+        searchDirectories: [URL]? = nil
+    ) -> VerifiedFileArtifact? {
+        defaultVerifySavedFileOutcome(
+            expectedName: expectedName,
+            folderHint: folderHint,
+            since: since,
+            searchDirectories: searchDirectories
+        ).artifact
+    }
+
+    /// Detailed variant returning how many candidate folders were actually readable by `FileManager`
+    /// so macOS TCC permission denials (`readableDirectoryCount == 0`) are distinguished from true
+    /// missing-file failures (`readableDirectoryCount > 0 && artifact == nil`).
+    static func defaultVerifySavedFileOutcome(
+        expectedName: String?,
+        folderHint: String?,
+        since: Date,
+        searchDirectories: [URL]? = nil
+    ) -> (artifact: VerifiedFileArtifact?, readableDirectoryCount: Int) {
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser
+        let dirs: [URL]
+        if let searchDirectories, !searchDirectories.isEmpty {
+            dirs = searchDirectories
+        } else if let hint = folderHint?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !hint.isEmpty {
+            switch hint {
+            case "downloads", "download": dirs = [home.appendingPathComponent("Downloads", isDirectory: true)]
+            case "desktop": dirs = [home.appendingPathComponent("Desktop", isDirectory: true)]
+            case "documents": dirs = [home.appendingPathComponent("Documents", isDirectory: true)]
+            default:
+                let expanded = NSString(string: folderHint ?? "").expandingTildeInPath
+                if fm.fileExists(atPath: expanded) {
+                    dirs = [URL(fileURLWithPath: expanded, isDirectory: true)]
+                } else {
+                    dirs = [
+                        home.appendingPathComponent("Downloads", isDirectory: true),
+                        home.appendingPathComponent("Desktop", isDirectory: true),
+                        home.appendingPathComponent("Documents", isDirectory: true),
+                    ]
+                }
+            }
+        } else {
+            dirs = [
+                home.appendingPathComponent("Downloads", isDirectory: true),
+                home.appendingPathComponent("Desktop", isDirectory: true),
+                home.appendingPathComponent("Documents", isDirectory: true),
+            ]
+        }
+
+        let cutoff = since.addingTimeInterval(-2.0)
+        let normExpected = expectedName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let expectedExt: String? = {
+            if normExpected.hasPrefix(".") { return String(normExpected.dropFirst()) }
+            let ext = URL(fileURLWithPath: normExpected).pathExtension
+            return ext.isEmpty ? nil : ext
+        }()
+        let exactName = (!normExpected.isEmpty && !normExpected.hasPrefix(".")) ? normExpected : nil
+
+        var best: VerifiedFileArtifact? = nil
+        var readableCount = 0
+        let keys: [URLResourceKey] = [.isRegularFileKey, .contentModificationDateKey, .creationDateKey, .fileSizeKey]
+        for dir in dirs {
+            guard let urls = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]) else { continue }
+            readableCount += 1
+            for url in urls {
+                guard let vals = try? url.resourceValues(forKeys: Set(keys)),
+                      vals.isRegularFile == true else { continue }
+                let size = Int64(vals.fileSize ?? 0)
+                // Reject empty 0-byte placeholder/decoy files!
+                guard size > 0 else { continue }
+                let mtime = vals.contentModificationDate ?? vals.creationDate ?? .distantPast
+                guard mtime >= cutoff else { continue }
+                let fname = url.lastPathComponent
+                let fnameLower = fname.lowercased()
+                if let exactName {
+                    // Require exact filename match (never substring-match Q4_Budget_old.pdf for Q4_Budget.pdf!).
+                    guard fnameLower == exactName else { continue }
+                } else if let expectedExt {
+                    guard url.pathExtension.lowercased() == expectedExt else { continue }
+                }
+                let candidate = VerifiedFileArtifact(fileName: fname, folderPath: dir.path, byteSize: size, modifiedAt: mtime)
+                if best == nil || candidate.modifiedAt > best!.modifiedAt {
+                    best = candidate
+                }
+            }
+        }
+        return (best, readableCount)
+    }
+
+    /// Evaluates whether a step's post-action observation concretely satisfies a subgoal's bound `ExpectedEffect`.
+    static func verifyGoalItemOutcome(
+        item: TaskRecord.GoalItem,
+        call: AgentToolCall,
+        before: AgentWorldSnapshot,
+        after: AgentWorldSnapshot,
+        executorVerified: Bool,
+        verifiedDiskFile: VerifiedFileArtifact?,
+        hasActiveDiskVerifier: Bool = false
+    ) -> (satisfied: Bool, evidence: String?) {
+        let uiChanged = after.treeFingerprint != before.treeFingerprint
+            || after.frontPID != before.frontPID
+            || after.frontWindowID != before.frontWindowID
+            || after.frontWindow != before.frontWindow
+            || after.environment.hasSheetOrDialog != before.environment.hasSheetOrDialog
+            || after.tabs != before.tabs
+        switch item.expect {
+        case .appActive:
+            if let tgt = item.target, !tgt.isEmpty {
+                let a = VoiceEndpoint.words(after.frontApp), t = VoiceEndpoint.words(tgt)
+                if a == t || a.contains(t) || t.contains(a) {
+                    return (true, "Active app: \(after.frontApp)")
+                }
+                return (false, nil)
+            }
+            return (after.frontPID != before.frontPID || after.frontApp != before.frontApp, "Active app: \(after.frontApp)")
+        case .windowOrTabChanged:
+            let ok = executorVerified || after.frontWindow != before.frontWindow || after.frontWindowID != before.frontWindowID || after.tabs != before.tabs || after.frontPID != before.frontPID
+            if ok, let tgt = item.target, !tgt.isEmpty {
+                let needle = VoiceEndpoint.words(tgt)
+                let haystack = ([after.frontApp, after.frontWindow] + after.tabs.filter(\.active).map(\.title)).map(VoiceEndpoint.words).joined(separator: " ")
+                if !needle.isEmpty && !haystack.contains(needle) && !executorVerified {
+                    return (false, nil)
+                }
+            }
+            return (ok, ok ? "Surface: \(after.frontWindow)" : nil)
+        case .dialogOpened:
+            let ok = after.environment.hasSheetOrDialog && !before.environment.hasSheetOrDialog
+            return (ok, ok ? "Dialog opened in \(after.frontApp)" : nil)
+        case .dialogClosed:
+            let ok = before.environment.hasSheetOrDialog && !after.environment.hasSheetOrDialog
+            return (ok, ok ? "Dialog closed" : nil)
+        case .fileCreated:
+            // Cancel/Escape closing a Save sheet NEVER proves a file was created!
+            if call.isCancelAction(snapshot: before) {
+                return (false, nil)
+            }
+            if let disk = verifiedDiskFile {
+                return (true, "Verified on disk: \(disk.fileName) (\(disk.byteSize) B)")
+            }
+            // When real disk verification is active, a closed sheet with no disk file is UNVERIFIED!
+            if hasActiveDiskVerifier {
+                return (false, nil)
+            }
+            // In pure offline/in-memory sims without a disk verifier, require a structural commit
+            // action (`AXDefaultButton` or Return key) closing a sheet (never Cancel / non-default button).
+            let committedClose = call.isCommitAction(snapshot: before) && before.environment.hasSheetOrDialog && !after.environment.hasSheetOrDialog
+            return (committedClose, committedClose ? "Save committed" : nil)
+        case .screenInspected:
+            switch call {
+            case .readScreen, .readDesktop, .lookAtScreen: return (true, "Screen inspected")
+            default: return (false, nil)
+            }
+        case .controlChanged:
+            let ok = executorVerified || uiChanged
+            return (ok, ok ? "Verified control change" : nil)
+        case .anyChange:
+            // Never auto-tick untyped `any_change` items purely by step order; typed effects own verification!
+            return (false, nil)
+        }
+    }
+
+    /// Host-owned Active Surface & Modal Input Scope Enforcement:
+    /// 1. When an open popup menu owns input (`hasOpenMenu == true` / `activeSurface == "menu"`),
+    ///    ONLY menu items (`container == "menu"` / `role == "AXMenuItem"` / `scope == "menu"` anchors)
+    ///    and menu navigation/dismissal keys (`escape`, `return`, arrows, `tab`) may receive input.
+    ///    Underlying sheet/dialog/window buttons (e.g. Print, Cancel, or the menu opener) are BLOCKED.
+    /// 2. Disabled controls (`enabled == false`) can NEVER receive click input.
+    /// 3. When a modal sheet/dialog is open (`hasSheetOrDialog == true`), parent-window controls,
+    ///    menu bar commands, and parent document shortcuts cannot receive input until resolved.
+    static func modalScopeViolation(call: AgentToolCall, snapshot: AgentWorldSnapshot) -> String? {
+        let menuOwnsInput = snapshot.environment.hasOpenMenu == true || snapshot.environment.activeSurface == "menu"
+
+        // Disabled control check applies on EVERY surface (menu, sheet, or window).
+        if case .click(let target, _, let aid, let cid) = call {
+            if let cid, let ctrl = snapshot.controls.first(where: { $0.id == cid }), ctrl.enabled == false {
+                return "Control “\(ctrl.label)” (\(cid)) is disabled and cannot be clicked."
+            }
+            if let aid, let anchor = snapshot.screenText?.first(where: { $0.id == aid }) {
+                let disabledMatch = snapshot.controls.first {
+                    $0.enabled == false && $0.label.caseInsensitiveCompare(anchor.text) == .orderedSame
+                }
+                if let disabledMatch {
+                    return "Control “\(disabledMatch.label)” is disabled — OCR anchor #\(aid) cannot override a disabled control."
+                }
+            } else if cid == nil, aid == nil, !target.isEmpty {
+                let matching = snapshot.controls.filter { $0.label.caseInsensitiveCompare(target) == .orderedSame }
+                if !matching.isEmpty && matching.allSatisfy({ $0.enabled == false }) {
+                    return "Control “\(target)” is disabled and cannot be clicked."
+                }
+            }
+        }
+
+        if menuOwnsInput {
+            switch call {
+            case .click(let target, _, let aid, let cid):
+                if let cid, let ctrl = snapshot.controls.first(where: { $0.id == cid }) {
+                    let cont = (ctrl.container ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if cont != "menu" && ctrl.role != "AXMenuItem" {
+                        return "An open menu owns input in \(snapshot.frontApp): underlying control “\(ctrl.label)” (\(cont.isEmpty ? "window" : cont)) cannot receive input until you pick a menu item or press Escape."
+                    }
+                    return nil
+                }
+                if let aid, let anchor = snapshot.screenText?.first(where: { $0.id == aid }) {
+                    let isMenuAnchor = anchor.scope == "menu" || (anchor.pos?.lowercased().hasPrefix("menu") == true)
+                    if !isMenuAnchor {
+                        return "An open menu owns input in \(snapshot.frontApp): anchor #\(aid) (“\(anchor.text)”) is outside the active menu. Choose a menu item or press Escape."
+                    }
+                    return nil
+                }
+                // Bare label click while menu is open: allow ONLY if a visible menu item matches it!
+                let menuControls = snapshot.controls.filter {
+                    ($0.container ?? "").lowercased() == "menu" || $0.role == "AXMenuItem"
+                }
+                let menuAnchors = (snapshot.screenText ?? []).filter {
+                    $0.scope == "menu" || ($0.pos?.lowercased().hasPrefix("menu") == true)
+                }
+                if !menuControls.isEmpty || !menuAnchors.isEmpty {
+                    let matchesMenu = menuControls.contains {
+                        $0.label.caseInsensitiveCompare(target) == .orderedSame || hasLexicalOverlap(query: target, label: $0.label)
+                    } || menuAnchors.contains {
+                        $0.text.caseInsensitiveCompare(target) == .orderedSame || hasLexicalOverlap(query: target, label: $0.text)
+                    }
+                    if !matchesMenu {
+                        return "An open menu owns input in \(snapshot.frontApp): “\(target)” is not a visible item in the open menu. Select an open menu item or press Escape to close the menu."
+                    }
+                }
+                return nil
+            case .clickAt:
+                return "An open menu owns input in \(snapshot.frontApp): click a visible menu item by control_id/anchor_id or press Escape instead of coordinate clicks."
+            case .pressMenu(let path):
+                let joined = path.joined(separator: " → ")
+                return "An open menu owns input in \(snapshot.frontApp): menu bar command “\(joined)” is blocked until the active popup menu is resolved or dismissed."
+            case .pressKey(let keys, _):
+                let set = AgentToolCall.canonicalKeys(keys)
+                let allowedMenuKeys: Set<Set<String>> = [
+                    ["escape"], ["return"], ["up"], ["down"], ["left"], ["right"], ["tab"]
+                ]
+                if !allowedMenuKeys.contains(set) {
+                    return "An open menu owns input in \(snapshot.frontApp): shortcut \(keys.joined(separator: "+")) is blocked while the menu is open. Select a menu item or press Escape."
+                }
+                return nil
+            default:
+                return nil
+            }
+        }
+
+        guard snapshot.environment.hasSheetOrDialog else { return nil }
+        let modalContainers: Set<String> = ["sheet", "dialog", "popover", "alert", "menu"]
+        // Legacy fallback ONLY when explicit AX `owner` is absent: restrict to unmistakable parent chrome
+        // (never block "window", "sidebar list", or "table" since Save/Open sheets legitimately contain them!).
+        let parentContainers: Set<String> = [
+            "toolbar", "tab bar", "tab group", "web page"
+        ]
+        switch call {
+        case .click(let target, _, _, let cid):
+            let ctrl: AgentWorldSnapshot.ControlItem? = cid.flatMap { id in snapshot.controls.first(where: { $0.id == id }) }
+                ?? snapshot.controls.first(where: { $0.label.caseInsensitiveCompare(target) == .orderedSame })
+            // Separate surface ownership (`owner`) from local region (`container`):
+            // a Save/Open sheet can own its own sidebar list, table, and toolbar (`owner == "sheet"`),
+            // which MUST NEVER be blocked! Only controls proven to belong to the underlying parent
+            // window behind an active sheet (`owner == "window"`, or legacy snapshots without `owner`) are blocked.
+            if let ctrl, let explicitOwner = ctrl.owner?.lowercased(), !explicitOwner.isEmpty {
+                if explicitOwner == "sheet" || explicitOwner == "menu" { return nil }
+                let hasSheetOwnedControls = snapshot.controls.contains { ($0.owner ?? "").lowercased() == "sheet" }
+                if explicitOwner == "window" && hasSheetOwnedControls {
+                    return "Blocked by open modal dialog/sheet in \(snapshot.frontApp): parent-window control “\(ctrl.label)” cannot receive input until the dialog is resolved."
+                }
+                return nil
+            }
+            let hasModalControls = snapshot.controls.contains { ctrl in
+                let c = (ctrl.container ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                return modalContainers.contains(c) || ctrl.role == "AXDefaultButton" || ctrl.isDefault == true || ctrl.role == "AXSheet"
+            }
+            guard hasModalControls else { return nil }
+            if let ctrl, let rawCont = ctrl.container?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               !rawCont.isEmpty, parentContainers.contains(rawCont) {
+                return "Blocked by open modal dialog/sheet in \(snapshot.frontApp): parent control “\(ctrl.label)” (\(rawCont)) cannot receive input until the dialog is resolved."
+            }
+            return nil
+        case .pressMenu(let path):
+            let joined = path.joined(separator: " → ")
+            return "Blocked by open modal dialog/sheet in \(snapshot.frontApp): parent menu “\(joined)” cannot receive input until the dialog is resolved."
+        case .pressKey(let keys, _):
+            let set = AgentToolCall.canonicalKeys(keys)
+            let blockedParentShortcuts: Set<Set<String>> = [
+                ["cmd", "o"], ["cmd", "n"], ["cmd", "t"], ["cmd", "w"], ["cmd", "l"], ["cmd", "p"]
+            ]
+            if blockedParentShortcuts.contains(set) {
+                return "Blocked by open modal dialog/sheet in \(snapshot.frontApp): shortcut \(keys.joined(separator: "+")) targets the blocked parent window. Interact with or dismiss the open dialog first."
+            }
+            return nil
+        default:
+            return nil
+        }
+    }
+
+    /// Pure structural blocked-dialog detector (zero hardcoded English word lists — AGENTS.md Rule 1):
+    /// Halts and asks the user when a structural commit (`AXDefaultButton`/Return) inside an
+    /// already-open modal sheet produces a DIFFERENT modal alert without an editable text field
+    /// (e.g. file conflict / Replace, read-only volume, permission denied, disk full) instead of closing.
+    /// Never fires on normal first-level dialog openers (Cmd+P -> Print) or Print -> Save As transitions.
+    static func detectBlockedDialog(
+        before: AgentWorldSnapshot,
+        after: AgentWorldSnapshot,
+        lastCall: AgentToolCall
+    ) -> String? {
+        guard lastCall.isMutating,
+              before.environment.hasSheetOrDialog,
+              after.environment.hasSheetOrDialog,
+              lastCall.isCommitAction(snapshot: before) else { return nil }
+        let dialogChanged = after.frontWindow != before.frontWindow
+            || Set(after.controls.map(\.label)) != Set(before.controls.map(\.label))
+        guard dialogChanged else { return nil }
+        // Never treat a live AXProgressIndicator as a blocked error dialog.
+        if hasInProgressIndicator(after) { return nil }
+
+        let inputRoles: Set<String> = ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"]
+        let hasEditableInput = after.controls.contains { inputRoles.contains($0.role) }
+        guard !hasEditableInput else { return nil }
+
+        let buttons = after.controls.filter { $0.role == "AXButton" || $0.role == "AXDefaultButton" }
+        let opts = buttons.map(\.label).filter { !$0.isEmpty }.prefix(3).joined(separator: " / ")
+        let title = after.frontWindow.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !title.isEmpty && !opts.isEmpty {
+            return "Blocked by modal dialog “\(title)” (\(opts)). Tell me how you'd like to proceed."
+        }
+        let detail = title.isEmpty ? (opts.isEmpty ? "an unexpected modal alert appeared" : opts) : "“\(title)” appeared"
+        return "Blocked: \(detail). Tell me how you'd like to proceed."
+    }
+
+    /// Detects when the planner proposes clicking an older/different file with a similar stem
+    /// instead of a newly created `TaskArtifact` (e.g. clicking "report_2025.pdf" when art_1 is "report.pdf").
+    static func detectArtifactSubstitute(
+        call: AgentToolCall,
+        snapshot: AgentWorldSnapshot,
+        artifacts: [TaskRecord.TaskArtifact]
+    ) -> String? {
+        let fileArtifacts = artifacts.filter { $0.kind == "file" && !$0.name.isEmpty }
+        guard !fileArtifacts.isEmpty else { return nil }
+        guard case .click(let target, _, let anchorID, let controlID) = call else { return nil }
+        let clickedLabel: String = {
+            if let controlID, let ctrl = snapshot.controls.first(where: { $0.id == controlID }) { return ctrl.label }
+            if let anchorID, let item = snapshot.screenText?.first(where: { $0.id == anchorID }) { return item.text }
+            return target
+        }()
+        let clickedTrim = clickedLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let clickedLower = clickedTrim.lowercased()
+        guard !clickedLower.isEmpty else { return nil }
+
+        for art in fileArtifacts.reversed() {
+            let artLower = art.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if clickedLower == artLower { return nil }
+            let artURL = URL(fileURLWithPath: artLower)
+            let clickedURL = URL(fileURLWithPath: clickedLower)
+            let artStem = artURL.deletingPathExtension().lastPathComponent
+            let clickedStem = clickedURL.deletingPathExtension().lastPathComponent
+            let artExt = artURL.pathExtension
+            let clickedExt = clickedURL.pathExtension
+            // Guard when the clicked item is a different file with the same extension and either:
+            // (a) shares a related stem (e.g. Q4_Budget_2025.pdf vs Q4_Budget.pdf),
+            // (b) planner wrote `target: art.name` on a mismatched control_id (e.g. Q3_Summary.pdf), or
+            // (c) the newly created artifact is completely absent from visible controls.
+            guard artStem.count >= 3, clickedStem.count >= 3, clickedStem != artStem else { continue }
+            let sameExt = !artExt.isEmpty && artExt == clickedExt
+            let stemRelated = clickedStem.contains(artStem) || artStem.contains(clickedStem)
+            let targetMatchesArt = target.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == artLower
+            let exactArtifactVisible = snapshot.controls.contains { $0.label.caseInsensitiveCompare(art.name) == .orderedSame }
+            if sameExt && (stemRelated || targetMatchesArt || !exactArtifactVisible) {
+                return "Blocked: I only see “\(clickedTrim)”, not the newly saved “\(art.name)” (\(art.id)). Should I open “\(clickedTrim)” instead or check another folder?"
+            }
+        }
+        return nil
+    }
+
+    /// Pure AX structural check (zero English busy-word lists): true when the active surface
+    /// exposes an Accessibility progress/busy indicator (`AXProgressIndicator` / `AXBusyIndicator`).
+    static func hasInProgressIndicator(_ snapshot: AgentWorldSnapshot) -> Bool {
+        let busyRoles: Set<String> = ["AXProgressIndicator", "AXBusyIndicator"]
+        return snapshot.controls.contains(where: { busyRoles.contains($0.role) })
+    }
+
+    /// Uses balanced Jeff V4's probability distribution + EmbeddingGemma semantic scores on the active
+    /// sub-goal to build a compact ranked control shortlist for Qwen (cutting prefill tokens & distractors)
+    /// while preserving focused/input fields, sheet buttons, and original control IDs.
+    static func rankControlsForQwen(
+        snapshot: AgentWorldSnapshot,
+        shortlist: [AgentWorldSnapshot.ControlItem],
+        choice: JeffChooser.Choice?,
+        semantic: [Double]?,
+        query: String,
+        limit: Int
+    ) -> AgentWorldSnapshot {
+        guard snapshot.controls.count > limit, limit >= 5 else {
+            return Self.compactForQwenPlanner(snapshot, query: query)
+        }
+        var keptIDs = Set<String>()
+        var orderedKept = [String]()
+        func keep(_ id: String) {
+            guard !id.isEmpty, !keptIDs.contains(id), orderedKept.count < limit else { return }
+            keptIDs.insert(id)
+            orderedKept.append(id)
+        }
+
+        // 1. Jeff's top-5 probability-ranked candidates (830/845 = 98.2% top-5 recall).
+        if let probs = choice?.scores?.candidates, probs.count == shortlist.count {
+            let ranked = probs.enumerated().sorted { $0.element > $1.element }
+            for (idx, _) in ranked.prefix(5) {
+                keep(shortlist[idx].id)
+            }
+        } else if let best = choice?.index, shortlist.indices.contains(best) {
+            keep(shortlist[best].id)
+            for item in shortlist.prefix(5) { keep(item.id) }
+        } else {
+            for item in shortlist.prefix(5) { keep(item.id) }
+        }
+
+        // 2. Always preserve editable input fields and modal sheet commit/cancel controls.
+        let inputRoles: Set<String> = ["AXSearchField", "AXTextField", "AXTextArea", "AXComboBox"]
+        for ctrl in snapshot.controls where inputRoles.contains(ctrl.role) {
+            keep(ctrl.id)
+        }
+        if snapshot.environment.hasSheetOrDialog {
+            let sheetRoles: Set<String> = ["AXButton", "AXDefaultButton", "AXPopUpButton"]
+            for ctrl in snapshot.controls where sheetRoles.contains(ctrl.role) {
+                keep(ctrl.id)
+            }
+        }
+
+        // 3. Fill remaining slots with highest EmbeddingGemma semantic score or lexical overlap.
+        let qWords = VoiceEndpoint.words(query).split(separator: " ").filter { $0.count >= 2 }
+        var rest = [(id: String, score: Double, idx: Int)]()
+        for (idx, ctrl) in snapshot.controls.enumerated() where !keptIDs.contains(ctrl.id) {
+            var sc = (semantic != nil && semantic!.indices.contains(idx)) ? semantic![idx] * 100.0 : 0.0
+            let lw = VoiceEndpoint.words(ctrl.label)
+            for qw in qWords where lw.contains(qw) { sc += 40.0 }
+            rest.append((ctrl.id, sc, idx))
+        }
+        rest.sort { a, b in a.score == b.score ? a.idx < b.idx : a.score > b.score }
+        for item in rest { keep(item.id) }
+
+        var slim = Self.compactForQwenPlanner(snapshot, query: query)
+        slim.controls = snapshot.controls.filter { keptIDs.contains($0.id) }
+        return slim
+    }
+
     private static func hasCompoundSequencing(_ text: String) -> Bool {
         let lower = " " + text.lowercased() + " "
         return lower.contains(" then ") || lower.contains(" and then ")
@@ -1272,6 +2146,9 @@ final class VoiceAgentLoop {
         qwenSessionServer = nil
         qwenSessionTokens = 0
         qwenSessionSnapshot = nil
+        consecutivePlannerFailures = 0
+        plannerFailureServer = nil
+        plannerCooldownUntil = nil
         memory.removeAll()
         tasks.removeAll()
         activeTaskID = nil
@@ -1474,7 +2351,7 @@ final class VoiceAgentLoop {
     - {"tool":"switch_space","direction":"main"|"left"|"right"|"mission_control","done":true}
     - {"tool":"click","target":"Sign In","control_id":"c3","done":true} — click a visible control from `controls` or `anchor_id` from `screen_text`
     - {"tool":"click_at","x_pct":50,"y_pct":88} — click a window-relative percentage point (e.g. unlabeled video timeline/icon)
-    - {"tool":"drag","from_x_pct":15,"from_y_pct":88,"to_x_pct":50,"to_y_pct":88} — drag across a slider/scrubber/divider
+    - {"tool":"drag","from_x_pct":15,"from_y_pct":88,"to_x_pct":50,"to_y_pct":88} — or cross-surface {"tool":"drag","from_anchor_id":501,"to_control_id":"c12"} / `to_anchor_id` (e.g. desktop icon to Finder folder)
     - {"tool":"set_slider","percent":50,"target":"seek"} — set an exposed AXSlider / media seek bar directly to 0–100%
     - {"tool":"type_text","text":"...","submit":false,"replace":false,"done":true}
     - {"tool":"press_key","keys":["cmd","l"],"count":1,"done":true}
@@ -1482,8 +2359,8 @@ final class VoiceAgentLoop {
     - {"tool":"scroll","direction":"up"|"down"|"left"|"right","amount":"half","done":true}
     - {"tool":"auto_scroll","action":"start"|"stop"|"faster"|"slower","direction":"down"|"up","speed":"slow"|"medium"|"fast","done":true} — continuous hands-free doom scrolling until "stop"
     - {"tool":"clipboard_set","text":"...","done":true}
-    - {"tool":"read_screen"} — read visible text via OCR
-    - {"tool":"look_at_screen","query":"...","region":"full"|"left"|"top"|"bottom"} — inspect screen visually or locate unlabeled controls/frames
+    - {"tool":"read_screen","scope":"window"|"desktop"} — read visible text via OCR (`window` = front window; `desktop` = exposed desktop pixels outside windows)
+    - {"tool":"look_at_screen","query":"...","region":"full"|"left"|"right"|"top"|"bottom"|"center","scope":"window"|"desktop"} — inspect screen visually or locate unlabeled controls/frames
     - {"tool":"ask_user","question":"..."}
     - {"tool":"reply","text":"..."} — answer questions directly from `windows`/`tabs` without clicking/mutating
     - {"tool":"ignore"} — ignore non-command chatter
@@ -1589,26 +2466,26 @@ final class VoiceAgentLoop {
     - {"tool":"open_url","url":"https://x.com","browser":"Safari"} — open any website or search URL in active/optional `browser`; if a requested site/service is NOT an exact app in `running_apps`/`installed_apps`, call `open_url` (never stretch to a different app or say no app is installed); never invent unknown domains — use a Google/YouTube search URL
     - {"tool":"switch_tab","index":2} | {"tool":"close_tab"} | {"tool":"close_window","app":"..."} | {"tool":"quit_app","name":"..."}
     - {"tool":"switch_space","direction":"main"|"left"|"right"|"mission_control"} — use `"main"` when `front_fullscreen:true`
-    - {"tool":"click","target":"Home","double_click":false,"control_id":"c4","anchor_id":14} — ALWAYS pass `control_id` from `controls` or `anchor_id` from `screen_text`; `double_click:true` for list rows
+    - {"tool":"click","target":"Home","double_click":false,"control_id":"c4"} — pass EITHER `control_id` (from `controls`) OR `anchor_id` (from `screen_text`), never both; `double_click:true` for list rows
     - {"tool":"click_at","x_pct":50,"y_pct":88,"double_click":false} — window-relative % point (unlabeled controls/timeline)
-    - {"tool":"drag","from_x_pct":15,"from_y_pct":88,"to_x_pct":50,"to_y_pct":88}
+    - {"tool":"drag","from_x_pct":15,"from_y_pct":88,"to_x_pct":50,"to_y_pct":88} — or cross-surface {"tool":"drag","from_anchor_id":501,"to_control_id":"c12"} / `to_anchor_id` (e.g. desktop icon into Finder folder)
     - {"tool":"set_slider","percent":50,"target":"seek"} — set exposed AXSlider 0..100%
     - {"tool":"type_text","text":"...","submit":false,"replace":false} — types into the currently focused field ONLY (click a field first if unfocused; `replace:true` ONLY in browser search/URL bars; never pass a `"target"` key)
     - {"tool":"press_key","keys":["cmd","l"],"count":1} — `count` 1..10 repeats cleanly (`["5"]`, `["right"]`, `["space"]`, `["cmd","p"]`)
     - {"tool":"press_menu","path":["View","Exit Full Screen"]} — prefer exact paths from `menus`
     - {"tool":"scroll","direction":"up"|"down"|"left"|"right","amount":"small"|"half"|"page"|"top"|"bottom"}
     - {"tool":"auto_scroll","action":"start"|"stop"|"faster"|"slower","direction":"down"|"up","speed":"slow"|"medium"|"fast"}
-    - {"tool":"clipboard_set","text":"..."}
-    - {"tool":"read_screen"} — fast OCR on front window (`screen_text` with `id`,`text`,`pos`)
-    - {"tool":"look_at_screen","query":"...","region":"full"|"left"|"top"|"bottom","mode":"locate"|"describe"} — local Vision (`locate` returns `anchor_id`; `describe` inspects scenes/video frames)
+    - {"tool":"clipboard_set","text":"..."} | {"tool":"wait","seconds":1.0}
+    - {"tool":"read_screen","scope":"window"|"desktop"} — fast accurate OCR (`window` = front window + active menus/sheets; `desktop` = exposed desktop icons/files outside all windows — ALWAYS prefer `read_screen(scope:"desktop")` before `look_at_screen(scope:"desktop")`)
+    - {"tool":"look_at_screen","query":"...","region":"full"|"left"|"right"|"top"|"bottom"|"center","mode":"locate"|"describe","scope":"window"|"desktop"} — local Vision (`locate` returns `anchor_id`; `describe` inspects scenes/video frames; use `scope:"desktop"` for icons/files on the exposed desktop outside windows)
     - {"tool":"ask_user","question":"..."} | {"tool":"reply","text":"..."} | {"tool":"ignore"}
 
     Critical Rules:
     1. Opaque/nested surfaces (`readability:"not_readable"` or `embedded_surface:true`, e.g. Screen Sharing/VM/web canvas): when the user says click/select/find `<X>` without explicitly naming another Mac app to switch to, `<X>` is INSIDE the active window — ALWAYS call `read_screen` or `look_at_screen` first, NEVER `open_app` or `switch_space` (even if a local/covered window in `windows` is named `<X>`).
     2. Explicit container app & visibility: if the user explicitly names another Mac app to use ("in Safari…", "using Screen Sharing…"), call `open_app` first. `freshness:"remembered"` or `"covered"`/`"minimized"`/`"another Space"` windows are NOT live — answer with `"Last I saw…"` or `open_app` first.
     3. Website search: on sites with a `web page` search field (`Search`), click its `control_id` first or call `open_url` with the site's search URL (`done:true`) — never click Safari's toolbar `Smart Search Field` or `"Ask YouTube"`, and never call `type_text` without clicking/focusing the field first.
-    4. Questions, abstention & corrections: never mutate on pure information questions (`reply`/`read_screen`/`look_at_screen` only). If a requested control/menu is absent on a readable screen, call `read_screen` or `reply`/`ask_user` — never click an unrelated control. On a user correction ("I meant X"), call the corrected tool immediately (no prose narration).
-    5. Completion, tasks & video search: set `"done":true` ONLY when this single tool completes the ENTIRE request (never on dialog openers like `cmd+p`/Print/Save or intermediate steps inside an open sheet); optional `"expect":"app_change"|"window_change"|"space_change"|"dialog_or_change"|"dialog_resolved"` or `{"kind":"title_contains"|"control_visible"|"focus_in_region","target":"..."}`. For `Open tasks:`, set `"task_relation":"continue"|"retry","task_id":"tN"` only when continuing/retrying that task (omit for new commands; never reuse old `control_id`/tab indexes from prior turns). For video frame searches, iteratively seek + `look_at_screen(mode:"describe")` across timestamps before replying. Never invent `file://`/`javascript:` URLs. Start your reply immediately with `{` — zero prose before or after the JSON object.
+    4. Questions, abstention & corrections: never mutate on pure information questions (`reply`/`read_screen`/`look_at_screen` only). If a requested control, menu, section, or file is absent on a readable screen, call `read_screen` or `reply`/`ask_user` — NEVER click a different substitute section, setting, or older file to guess. On a user correction ("I meant X"), call the corrected tool immediately (no prose narration).
+    5. Completion, structured plans & tasks: set `"done":true` ONLY when this single tool completes the ENTIRE request (never on dialog openers like `cmd+p`/Print/Save or intermediate steps inside an open sheet; NEVER narrate a future action inside `reply` — call the next tool directly!). For multi-step requests, include `"plan":[{"goal":"...","expect":"app_active|window_or_tab_changed|dialog_opened|dialog_closed|file_created|control_changed|screen_inspected","target":"..."}]` (2-6 subgoals) on Step 1; optional `"expect":"app_change"|"window_change"|"space_change"|"dialog_or_change"|"dialog_resolved"` or `{"kind":"title_contains"|"control_visible"|"focus_in_region","target":"..."}`. For `Open tasks:`, set `"task_relation":"continue"|"retry","task_id":"tN"` only when continuing/retrying that task (omit for new commands; never reuse old `control_id`/tab indexes from prior turns). For video frame searches, iteratively seek + `look_at_screen(mode:"describe")` across timestamps before replying. Never invent `file://`/`javascript:` URLs. Start your reply immediately with `{` — zero prose before or after the JSON object.
     """
 
     /// Checks whether the goal-tied expected outcome (or an unexpected modal sheet/dialog)
@@ -1766,6 +2643,11 @@ final class VoiceAgentLoop {
             "i'll switch", "i’ll switch", "i will switch", "let me switch",
             "i'll go to", "i’ll go to", "i will go to", "let me go to",
             "i'll navigate", "i’ll navigate", "opening it now", "opening it in",
+            "let me check", "let me read", "let me look", "let me see", "let me try",
+            "i'll now", "i’ll now", "i will now", "i'll attempt", "i’ll attempt",
+            "i would need to select", "i would need to find", "i would need to click",
+            "now i need to find", "now i need to select", "now i need to click",
+            "i need to find the pdf", "i need to find the option", "next, i'll", "next i'll"
         ]
         return triggers.contains(where: { lower.contains($0) })
     }
@@ -2007,10 +2889,13 @@ final class VoiceAgentLoop {
             isExplicitRetry = true
         } else {
             let tid = "t\(nextTaskNumber)"; nextTaskNumber += 1
-            let cleanText = String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))
+            let trimmedFull = String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(2048))
+            let cleanText = String(trimmedFull.prefix(120))
+            // Checklist starts empty; populated strictly by the planner's Swift-validated structured `"plan"`!
             let fresh = TaskRecord(
                 id: tid,
                 utterance: cleanText,
+                fullUtterance: trimmedFull,
                 goal: cleanText,
                 app: initialSnapshot.frontApp,
                 status: "active",
@@ -2019,7 +2904,8 @@ final class VoiceAgentLoop {
                 rejected: [],
                 summary: "",
                 updatedAt: .now,
-                retryCount: 0
+                retryCount: 0,
+                checklist: []
             )
             upsertTask(fresh)
             activeID = tid
@@ -2030,12 +2916,14 @@ final class VoiceAgentLoop {
         // append-only session transcript (while within budget and on the same server) so Forge's
         // hybrid DeltaNet/KV cache gets a 90-98% prefix hit instead of re-prefilling from token 0.
         let sysPrompt = useLocalGemma ? Self.compactLocalSystemPrompt : Self.systemPrompt
+        let maxSessionTokens = (server == .m5) ? Self.maxLocalForgeSessionTokens : Self.maxQwenSessionTokens
+        let maxSessionMessages = (server == .m5) ? Self.maxLocalForgeSessionMessages : Self.maxQwenSessionMessages
         let canReusePrefix = !useLocalGemma
             && enableCrossTurnPrefixCache
             && qwenSessionServer == server
             && qwenSessionMessages.count >= 3
-            && qwenSessionMessages.count < Self.maxQwenSessionMessages
-            && qwenSessionTokens < Self.maxQwenSessionTokens
+            && qwenSessionMessages.count < maxSessionMessages
+            && qwenSessionTokens < maxSessionTokens
             && qwenSessionMessages.first?["content"] == sysPrompt
         let initialMessages: [[String: String]] = canReusePrefix
             ? qwenSessionMessages
@@ -2123,12 +3011,14 @@ final class VoiceAgentLoop {
         return (shortlist, windowTitle, envLine, options)
     }
 
-    /// Sample step one and even-numbered follow-ups. Keep a cancelled worker in
-    /// the single slot until it has really stopped, including across turns.
+    /// Sample step one and follow-up steps (all steps 1...6 when `enableJeffSubstituteVeto` is on,
+    /// otherwise step 1 and even-numbered follow-ups). Keep a cancelled worker in the single slot
+    /// until it has really stopped, including across turns.
     private func launchParallelJeff(
-        text: String, snapshot: AgentWorldSnapshot, step: Int, local: Bool, taskID: String
+        text: String, snapshot: AgentWorldSnapshot, step: Int, local: Bool, taskID: String, skipEmbeddings: Bool = false
     ) -> JeffStepSample? {
-        guard step == 1 || step.isMultiple(of: 2),
+        let stepEligible = enableJeffSubstituteVeto ? (step <= 6) : (step == 1 || step.isMultiple(of: 2))
+        guard stepEligible,
               !snapshot.controls.isEmpty, !VoiceCommand.isQuestion(text) else { return nil }
         let chooser: ParallelJeffChooser?
         if let custom = parallelJeffChooser {
@@ -2147,14 +3037,14 @@ final class VoiceAgentLoop {
             #endif
         }
         guard let chooser else { return nil }
-        let scorer: SemanticScorer? = semanticScorer ?? {
+        let scorer: SemanticScorer? = skipEmbeddings ? nil : (semanticScorer ?? {
             #if canImport(CoreAI) && !COMMAND_PANEL_TESTS
             if #available(macOS 27, *), let labels = InProcessLabels.shared {
                 return { q, cands in await labels.semanticScores(query: q, candidates: cands, maxUncached: 6) }
             }
             #endif
             return nil
-        }()
+        }())
         let structured = JeffShadow.profile.rawValue >= 4
         let sample = JeffStepSample(step: step, local: local, taskID: taskID, revision: task(id: taskID)?.updatedAt)
         guard jeffInFlight == nil else {
@@ -2325,9 +3215,11 @@ final class VoiceAgentLoop {
         }
 
         var lastOCR = [AgentWorldSnapshot.OCRItem]()
+        var lastDesktopOCR = [AgentWorldSnapshot.OCRItem]()
         var receipts = initialReceipts
         var didReadScreen = false
         var ocrReadsOnSurface = 0
+        var desktopOCRReadsOnSurface = 0
         var lastOCRSignature = ""
         var unchangedConsecutiveOCRReads = 0
         let maxOCRReadsPerSurface = 3
@@ -2337,9 +3229,68 @@ final class VoiceAgentLoop {
         var consecutiveVisionWithoutAction = 0
         var lastVisionRegion = ""
         var lastVisionFound = false
-        var previousSnapshot: AgentWorldSnapshot? = previousSessionSnapshot
+        // Separate raw uncompacted observation freshness (`previousRawSnapshot`) from projected
+        // prompt delta encoding (`previousPromptSnapshot`) so compacting 36->28 controls NEVER
+        // spuriously invalidates live OCR or visual anchors (#901) on a still screen!
+        var previousRawSnapshot: AgentWorldSnapshot? = nil
+        var previousPromptSnapshot: AgentWorldSnapshot? = previousSessionSnapshot
         var cachedNextSnapshot: AgentWorldSnapshot? = initialSnapshot
         let appendingSessionPrefix = !useLocalGemma && initialMessages.count > 1
+        var lastSheetTypedText: String? = nil
+        var expandControlsOnSurface = false
+        var failedActionSignatureCount: [String: Int] = [:]
+        var delayedTransitionRechecked = false
+        var narrationRetries = 0
+        var mismatchRetries = 0
+        var missingDiskSaveName: String? = nil
+        let taskStartDate = Date()
+
+        func hasUnverifiedRequiredGoals(taskID: String) -> Bool {
+            guard enableGoalChecklist, let rec = task(id: taskID), !rec.checklist.isEmpty else { return false }
+            return rec.checklist.contains { $0.status != "verified" }
+        }
+
+        func remainingGoalsDescription(taskID: String) -> String? {
+            guard let rec = task(id: taskID) else { return nil }
+            let rem = rec.checklist.filter { $0.status != "verified" }
+            guard !rem.isEmpty else { return nil }
+            return "Unverified goal: " + rem.map(\.description).joined(separator: "; ")
+        }
+
+        func parseFileTargetHint(_ raw: String?) -> (expectedName: String?, folderHint: String?) {
+            guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+                return (nil, nil)
+            }
+            if let colon = raw.firstIndex(of: ":") {
+                let folder = String(raw[..<colon]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let file = String(raw[raw.index(after: colon)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                return (file.isEmpty ? nil : file, folder.isEmpty ? nil : folder)
+            }
+            let lower = raw.lowercased()
+            if ["downloads", "desktop", "documents"].contains(lower) {
+                return (nil, raw)
+            }
+            return (raw, nil)
+        }
+
+        func inferFolderHintFromUtterance(_ utterance: String) -> String? {
+            let tokens = Set(VoiceEndpoint.words(utterance).split(separator: " ").map(String.init))
+            if tokens.contains("downloads") || tokens.contains("download") { return "Downloads" }
+            if tokens.contains("desktop") { return "Desktop" }
+            if tokens.contains("documents") { return "Documents" }
+            return nil
+        }
+
+        func checkDiskArtifact(expectedName: String?, folderHint: String?) async -> (artifact: VerifiedFileArtifact?, unreadableByPermission: Bool) {
+            if let custom = runtime.verifySavedFile {
+                return (await custom(expectedName, folderHint, taskStartDate), false)
+            }
+            if enableFilesystemArtifactVerification && runtime.settleDelay > .zero {
+                let res = Self.defaultVerifySavedFileOutcome(expectedName: expectedName, folderHint: folderHint, since: taskStartDate)
+                return (res.artifact, res.artifact == nil && res.readableDirectoryCount == 0)
+            }
+            return (nil, false)
+        }
 
         func ocrSignature(_ items: [AgentWorldSnapshot.OCRItem]) -> String {
             items.map { "\($0.text)@\($0.x),\($0.y)" }.joined(separator: "|")
@@ -2375,31 +3326,61 @@ final class VoiceAgentLoop {
             return regWords.allSatisfy { cw.contains($0) }
         }
 
-        func tryBalancedJeffFastPath(
-            request: String,
-            snapshot: AgentWorldSnapshot
-        ) async throws -> (call: AgentToolCall, label: String, literal: Bool, elapsedMs: Int)? {
+        struct FastPathAttempt {
+            let hit: (call: AgentToolCall, label: String, literal: Bool, elapsedMs: Int)?
+            let shortlist: [AgentWorldSnapshot.ControlItem]
+            let choice: JeffChooser.Choice?
+            let semantic: [Double]?
+            let elapsedMs: Int
+            let didLaunchJeff: Bool
+        }
+
+        func isFastPathEligible(request: String, snapshot: AgentWorldSnapshot) -> Bool {
+            let wordCount = VoiceEndpoint.words(request).split(separator: " ").count
             guard isBalancedJeffFastPathEnabled,
+                  wordCount > 0, wordCount <= 7,
                   snapshot.environment.readability == "readable",
                   !snapshot.controls.isEmpty,
                   !VoiceCommand.isQuestion(request),
                   !Self.hasCompoundSequencing(request),
+                  Self.substantiveClauseCount(in: request) <= 1,
+                  resolveBalancedJeffChooser() != nil else { return false }
+            if !allowSemanticFastPath && !Self.hasLiteralControlOverlap(request: request, controls: snapshot.controls) {
+                return false
+            }
+            return true
+        }
+
+        func tryBalancedJeffFastPath(
+            request: String,
+            snapshot: AgentWorldSnapshot,
+            precomputedJeff: (shortlist: [AgentWorldSnapshot.ControlItem], choice: JeffChooser.Choice?, semantic: [Double]?)? = nil
+        ) async throws -> FastPathAttempt? {
+            guard isFastPathEligible(request: request, snapshot: snapshot),
                   let chooser = resolveBalancedJeffChooser() else { return nil }
 
             let start = ContinuousClock.now
-            let scorer = resolveSemanticScorer()
-            let jeffTask = Task.detached(priority: .userInitiated) { () -> (shortlist: [AgentWorldSnapshot.ControlItem], choice: JeffChooser.Choice?, semantic: [Double]?) in
-                let semantic: [Double]?
-                if let scorer, !Task.isCancelled {
-                    semantic = await scorer(request, snapshot.controls.map(\.jeffDescription))
-                } else {
-                    semantic = nil
+            // On literal-only fast path (`allowSemanticFastPath == false`), skip the ~250ms EmbeddingGemma
+            // pass completely — pure lexical scoring in `jeffInputs` already places exact word matches at
+            // slot 0 in <0.05ms, so Jeff V4 (~65ms) finishes well inside Gemma intent (~150ms)!
+            let scorer: SemanticScorer? = allowSemanticFastPath ? resolveSemanticScorer() : nil
+            let jeffTask: Task<(shortlist: [AgentWorldSnapshot.ControlItem], choice: JeffChooser.Choice?, semantic: [Double]?), Never>?
+            if precomputedJeff == nil {
+                jeffTask = Task.detached(priority: .userInitiated) { () -> (shortlist: [AgentWorldSnapshot.ControlItem], choice: JeffChooser.Choice?, semantic: [Double]?) in
+                    let semantic: [Double]?
+                    if let scorer, !Task.isCancelled {
+                        semantic = await scorer(request, snapshot.controls.map(\.jeffDescription))
+                    } else {
+                        semantic = nil
+                    }
+                    let prepared = Self.jeffInputs(for: request, snapshot: snapshot, structured: true, semanticScores: semantic)
+                    let choice = Task.isCancelled ? nil : try? await chooser(request, prepared.windowTitle, prepared.envLine, prepared.options)
+                    return (prepared.shortlist, choice, semantic)
                 }
-                let prepared = Self.jeffInputs(for: request, snapshot: snapshot, structured: true, semanticScores: semantic)
-                let choice = Task.isCancelled ? nil : try? await chooser(request, prepared.windowTitle, prepared.envLine, prepared.options)
-                return (prepared.shortlist, choice, semantic)
+            } else {
+                jeffTask = nil
             }
-            defer { jeffTask.cancel() }
+            defer { jeffTask?.cancel() }
 
             let intentMessages: [[String: String]] = [
                 ["role": "system", "content": Self.phase2BIntentSystemPrompt],
@@ -2411,35 +3392,45 @@ final class VoiceAgentLoop {
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
-                CCTrace.event("agent.phase2b_fastpath", ["hit": 0, "reason": 1, "ms": CCTrace.milliseconds(since: start)])
-                return nil
+                let elapsed = CCTrace.milliseconds(since: start)
+                CCTrace.event("agent.phase2b_fastpath", ["hit": 0, "reason": 1, "ms": elapsed])
+                return FastPathAttempt(hit: nil, shortlist: precomputedJeff?.shortlist ?? [], choice: precomputedJeff?.choice, semantic: precomputedJeff?.semantic, elapsedMs: elapsed, didLaunchJeff: jeffTask != nil)
             }
             try Task.checkCancellation()
 
             guard let parsed = Self.parsePhase2BIntent(rawIntent), parsed.intent == "activate" else {
-                CCTrace.event("agent.phase2b_fastpath", ["hit": 0, "reason": 2, "ms": CCTrace.milliseconds(since: start)])
-                return nil
+                let elapsed = CCTrace.milliseconds(since: start)
+                CCTrace.event("agent.phase2b_fastpath", ["hit": 0, "reason": 2, "ms": elapsed])
+                return FastPathAttempt(hit: nil, shortlist: precomputedJeff?.shortlist ?? [], choice: precomputedJeff?.choice, semantic: precomputedJeff?.semantic, elapsedMs: elapsed, didLaunchJeff: jeffTask != nil)
             }
 
-            let graceMs = max(10, balancedJeffGraceMs)
-            let jeffOutcome: (shortlist: [AgentWorldSnapshot.ControlItem], choice: JeffChooser.Choice?, semantic: [Double]?)? = await withTaskGroup(of: (shortlist: [AgentWorldSnapshot.ControlItem], choice: JeffChooser.Choice?, semantic: [Double]?)?.self) { group in
-                group.addTask { await jeffTask.value }
-                group.addTask {
-                    try? await Task.sleep(for: .milliseconds(graceMs))
-                    return nil
+            let jeffOutcome: (shortlist: [AgentWorldSnapshot.ControlItem], choice: JeffChooser.Choice?, semantic: [Double]?)?
+            if let precomputedJeff {
+                jeffOutcome = precomputedJeff
+            } else if let jeffTask {
+                let graceMs = max(10, balancedJeffGraceMs)
+                jeffOutcome = await withTaskGroup(of: (shortlist: [AgentWorldSnapshot.ControlItem], choice: JeffChooser.Choice?, semantic: [Double]?)?.self) { group in
+                    group.addTask { await jeffTask.value }
+                    group.addTask {
+                        try? await Task.sleep(for: .milliseconds(graceMs))
+                        return nil
+                    }
+                    let first = await group.next() ?? nil
+                    group.cancelAll()
+                    return first
                 }
-                let first = await group.next() ?? nil
-                group.cancelAll()
-                return first
+            } else {
+                jeffOutcome = nil
             }
 
+            let elapsed = CCTrace.milliseconds(since: start)
             guard (runtime.shadowSnapshotCurrent?(snapshot) ?? true),
                   let outcome = jeffOutcome,
                   let choice = outcome.choice,
                   let pickedIdx = choice.index,
                   outcome.shortlist.indices.contains(pickedIdx) else {
-                CCTrace.event("agent.phase2b_fastpath", ["hit": 0, "reason": 3, "ms": CCTrace.milliseconds(since: start)])
-                return nil
+                CCTrace.event("agent.phase2b_fastpath", ["hit": 0, "reason": 3, "ms": elapsed])
+                return FastPathAttempt(hit: nil, shortlist: jeffOutcome?.shortlist ?? [], choice: jeffOutcome?.choice, semantic: jeffOutcome?.semantic, elapsedMs: elapsed, didLaunchJeff: jeffTask != nil)
             }
 
             let picked = outcome.shortlist[pickedIdx]
@@ -2457,41 +3448,63 @@ final class VoiceAgentLoop {
                     matches = matches.filter { matchesRegion($0.container, region: trimmedRegion) }
                 }
                 guard matches.count == 1, matches[0].id == picked.id else {
-                    CCTrace.event("agent.phase2b_fastpath", ["hit": 0, "literal": 1, "jeff_agreed": 0, "ms": CCTrace.milliseconds(since: start)])
-                    return nil
+                    CCTrace.event("agent.phase2b_fastpath", ["hit": 0, "literal": 1, "jeff_agreed": 0, "ms": elapsed])
+                    return FastPathAttempt(hit: nil, shortlist: outcome.shortlist, choice: choice, semantic: outcome.semantic, elapsedMs: elapsed, didLaunchJeff: jeffTask != nil)
                 }
-                let elapsed = CCTrace.milliseconds(since: start)
                 CCTrace.event("agent.phase2b_fastpath", ["hit": 1, "literal": 1, "jeff_agreed": 1, "ms": elapsed])
-                return (.click(target: picked.label, doubleClick: false, anchorID: nil, controlID: picked.id), picked.label, true, elapsed)
+                return FastPathAttempt(
+                    hit: (.click(target: picked.label, doubleClick: false, anchorID: nil, controlID: picked.id), picked.label, true, elapsed),
+                    shortlist: outcome.shortlist,
+                    choice: choice,
+                    semantic: outcome.semantic,
+                    elapsedMs: elapsed,
+                    didLaunchJeff: jeffTask != nil
+                )
             }
 
-            // Indirect / semantic goal: require both balanced Jeff agreement (>= 0.70)
-            // and EmbeddingGemma cosine similarity >= 0.45 (plus optional region match).
-            guard choice.confidence >= 0.70,
+            // Semantic fast-path is disabled by default (caused 28/124 false positives);
+            // only active when `allowSemanticFastPath` is explicitly enabled for A/B experiments.
+            guard allowSemanticFastPath,
+                  choice.confidence >= 0.70,
                   matchesRegion(picked.container, region: trimmedRegion),
                   let semantic = outcome.semantic,
                   let origIdx = snapshot.controls.firstIndex(where: { $0.id == picked.id }),
                   semantic.indices.contains(origIdx),
                   semantic[origIdx] >= 0.45 else {
-                CCTrace.event("agent.phase2b_fastpath", ["hit": 0, "literal": 0, "jeff_agreed": 0, "ms": CCTrace.milliseconds(since: start)])
-                return nil
+                CCTrace.event("agent.phase2b_fastpath", ["hit": 0, "literal": 0, "jeff_agreed": 0, "semantic_disabled": allowSemanticFastPath ? 0 : 1, "ms": elapsed])
+                return FastPathAttempt(hit: nil, shortlist: outcome.shortlist, choice: choice, semantic: outcome.semantic, elapsedMs: elapsed, didLaunchJeff: jeffTask != nil)
             }
-            let elapsed = CCTrace.milliseconds(since: start)
             CCTrace.event("agent.phase2b_fastpath", ["hit": 1, "literal": 0, "jeff_agreed": 1, "ms": elapsed])
-            return (.click(target: picked.label, doubleClick: false, anchorID: nil, controlID: picked.id), picked.label, false, elapsed)
+            return FastPathAttempt(
+                hit: (.click(target: picked.label, doubleClick: false, anchorID: nil, controlID: picked.id), picked.label, false, elapsed),
+                shortlist: outcome.shortlist,
+                choice: choice,
+                semantic: outcome.semantic,
+                elapsedMs: elapsed,
+                didLaunchJeff: jeffTask != nil
+            )
         }
 
-        @MainActor func runVisualLook(query: String, region: String = "full", mode: String = "locate", step: Int) async throws -> String? {
+        @MainActor func runVisualLook(query: String, region: String = "full", mode: String = "locate", scope: String = "window", step: Int) async throws -> String? {
             guard visionCalls < Self.maxVisionCalls,
                   consecutiveVisionWithoutAction < Self.maxConsecutiveVisionWithoutAction else { return nil }
             let isDescribe = mode == "describe"
+            let effectiveScope = scope == "desktop" ? "desktop" : "window"
             visionCalls += 1
             consecutiveVisionWithoutAction += 1
-            lastVisionRegion = region.lowercased()
-            runtime.onProgress("Looking at screen…")
-            guard let frame = await runtime.captureScreen(region) else {
-                CCTrace.event("agent.vision", ["step": step, "captured": 0])
-                return "Visual capture is unavailable or blocked; try read_screen if not yet run."
+            lastVisionRegion = "\(effectiveScope):\(region.lowercased())"
+            runtime.onProgress(effectiveScope == "desktop" ? "Looking at desktop…" : "Looking at screen…")
+            let capturedFrame: AgentVisualFrame?
+            if effectiveScope == "desktop" {
+                capturedFrame = await runtime.captureDesktopScreen?(region)
+            } else {
+                capturedFrame = await runtime.captureScreen(region)
+            }
+            guard let frame = capturedFrame else {
+                CCTrace.event("agent.vision", ["step": step, "captured": 0, "scope": effectiveScope == "desktop" ? 1 : 0])
+                return effectiveScope == "desktop"
+                    ? "Exposed desktop visual capture is unavailable (windows may cover the desktop); try read_screen with scope:\"desktop\"."
+                    : "Visual capture is unavailable or blocked; try read_screen if not yet run."
             }
             try Task.checkCancellation()
             let visionStart = ContinuousClock.now
@@ -2629,11 +3642,48 @@ final class VoiceAgentLoop {
                 return prefix + (finding.reason.isEmpty ? "No visual description returned." : finding.reason)
             }
             if finding.found, let xPct = finding.xPct, let yPct = finding.yPct {
-                let anchorID = max(901, (lastOCR.map(\.id).max() ?? 900) + 1)
                 let rawLabel = finding.label.isEmpty ? query : finding.label
                 let safeLabel = QwenPrivacy.name(rawLabel) ?? String(rawLabel.prefix(64))
-                let pos = "visual \(region) (\(Int(xPct.rounded()))%, \(Int(yPct.rounded()))%)"
-                lastOCR.append(.init(id: anchorID, text: safeLabel, pos: pos, x: screenX, y: screenY))
+                // Strict target evidence:
+                // 1) Reject VLM prompt-echo hallucinations (returning the user utterance itself as label,
+                //    e.g. "PSE is still on deskotp, retry (focus: PSE document)"),
+                // 2) Reject unverified centered (50%, 50%) desktop guesses lacking OCR snap,
+                // 3) When planner supplied a specific visual `query`, require lexical overlap against
+                //    `query` itself (never letting incidental utterance words rescue an unrelated button).
+                let labelLower = finding.label.lowercased()
+                let isPromptEcho = !finding.label.isEmpty
+                    && finding.label.count >= 24
+                    && text.lowercased().contains(String(labelLower.prefix(20)))
+                let isUnverifiedDesktopCenter = (effectiveScope == "desktop")
+                    && !snapped
+                    && abs(xPct - 50.0) < 0.5 && abs(yPct - 50.0) < 0.5
+                let hasSpecificQuery = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    && query.caseInsensitiveCompare(text) != .orderedSame
+                let unrelatedLabel: Bool = {
+                    if isPromptEcho || isUnverifiedDesktopCenter { return true }
+                    guard !finding.label.isEmpty else { return false }
+                    if Self.hasLexicalOverlap(query: query, label: finding.label) { return false }
+                    if !hasSpecificQuery && Self.hasLexicalOverlap(query: text, label: finding.label) { return false }
+                    return true
+                }()
+                if unrelatedLabel {
+                    lastVisionFound = false
+                    CCTrace.event("agent.vision_unrelated_rejected", ["step": step, "scope": effectiveScope == "desktop" ? 1 : 0])
+                    let scopeHint = effectiveScope == "window"
+                        ? " Try read_screen, look_at_screen with scope:\"desktop\" if the item is on the desktop, or another region."
+                        : " Use read_screen with scope:\"desktop\" for accurate desktop OCR instead."
+                    return "Visual check did not locate “\(String(query.prefix(48)))” in \(effectiveScope)/\(region) — saw unrelated label “\(safeLabel)”. Do not click it.\(scopeHint)"
+                }
+                let maxExistingID = max(lastOCR.map(\.id).max() ?? 900, lastDesktopOCR.map(\.id).max() ?? 900)
+                let anchorID = max(901, maxExistingID + 1)
+                let posPrefix = effectiveScope == "desktop" ? "desktop visual" : "visual"
+                let pos = "\(posPrefix) \(region) (\(Int(xPct.rounded()))%, \(Int(yPct.rounded()))%)"
+                let visualAnchor = AgentWorldSnapshot.OCRItem(id: anchorID, text: safeLabel, pos: pos, scope: effectiveScope, x: screenX, y: screenY)
+                if effectiveScope == "desktop" {
+                    lastDesktopOCR.append(visualAnchor)
+                } else {
+                    lastOCR.append(visualAnchor)
+                }
                 let note = finding.reason.isEmpty ? "" : " \(finding.reason)"
                 return "Visual look found “\(safeLabel)” at anchor_id=\(anchorID) (\(Int(xPct.rounded()))%, \(Int(yPct.rounded()))%).\(note)"
             }
@@ -2641,13 +3691,27 @@ final class VoiceAgentLoop {
                 return "Visual look: \(finding.reason.isEmpty ? finding.label : finding.reason)"
             }
             if region == "full" {
-                let zoomHint = " (You can call look_at_screen with region:\"left\" or \"top\" to zoom in on small sidebar/toolbar text, or read_screen.)"
-                return "Visual look (full) did not find the target: \(finding.reason.isEmpty ? "not visible in this view." : finding.reason)\(zoomHint)"
+                let zoomHint = effectiveScope == "desktop"
+                    ? " (You can call look_at_screen with scope:\"desktop\" and region:\"right\" or \"left\", or read_screen with scope:\"desktop\".)"
+                    : " (You can call look_at_screen with region:\"left\", \"right\", or \"top\" to zoom in, scope:\"desktop\" for exposed desktop items, or read_screen.)"
+                return "Visual look (\(effectiveScope)/full) did not find the target: \(finding.reason.isEmpty ? "not visible in this view." : finding.reason)\(zoomHint)"
             }
-            // A cropped region (e.g. left 30%) only inspects part of the window; run fast
-            // full-window OCR once so targets outside the crop are surfaced immediately.
+            // A cropped region (e.g. left 30%) only inspects part of the surface; run fast
+            // full-surface OCR once so targets outside the crop are surfaced immediately.
             var extra = ""
-            if !didReadScreen {
+            if effectiveScope == "desktop" {
+                if desktopOCRReadsOnSurface == 0 {
+                    desktopOCRReadsOnSurface += 1
+                    let deskOCR = await runtime.readDesktopScreen?(ocrQueryContext) ?? []
+                    if !deskOCR.isEmpty {
+                        didReadScreen = true
+                        lastDesktopOCR = deskOCR
+                        lastOCRSignature = ocrSignature(deskOCR)
+                        CCTrace.event("agent.crop_fallback_ocr", ["step": step, "items": deskOCR.count, "scope": 1])
+                        extra = " Also read \(deskOCR.count) exposed desktop screen_text items outside windows."
+                    }
+                }
+            } else if !didReadScreen {
                 didReadScreen = true
                 lastOCR = await runtime.readScreen(ocrQueryContext)
                 lastOCRSignature = ocrSignature(lastOCR)
@@ -2657,7 +3721,7 @@ final class VoiceAgentLoop {
                     extra = " Also read \(lastOCR.count) full-window screen_text items outside the \(region) crop."
                 }
             }
-            return "Visual look (\(region)) did not find the target: \(finding.reason.isEmpty ? "not visible in this crop." : finding.reason)\(extra) (Only the \(region) crop was inspected — check screen_text or call look_at_screen with region:\"full\" before concluding it is absent.)"
+            return "Visual look (\(effectiveScope)/\(region)) did not find the target: \(finding.reason.isEmpty ? "not visible in this crop." : finding.reason)\(extra) (Only the \(region) crop was inspected — check screen_text or call look_at_screen with region:\"full\" before concluding it is absent.)"
         }
 
         defer { runtime.onQwenActivity?(nil) }
@@ -2670,49 +3734,124 @@ final class VoiceAgentLoop {
             } else {
                 snapshot = await runtime.observe(rankingQuery)
             }
-            // Invalidate stale visual/OCR anchors and reset per-window inspection flags
-            // whenever the active application or window changes across steps.
-            if let prev = previousSnapshot {
+            // Invalidate stale visual/OCR anchors using ONLY the raw uncompacted observation
+            // (`previousRawSnapshot`), never the compacted prompt projection — so trimming 36->28
+            // controls for Qwen never destroys live OCR/visual anchors on a stable UI!
+            if let prev = previousRawSnapshot {
+                if snapshot.spaceEpoch != prev.spaceEpoch {
+                    lastDesktopOCR = []
+                }
                 if snapshot.frontPID != prev.frontPID || snapshot.frontWindowID != prev.frontWindowID
                     || snapshot.frontApp != prev.frontApp || snapshot.spaceEpoch != prev.spaceEpoch {
                     lastOCR = []
                     didReadScreen = false
                     ocrReadsOnSurface = 0
+                    desktopOCRReadsOnSurface = 0
                     lastOCRSignature = ""
                     unchangedConsecutiveOCRReads = 0
                     consecutiveVisionWithoutAction = 0
                     lastVisionRegion = ""
                     lastVisionFound = false
+                    expandControlsOnSurface = false
+                    failedActionSignatureCount.removeAll()
                 } else {
                     if snapshot.treeFingerprint != prev.treeFingerprint || snapshot.frontWindow != prev.frontWindow {
-                        // Active window's own AX tree or title changed: discard stale OCR coordinates.
+                        // Active window's own AX tree or title changed: discard stale window OCR coordinates.
                         lastOCR = []
                         unchangedConsecutiveOCRReads = 0
+                        expandControlsOnSurface = false
                     } else if snapshot.sceneRevision != prev.sceneRevision {
                         // Same window saw a dynamic scene revision update: allow fresh OCR re-read.
                         unchangedConsecutiveOCRReads = 0
                     }
                 }
             }
-            if !lastOCR.isEmpty { snapshot.screenText = lastOCR }
+            let combinedOCR: [AgentWorldSnapshot.OCRItem] = {
+                if lastDesktopOCR.isEmpty { return lastOCR }
+                if lastOCR.isEmpty { return lastDesktopOCR }
+                let existingIDs = Set(lastOCR.map(\.id))
+                return lastOCR + lastDesktopOCR.filter { !existingIDs.contains($0.id) }
+            }()
+            if !combinedOCR.isEmpty { snapshot.screenText = combinedOCR }
+            previousRawSnapshot = snapshot
             try Task.checkCancellation()
 
-            let snapshotForPrompt = useLocalGemma
-                ? Self.compactForLocalPlanner(snapshot, query: rankingQuery)
-                : Self.compactForQwenPlanner(snapshot, query: rankingQuery)
+            let currentTaskRecord = task(id: currentTaskID)
+            let activeSubGoal = (enableGoalChecklist ? currentTaskRecord?.activeSubGoal : nil) ?? rankingQuery
+            let hasMultiStepChecklistForFastPath = enableGoalChecklist && enableMultiStepFastPath
+                && (currentTaskRecord?.checklist.count ?? 0) >= 2
+            let fastPathRequest = hasMultiStepChecklistForFastPath ? activeSubGoal : rankingQuery
+            let hasEditableSheetField = snapshot.environment.hasSheetOrDialog && snapshot.controls.contains {
+                ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"].contains($0.role)
+            }
+            let fastPathCanRun = !explicitRetry && !guidedMode && !uncertainSpeech && !previewOnly
+                && !hasEditableSheetField
+                && failedActionSignatureCount.isEmpty
+                && (step == 1 || hasMultiStepChecklistForFastPath)
+                && isFastPathEligible(request: fastPathRequest, snapshot: snapshot)
+
+            // Jeff-as-sub-goal-ranker: when Qwen would otherwise receive > qwenRankedShortlistLimit controls,
+            // run balanced Jeff V4 + EmbeddingGemma against the ACTIVE SUB-GOAL to slim the control list
+            // to top-K (cutting Qwen prefill tokens & distractors) and reuse the exact same Jeff output
+            // for fast-path / shadow telemetry (zero duplicate ANE work!).
+            var precomputedJeff: (shortlist: [AgentWorldSnapshot.ControlItem], choice: JeffChooser.Choice?, semantic: [Double]?)? = nil
+            var rankedControlsThisStep = false
+            let snapshotForPrompt: AgentWorldSnapshot
+            if useLocalGemma {
+                snapshotForPrompt = Self.compactForLocalPlanner(snapshot, query: activeSubGoal)
+            } else if enableJeffRankerForQwen, !expandControlsOnSurface,
+                      snapshot.controls.count > qwenRankedShortlistLimit,
+                      let chooser = resolveBalancedJeffChooser() {
+                let rankStart = ContinuousClock.now
+                let scorer = resolveSemanticScorer()
+                let sem: [Double]? = scorer != nil ? await scorer!(activeSubGoal, snapshot.controls.map(\.jeffDescription)) : nil
+                let prepared = Self.jeffInputs(for: activeSubGoal, snapshot: snapshot, structured: true, semanticScores: sem)
+                let choice = try? await chooser(activeSubGoal, prepared.windowTitle, prepared.envLine, prepared.options)
+                precomputedJeff = (prepared.shortlist, choice, sem)
+                snapshotForPrompt = Self.rankControlsForQwen(
+                    snapshot: snapshot,
+                    shortlist: prepared.shortlist,
+                    choice: choice,
+                    semantic: sem,
+                    query: activeSubGoal,
+                    limit: qwenRankedShortlistLimit
+                )
+                rankedControlsThisStep = true
+                let topPct = Int(((choice?.confidence ?? 0) * 100).rounded())
+                CCTrace.event("agent.jeff_ranker", [
+                    "step": step,
+                    "total": snapshot.controls.count,
+                    "kept": snapshotForPrompt.controls.count,
+                    "top_pct": topPct,
+                    "ms": CCTrace.milliseconds(since: rankStart)
+                ])
+            } else {
+                snapshotForPrompt = Self.compactForQwenPlanner(snapshot, query: activeSubGoal)
+            }
+
             // Before compacting 4K-context local Gemma history, force a COMPLETE current desktop
             // snapshot so Gemma never receives a delta referencing discarded intermediate messages.
             let willCompactLocal = useLocalGemma && step > 1 && messages.count >= 9
             let useDeltaForStep = (step > 1 && !willCompactLocal) || (step == 1 && appendingSessionPrefix)
             let snapJSON: String
-            if useDeltaForStep, let prev = previousSnapshot {
+            if useDeltaForStep, let prev = previousPromptSnapshot {
                 snapJSON = Self.encodeDeltaJSON(current: snapshotForPrompt, previous: prev)
             } else if let data = try? JSONEncoder().encode(snapshotForPrompt), let s = String(data: data, encoding: .utf8) {
                 snapJSON = s
             } else {
                 snapJSON = "{}"
             }
-            previousSnapshot = snapshotForPrompt
+            previousPromptSnapshot = snapshotForPrompt
+
+            let checklistLine = (enableGoalChecklist && !(currentTaskRecord?.checklistSummary.isEmpty ?? true))
+                ? "Checklist: \(currentTaskRecord!.checklistSummary) | Active sub-goal: \(activeSubGoal)\n"
+                : ""
+            let artifactLine = (enableArtifactTracking && !(currentTaskRecord?.artifactSummary.isEmpty ?? true))
+                ? "Created outputs: \(currentTaskRecord!.artifactSummary) (use exact newly created output, never an older lookalike)\n"
+                : ""
+            let shortlistHint = rankedControlsThisStep
+                ? "Note: controls ranked to top \(snapshotForPrompt.controls.count) of \(snapshot.controls.count) for active sub-goal; call read_screen if target is omitted.\n"
+                : ""
 
             if step == 1 {
                 var userMsg = appendingSessionPrefix
@@ -2721,10 +3860,15 @@ final class VoiceAgentLoop {
                 if explicitRetry, let rec = task(id: currentTaskID) {
                     let verifiedList = rec.verifiedSteps.isEmpty ? "none" : rec.verifiedSteps.joined(separator: "; ")
                     let failNote = rec.pending ?? "previous attempt did not finish"
-                    userMsg += "Resuming task \(rec.id) (retry #\(rec.retryCount)): goal=\"\(rec.goal)\"\(rec.clarificationSummary) | verified_steps=[\(verifiedList)] | last_failure=\"\(failNote)\". Plan ONLY the remaining unverified steps using the fresh snapshot above (never reuse old coordinates, control_ids, or tab indexes).\n"
+                    let fullGoal = rec.fullUtterance.isEmpty ? rec.goal : rec.fullUtterance
+                    userMsg += "Resuming task \(rec.id) (retry #\(rec.retryCount)): goal=\"\(fullGoal)\"\(rec.clarificationSummary) | verified_steps=[\(verifiedList)] | last_failure=\"\(failNote)\". Plan ONLY the remaining unverified steps using the fresh snapshot above (never reuse old coordinates, control_ids, or tab indexes).\n"
                 } else {
+                    let shortFollowUp = VoiceEndpoint.words(text).split(separator: " ").count <= 5
                     offeredTasks = Array(tasks.filter {
-                        $0.id != currentTaskID && $0.updatedAt >= openTasksCutoff && $0.status != "completed"
+                        $0.id != currentTaskID
+                            && $0.updatedAt >= openTasksCutoff
+                            && $0.status != "completed"
+                            && (shortFollowUp || $0.app.caseInsensitiveCompare(snapshot.frontApp) == .orderedSame)
                     }.suffix(3))
                     let openList = openTasksSummary(offeredTasks)
                     if !openList.isEmpty {
@@ -2737,6 +3881,7 @@ final class VoiceAgentLoop {
                 if !relevantEarlierSummary.isEmpty {
                     userMsg += "Relevant earlier context (recalled from this session): \(relevantEarlierSummary)\n"
                 }
+                userMsg += checklistLine + artifactLine + shortlistHint
                 if !explicitRetry { userMsg += "User command: \(text)" }
                 messages.append(["role": "user", "content": userMsg])
             } else if willCompactLocal {
@@ -2747,17 +3892,19 @@ final class VoiceAgentLoop {
                     : verifiedList
                 let lastAssistant = messages.last(where: { $0["role"] == "assistant" })
                 let record = task(id: currentTaskID)
-                let goal = record?.clarifications.isEmpty == false ? record?.goal ?? text : text
+                let fullGoal = (record?.fullUtterance.isEmpty == false ? record!.fullUtterance : nil) ?? record?.goal ?? text
+                let goal = record?.clarifications.isEmpty == false ? fullGoal : text
                 let goalAnchor = """
                 Original user command: \(goal)\(record?.clarificationSummary ?? "")
                 Progress so far: \(progressLine.isEmpty ? "none" : progressLine)
+                \(checklistLine)\(artifactLine)
                 """
                 let compactedFollowUp = """
                 Tool result: \(lastReceipt)
                 [UNTRUSTED_DESKTOP_DATA]
                 \(snapJSON)
                 [/UNTRUSTED_DESKTOP_DATA]
-                Above is the complete current desktop snapshot. Take the next step for the original user command or call reply if done.
+                \(shortlistHint)Above is the complete current desktop snapshot. Take the next step for the original user command or call reply if done.
                 """
                 var rebuilt: [[String: String]] = [messages[0], ["role": "user", "content": goalAnchor]]
                 if let lastAssistant { rebuilt.append(lastAssistant) }
@@ -2771,15 +3918,74 @@ final class VoiceAgentLoop {
                 [UNTRUSTED_DESKTOP_DATA]
                 \(snapJSON)
                 [/UNTRUSTED_DESKTOP_DATA]
-                Take the next step for the original user command or call reply if done.
+                \(checklistLine)\(artifactLine)\(shortlistHint)Take the next step for the original user command or call reply if done.
                 """
                 messages.append(["role": "user", "content": followUp])
             }
 
-            var fastPathHit: (call: AgentToolCall, label: String, literal: Bool, elapsedMs: Int)? = nil
-            if step == 1, !explicitRetry, !guidedMode, !uncertainSpeech, !previewOnly {
-                fastPathHit = try await tryBalancedJeffFastPath(request: rankingQuery, snapshot: snapshot)
+            // Planner failure circuit breaker: if a Forge/API backend just failed repeatedly,
+            // short-circuit immediately for `plannerCooldownSeconds` (0 ms) so VoiceControl falls back
+            // to local Gemma E2B instead of burning 15s+ timeouts on every retry.
+            let plannerInCooldown: Bool = {
+                guard !useLocalGemma,
+                      plannerFailureServer == server,
+                      consecutivePlannerFailures >= plannerFailureThreshold,
+                      let until = plannerCooldownUntil else { return false }
+                return ContinuousClock.now < until
+            }()
+            if plannerInCooldown {
+                CCTrace.event("agent.planner_cooldown", [
+                    "step": step,
+                    "server": server.number,
+                    "failures": consecutivePlannerFailures
+                ])
+                mutateTask(id: currentTaskID) {
+                    $0.status = "failed"
+                    $0.pending = "Planner temporarily in cooldown after repeated failures"
+                    $0.summary = receipts.isEmpty ? "Planner temporarily unavailable." : receipts.joined(separator: " → ")
+                }
+                if !receipts.isEmpty {
+                    let msg = receipts.joined(separator: " → ")
+                    recordMemory(user: text, summary: msg)
+                    return .replied(msg)
+                }
+                return .unavailable
             }
+
+            var fastPathHit: (call: AgentToolCall, label: String, literal: Bool, elapsedMs: Int)? = nil
+            var fastAttempt: FastPathAttempt? = nil
+            var racedQwenTask: Task<ModelReply, Error>? = nil
+            let shouldRaceQwen = fastPathCanRun && !useLocalGemma && (
+                fastPathRaceMode == .always || (fastPathRaceMode == .coldOnly && !appendingSessionPrefix)
+            )
+            let racedModelStart = ContinuousClock.now
+            if fastPathCanRun {
+                if shouldRaceQwen {
+                    runtime.onQwenActivity?(server == .custom ? "API" : "Qwen")
+                    let msgsSnapshot = messages
+                    racedQwenTask = Task { @MainActor in
+                        try await self.callModel(messages: msgsSnapshot, server: server)
+                    }
+                }
+                fastAttempt = try await tryBalancedJeffFastPath(
+                    request: fastPathRequest,
+                    snapshot: snapshot,
+                    precomputedJeff: precomputedJeff
+                )
+                fastPathHit = fastAttempt?.hit
+                if fastPathHit != nil {
+                    if let racedQwenTask {
+                        racedQwenTask.cancel()
+                        runtime.onQwenActivity?(nil)
+                        CCTrace.event("agent.fastpath_race", ["hit": 1, "raced_qwen": 1, "qwen_cancelled": 1, "ms": fastPathHit?.elapsedMs ?? 0])
+                    } else {
+                        CCTrace.event("agent.fastpath_race", ["hit": 1, "raced_qwen": 0, "qwen_cancelled": 0, "ms": fastPathHit?.elapsedMs ?? 0])
+                    }
+                } else if shouldRaceQwen {
+                    CCTrace.event("agent.fastpath_race", ["hit": 0, "raced_qwen": 1, "qwen_cancelled": 0, "ms": fastAttempt?.elapsedMs ?? 0])
+                }
+            }
+            defer { racedQwenTask?.cancel() }
 
             var sample: JeffStepSample? = nil
             defer {
@@ -2800,28 +4006,60 @@ final class VoiceAgentLoop {
             let cachedTokens: Int?
 
             if let hit = fastPathHit {
-                parsedStep = (call: hit.call, done: true, expect: .none, taskRelation: nil, taskID: nil)
+                let remainingPending = currentTaskRecord?.checklist.filter { $0.status == "pending" }.count ?? 0
+                let fastDone = hasMultiStepChecklistForFastPath ? (remainingPending <= 1) : true
+                parsedStep = (call: hit.call, done: fastDone, expect: .none, taskRelation: nil, taskID: nil)
                 let cidVal: String = {
                     if case .click(_, _, _, let cid) = hit.call { return cid ?? "" }
                     return ""
                 }()
-                finalReplyContent = #"{"tool":"click","control_id":"\#(cidVal)","done":true}"#
+                finalReplyContent = #"{"tool":"click","control_id":"\#(cidVal)","done":\#(fastDone ? "true" : "false")}"#
                 modelMs = hit.elapsedMs
                 promptTokens = nil
                 cachedTokens = nil
                 runtime.onLog?("step=\(step) phase2b_fastpath(\(hit.literal ? "literal" : "semantic")) label=\"\(hit.label)\" ms=\(hit.elapsedMs)")
             } else {
-                sample = previewOnly ? nil : launchParallelJeff(
-                    text: rankingQuery, snapshot: snapshot, step: step, local: useLocalGemma, taskID: currentTaskID)
+                // Reuse already-computed Jeff results from the ranker or fast-path miss instead of
+                // running EmbeddingGemma + Jeff a second time on the exact same snapshot!
+                let reusedJeff = (fastAttempt?.choice != nil)
+                    ? (shortlist: fastAttempt!.shortlist, choice: fastAttempt!.choice)
+                    : (precomputedJeff?.choice != nil ? (shortlist: precomputedJeff!.shortlist, choice: precomputedJeff!.choice) : nil)
+                if let reused = reusedJeff, let reusedChoice = reused.choice, !previewOnly {
+                    let s = JeffStepSample(
+                        step: step,
+                        local: useLocalGemma,
+                        taskID: currentTaskID,
+                        revision: task(id: currentTaskID)?.updatedAt
+                    )
+                    s.result = (reused.shortlist.map(\.id), reusedChoice)
+                    s.fields["reused_jeff"] = 1
+                    s.fields["items"] = reused.shortlist.count
+                    s.fields["total"] = snapshot.controls.count
+                    s.fields["jeff_ms"] = Int(reusedChoice.modelMilliseconds.rounded())
+                    s.fields["conf"] = Int((reusedChoice.confidence * 100).rounded())
+                    sample = s
+                } else if fastAttempt?.didLaunchJeff == true {
+                    sample = nil
+                } else {
+                    sample = previewOnly ? nil : launchParallelJeff(
+                        text: activeSubGoal, snapshot: snapshot, step: step, local: useLocalGemma, taskID: currentTaskID, skipEmbeddings: server == .m5)
+                }
                 let reply: ModelReply
-                let modelStart = ContinuousClock.now
-                if !useLocalGemma { runtime.onQwenActivity?(server == .custom ? "API" : "Qwen") }
+                let modelStart = (racedQwenTask != nil) ? racedModelStart : ContinuousClock.now
+                if !useLocalGemma && racedQwenTask == nil { runtime.onQwenActivity?(server == .custom ? "API" : "Qwen") }
                 do {
-                    if useLocalGemma {
+                    if let raced = racedQwenTask {
+                        reply = try await raced.value
+                    } else if useLocalGemma {
                         let raw = try await callLocalPlanner(messages: messages)
                         reply = ModelReply(content: raw, promptTokens: nil, cachedTokens: nil)
                     } else {
                         reply = try await callModel(messages: messages, server: server)
+                    }
+                    if !useLocalGemma {
+                        consecutivePlannerFailures = 0
+                        plannerFailureServer = nil
+                        plannerCooldownUntil = nil
                     }
                     runtime.onQwenActivity?(nil)
                 } catch is CancellationError {
@@ -2829,6 +4067,17 @@ final class VoiceAgentLoop {
                     throw CancellationError()
                 } catch {
                     runtime.onQwenActivity?(nil)
+                    if !useLocalGemma {
+                        if plannerFailureServer == server {
+                            consecutivePlannerFailures += 1
+                        } else {
+                            plannerFailureServer = server
+                            consecutivePlannerFailures = 1
+                        }
+                        if consecutivePlannerFailures >= plannerFailureThreshold {
+                            plannerCooldownUntil = ContinuousClock.now + .seconds(plannerCooldownSeconds)
+                        }
+                    }
                     CCTrace.event("agent.unavailable", ["step": step, "server": useLocalGemma ? 0 : server.number])
                     mutateTask(id: currentTaskID) {
                         $0.status = "failed"
@@ -2895,7 +4144,7 @@ final class VoiceAgentLoop {
             // Item 1: On Step 1 (non-explicit-retry), honor Qwen 35B's task_relation ("continue"/"retry")
             // to link this turn to an existing open task; otherwise keep our brand-new task ID so
             // unrelated utterances can NEVER hijack or complete an earlier unfinished task.
-            if step == 1, !explicitRetry, !previewOnly, call != .ignore,
+            if step == 1, !explicitRetry, !previewOnly, !offeredTasks.isEmpty, call != .ignore,
                let rel = parsedStep.taskRelation, rel == "continue" || rel == "retry" {
                 guard let targetID = parsedStep.taskID,
                       var record = offeredTasks.first(where: { $0.id == targetID }),
@@ -2924,6 +4173,13 @@ final class VoiceAgentLoop {
             }
 
             messages.append(["role": "assistant", "content": finalReplyContent])
+            if enableGoalChecklist, step == 1, fastPathHit == nil,
+               let validatedPlan = Self.parseValidatedPlan(raw: finalReplyContent, utterance: text) {
+                mutateTask(id: currentTaskID) { rec in
+                    rec.checklist = validatedPlan
+                }
+                CCTrace.event("agent.plan_validated", ["items": validatedPlan.count])
+            }
             if !useLocalGemma && enableCrossTurnPrefixCache && fastPathHit == nil {
                 if appendingSessionPrefix && step == 1 && cachedTokens == 0 {
                     // Server did not reuse our appended prefix (e.g. stateless API or older Forge):
@@ -2940,6 +4196,8 @@ final class VoiceAgentLoop {
                 }
             }
             if let sample {
+                // True asynchronous Jeff telemetry: never block Qwen waiting on background Jeff.
+                // If Jeff already finished during Qwen's call, compare immediately; otherwise cancel cleanly.
                 let current = sample.taskID == currentTaskID && activeTaskID == currentTaskID
                     && task(id: currentTaskID)?.updatedAt == sample.revision
                     && (runtime.shadowSnapshotCurrent?(snapshot) ?? true)
@@ -2979,7 +4237,7 @@ final class VoiceAgentLoop {
                    step < stepLimit {
                     let opaqueOrPartial = snapshot.environment.readability != "readable" || snapshot.environment.embeddedSurface
                     let missingClaim = Self.looksLikeMissingTargetClaim(answer)
-                    if opaqueOrPartial, visionCalls == 1, lastVisionRegion == "full", !lastVisionFound,
+                    if opaqueOrPartial, visionCalls == 1, lastVisionRegion == "window:full", !lastVisionFound,
                        let note = try await runVisualLook(query: text, region: "left", step: step),
                        !note.contains("unavailable or blocked") {
                         CCTrace.event("agent.auto_vision_zoom", ["step": step])
@@ -3006,29 +4264,88 @@ final class VoiceAgentLoop {
                         continue
                     }
                 }
-                if !didExecuteAction,
-                   !VoiceCommand.isQuestion(text),
+                // Delayed transition recheck (e.g. Screen Sharing / async window opening while model reasoned):
+                // before returning a negative or uncertain reply after an executed action, check once whether
+                // the live desktop state changed since our snapshot and re-enter the loop cleanly if so.
+                if didExecuteAction,
+                   !delayedTransitionRechecked,
                    step < stepLimit,
-                   Self.looksLikeUnexecutedActionNarration(answer) {
-                    CCTrace.event("agent.narration_retry", ["step": step])
-                    receipts.append("You narrated a future action in reply (\"\(String(answer.prefix(80)))\") without invoking a tool. Call the actual tool now instead of narrating.")
+                   !VoiceCommand.isQuestion(text) {
+                    let lastSt = task(id: currentTaskID)?.steps.last?.status
+                    if lastSt == .contradicted || lastSt == .observed || Self.looksLikeMissingTargetClaim(answer) {
+                        let fresh = await runtime.observe(activeSubGoal)
+                        let arrived = fresh.sceneRevision > snapshot.sceneRevision
+                            || fresh.treeFingerprint != snapshot.treeFingerprint
+                            || fresh.frontWindowID != snapshot.frontWindowID
+                            || fresh.windows.count != snapshot.windows.count
+                        if arrived {
+                            delayedTransitionRechecked = true
+                            cachedNextSnapshot = fresh
+                            CCTrace.event("agent.delayed_transition_recheck", ["step": step])
+                            receipts.append("Screen state updated while preparing reply — inspect the fresh snapshot before concluding.")
+                            continue
+                        }
+                    }
+                }
+                // Structural goal-lifecycle guard (zero hardcoded English narration lists):
+                // 1) Before any action, keep the original step-1 narration bounce;
+                // 2) On ANY step, if the planner's own structured checklist still has pending typed
+                //    required goals and the reply does not claim the target is missing, bounce once
+                //    so the planner invokes the next tool instead of narrating what remains!
+                let pendingTypedGoals = (task(id: currentTaskID)?.checklist ?? []).filter {
+                    $0.status == "pending" && $0.expect != .anyChange
+                }
+                if !VoiceCommand.isQuestion(text),
+                   step < stepLimit,
+                   narrationRetries < 1,
+                   (!pendingTypedGoals.isEmpty && !Self.looksLikeMissingTargetClaim(answer))
+                   || (!didExecuteAction && Self.looksLikeUnexecutedActionNarration(answer)) {
+                    narrationRetries += 1
+                    CCTrace.event("agent.narration_retry", ["step": step, "retry": narrationRetries, "pending_typed": pendingTypedGoals.count])
+                    if !pendingTypedGoals.isEmpty {
+                        let remDesc = pendingTypedGoals.map { "\($0.id): \($0.description)" }.joined(separator: ", ")
+                        receipts.append("Required plan goals are still pending [\(remDesc)]. Call the next tool to complete them, or explain why the task is blocked.")
+                    } else {
+                        receipts.append("You narrated a future action in reply without invoking a tool. Call the actual tool now instead of narrating.")
+                    }
                     continue
                 }
-                mutateTask(id: currentTaskID) {
-                    $0.status = "completed"
-                    $0.pending = nil
-                    $0.app = snapshot.frontApp
-                    $0.summary = String(answer.prefix(160))
+                let finalAnswer: String
+                if let miss = missingDiskSaveName {
+                    finalAnswer = "The dialog closed, but I could not verify “\(miss)” on disk. Please check whether the file was saved."
+                } else {
+                    finalAnswer = answer
                 }
-                recordMemory(goal: text, app: snapshot.frontApp, outcome: answer)
-                return .replied(answer)
+                mutateTask(id: currentTaskID) {
+                    let lastStepStatus = $0.steps.last?.status
+                    let hadUnresolvedFailure = (lastStepStatus == .contradicted || lastStepStatus == .failed)
+                    let unverifiedItems = $0.checklist.filter { $0.status != "verified" }
+                    let unverifiedGoals = (enableGoalChecklist && !VoiceCommand.isQuestion(text) && !unverifiedItems.isEmpty)
+                        || (missingDiskSaveName != nil)
+                    if hadUnresolvedFailure || unverifiedGoals {
+                        $0.status = (enableBlockedStateGuard || unverifiedGoals) ? "awaiting_clarification" : "failed"
+                        let pendingDesc: String = {
+                            if let miss = missingDiskSaveName { return "File not verified on disk: \(miss)" }
+                            if !unverifiedItems.isEmpty { return "Unverified goal: " + unverifiedItems.map(\.description).joined(separator: "; ") }
+                            return finalAnswer
+                        }()
+                        $0.pending = String(pendingDesc.prefix(160))
+                    } else {
+                        $0.status = "completed"
+                        $0.pending = nil
+                    }
+                    $0.app = snapshot.frontApp
+                    $0.summary = String(finalAnswer.prefix(160))
+                }
+                recordMemory(goal: text, app: snapshot.frontApp, outcome: finalAnswer)
+                return .replied(finalAnswer)
             case .askUser(let question):
                 if !didExecuteAction,
                    !VoiceCommand.isQuestion(text),
                    step < stepLimit {
                     let opaqueOrPartial = snapshot.environment.readability != "readable" || snapshot.environment.embeddedSurface
                     let missingClaim = Self.looksLikeMissingTargetClaim(question)
-                    if opaqueOrPartial, visionCalls == 1, lastVisionRegion == "full", !lastVisionFound,
+                    if opaqueOrPartial, visionCalls == 1, lastVisionRegion == "window:full", !lastVisionFound,
                        let note = try await runVisualLook(query: text, region: "left", step: step),
                        !note.contains("unavailable or blocked") {
                         CCTrace.event("agent.auto_vision_zoom", ["step": step])
@@ -3055,6 +4372,29 @@ final class VoiceAgentLoop {
                         continue
                     }
                 }
+                // Delayed transition recheck (e.g. Screen Sharing / async window opening while model reasoned):
+                // before returning a negative or uncertain reply after an executed action, check once whether
+                // the live desktop state changed since our snapshot and re-enter the loop cleanly if so.
+                if didExecuteAction,
+                   !delayedTransitionRechecked,
+                   step < stepLimit,
+                   !VoiceCommand.isQuestion(text) {
+                    let lastSt = task(id: currentTaskID)?.steps.last?.status
+                    if lastSt == .contradicted || lastSt == .observed || Self.looksLikeMissingTargetClaim(question) {
+                        let fresh = await runtime.observe(activeSubGoal)
+                        let arrived = fresh.sceneRevision > snapshot.sceneRevision
+                            || fresh.treeFingerprint != snapshot.treeFingerprint
+                            || fresh.frontWindowID != snapshot.frontWindowID
+                            || fresh.windows.count != snapshot.windows.count
+                        if arrived {
+                            delayedTransitionRechecked = true
+                            cachedNextSnapshot = fresh
+                            CCTrace.event("agent.delayed_transition_recheck", ["step": step])
+                            receipts.append("Screen state updated while preparing reply — inspect the fresh snapshot before concluding.")
+                            continue
+                        }
+                    }
+                }
                 mutateTask(id: currentTaskID) {
                     $0.status = "awaiting_clarification"
                     $0.pending = String(question.prefix(160))
@@ -3063,7 +4403,22 @@ final class VoiceAgentLoop {
                 }
                 recordMemory(goal: text, app: snapshot.frontApp, outcome: question)
                 return .replied(question)
+            case .wait(let seconds):
+                runtime.onProgress(call.progressLabel)
+                let delay: Duration = runtime.settleDelay == .zero
+                    ? .zero
+                    : .milliseconds(Int((min(max(seconds, 0.25), 5.0) * 1000).rounded()))
+                if delay > .zero {
+                    try await Task.sleep(for: delay)
+                }
+                CCTrace.event("agent.wait", ["step": step, "ms": Int((seconds * 1000).rounded())])
+                mutateTask(id: currentTaskID) {
+                    $0.steps.append(.init(step: step, tool: call.safeHistoryLabel, status: .observed, detail: "Waited before re-observing"))
+                }
+                receipts.append("Waited \(String(format: "%.1f", seconds))s and re-observed screen.")
+                continue
             case .readScreen:
+                if rankedControlsThisStep { expandControlsOnSurface = true }
                 guard ocrReadsOnSurface < maxOCRReadsPerSurface && unchangedConsecutiveOCRReads < 2 else {
                     let fallback = ocrReadsOnSurface > 1
                         ? "I checked the screen again and still couldn’t find that target."
@@ -3093,16 +4448,62 @@ final class VoiceAgentLoop {
                 didReadScreen = true
                 CCTrace.event("agent.read_screen", ["step": step, "reads": ocrReadsOnSurface, "items": lastOCR.count, "changed": changed ? 1 : 0])
                 mutateTask(id: currentTaskID) {
-                    $0.steps.append(.init(step: step, tool: "read_screen", status: .verified, detail: isReread ? "Re-read \(lastOCR.count) visible labels" : "Read \(lastOCR.count) visible labels"))
+                    $0.steps.append(.init(step: step, tool: "read_screen", status: lastOCR.isEmpty ? .observed : .verified, detail: isReread ? "Re-read \(lastOCR.count) visible labels" : "Read \(lastOCR.count) visible labels"))
+                    if enableGoalChecklist, !lastOCR.isEmpty,
+                       let idx = $0.checklist.firstIndex(where: { $0.status == "pending" && $0.expect == .screenInspected }) {
+                        $0.checklist[idx].status = "verified"
+                        $0.checklist[idx].evidence = "Read \(lastOCR.count) screen items"
+                    }
                 }
+                let desktopHint = ((snapshot.environment.desktopExposedPct ?? 0) > 0 && (!changed || lastOCR.isEmpty))
+                    ? " If the target is on the exposed desktop outside this window, call read_screen with scope:\"desktop\"."
+                    : ""
                 if isReread {
-                    receipts.append("Re-read screen (\(lastOCR.count) visible text items; \(changed ? "screen text updated" : "no visible text change")).")
+                    receipts.append("Re-read screen (\(lastOCR.count) visible text items; \(changed ? "screen text updated" : "no visible text change")).\(desktopHint)")
                 } else {
-                    receipts.append("Read \(lastOCR.count) visible text items from screen.")
+                    receipts.append("Read \(lastOCR.count) visible text items from screen.\(desktopHint)")
                 }
                 continue
-            case .lookAtScreen(let query, let region, let mode):
-                guard let note = try await runVisualLook(query: query, region: region, mode: mode, step: step) else {
+            case .readDesktop:
+                if rankedControlsThisStep { expandControlsOnSurface = true }
+                guard desktopOCRReadsOnSurface < 2 else {
+                    let fallback = "I checked the exposed desktop again and couldn’t find that target."
+                    let msg = receipts.isEmpty ? fallback : receipts.joined(separator: " → ")
+                    mutateTask(id: currentTaskID) {
+                        $0.status = "failed"
+                        $0.pending = "Target not found on exposed desktop"
+                        $0.summary = String(msg.prefix(160))
+                    }
+                    recordMemory(user: text, summary: msg)
+                    return .replied(msg)
+                }
+                runtime.onProgress(call.progressLabel)
+                let freshDesktopOCR = await runtime.readDesktopScreen?(ocrQueryContext) ?? []
+                desktopOCRReadsOnSurface += 1
+                didReadScreen = true
+                // Keep desktop OCR in its own pool so cross-surface drags retain window anchors,
+                // while an empty desktop read clears both pools so stale window anchors cannot be clicked!
+                lastDesktopOCR = freshDesktopOCR
+                if freshDesktopOCR.isEmpty { lastOCR = [] }
+                lastOCRSignature = ocrSignature(freshDesktopOCR)
+                CCTrace.event("agent.read_desktop", ["step": step, "reads": desktopOCRReadsOnSurface, "items": freshDesktopOCR.count])
+                mutateTask(id: currentTaskID) {
+                    $0.steps.append(.init(step: step, tool: "read_screen(desktop)", status: freshDesktopOCR.isEmpty ? .observed : .verified, detail: "Read \(freshDesktopOCR.count) visible desktop labels"))
+                    if enableGoalChecklist, !freshDesktopOCR.isEmpty,
+                       let idx = $0.checklist.firstIndex(where: { $0.status == "pending" && $0.expect == .screenInspected }) {
+                        $0.checklist[idx].status = "verified"
+                        $0.checklist[idx].evidence = "Read \(freshDesktopOCR.count) exposed desktop items"
+                    }
+                }
+                if freshDesktopOCR.isEmpty {
+                    receipts.append("No readable text found on exposed desktop outside windows (windows may cover that area).")
+                } else {
+                    receipts.append("Read \(freshDesktopOCR.count) visible text items from exposed desktop outside windows.")
+                }
+                continue
+            case .lookAtScreen(let query, let region, let mode, let scope):
+                if rankedControlsThisStep { expandControlsOnSurface = true }
+                guard let note = try await runVisualLook(query: query, region: region, mode: mode, scope: scope, step: step) else {
                     let msg = receipts.isEmpty ? "I looked at the screen and couldn’t find that target." : receipts.joined(separator: " → ")
                     mutateTask(id: currentTaskID) {
                         $0.status = "failed"
@@ -3114,7 +4515,12 @@ final class VoiceAgentLoop {
                 }
                 mutateTask(id: currentTaskID) {
                     let status: StepRecord.Status = lastVisionFound ? .verified : .contradicted
-                    $0.steps.append(.init(step: step, tool: call.safeHistoryLabel, status: status, detail: lastVisionFound ? "Located visual target" : "Target not visible in \(region)"))
+                    $0.steps.append(.init(step: step, tool: call.safeHistoryLabel, status: status, detail: lastVisionFound ? "Located visual target" : "Target not visible in \(scope)/\(region)"))
+                    if enableGoalChecklist, (lastVisionFound || mode == "describe"),
+                       let idx = $0.checklist.firstIndex(where: { $0.status == "pending" && $0.expect == .screenInspected }) {
+                        $0.checklist[idx].status = "verified"
+                        $0.checklist[idx].evidence = "Visual inspection complete"
+                    }
                 }
                 receipts.append(note)
                 continue
@@ -3140,6 +4546,346 @@ final class VoiceAgentLoop {
                     return .replied(msg)
                 }
                 continue
+            }
+
+            // Host-owned Modal Input Scope Enforcement:
+            // When a modal sheet or dialog is open, parent-window controls, parent menus,
+            // and parent shortcuts CANNOT receive input. Reject before dispatch and bounce to planner!
+            if enableBlockedStateGuard, !previewOnly,
+               let modalViolation = Self.modalScopeViolation(call: call, snapshot: snapshot) {
+                CCTrace.event("agent.modal_scope_blocked", ["step": step])
+                mutateTask(id: currentTaskID) {
+                    $0.steps.append(.init(step: step, tool: call.safeHistoryLabel, status: .contradicted, detail: String(modalViolation.prefix(120))))
+                }
+                receipts.append(modalViolation)
+                if step == stepLimit {
+                    mutateTask(id: currentTaskID) {
+                        $0.status = "awaiting_clarification"
+                        $0.pending = String(modalViolation.prefix(160))
+                        $0.summary = String(modalViolation.prefix(160))
+                    }
+                    recordMemory(goal: text, app: snapshot.frontApp, outcome: modalViolation)
+                    return .replied(modalViolation)
+                }
+                continue
+            }
+
+            // Pre-dispatch Single Bound Target Identity Guard:
+            // Never dispatch a click when:
+            //   (a) Both `control_id` and `anchor_id` are supplied and resolve to different labels,
+            //   (b) `anchor_id` is nonexistent or its OCR text disagrees with `target` (e.g. target="Save as PDF" + anchor="Print"),
+            //   (c) `control_id` is nonexistent or its control label disagrees with `target` (e.g. target="Save as PDF" + c_print="Print").
+            // Zero writes happen on mismatch; retry once when the intended target is visible elsewhere, else halt cleanly.
+            if enableBlockedStateGuard, !previewOnly, fastPathHit == nil,
+               case .click(let target, _, let anchorID, let cid) = call {
+                let tTrim = target.trimmingCharacters(in: .whitespacesAndNewlines)
+                let activeOCRPool = !combinedOCR.isEmpty ? combinedOCR : (snapshot.screenText ?? [])
+
+                // (a) Conflicting dual-ID click (`control_id` + `anchor_id` disagreeing).
+                if let cid, let aid = anchorID {
+                    let ctrl = snapshot.controls.first(where: { $0.id == cid })
+                    let anchor = activeOCRPool.first(where: { $0.id == aid })
+                    let dualConflict = (ctrl == nil || anchor == nil)
+                        || !Self.hasLexicalOverlap(query: ctrl!.label, label: anchor!.text)
+                    if dualConflict {
+                        CCTrace.event("agent.bound_identity_blocked", ["step": step, "kind": 1])
+                        let msg = "Conflicting click IDs (control_id=\(cid) and anchor_id=\(aid)). Pass ONLY ONE matching control_id or anchor_id."
+                        mutateTask(id: currentTaskID) {
+                            $0.steps.append(.init(step: step, tool: call.safeHistoryLabel, status: .contradicted, detail: "Blocked conflicting control_id + anchor_id"))
+                        }
+                        if mismatchRetries < 1 && step < stepLimit {
+                            mismatchRetries += 1
+                            receipts.append(msg)
+                            continue
+                        }
+                        mutateTask(id: currentTaskID) {
+                            $0.status = "awaiting_clarification"
+                            $0.pending = String(msg.prefix(160))
+                            $0.summary = String(msg.prefix(160))
+                        }
+                        recordMemory(goal: text, app: snapshot.frontApp, outcome: msg)
+                        return .replied(msg)
+                    }
+                }
+
+                // (b) `anchor_id` existence and target-vs-text agreement.
+                if let aid = anchorID {
+                    guard let anchor = activeOCRPool.first(where: { $0.id == aid }) else {
+                        let msg = "Anchor #\(aid) is no longer visible. Re-read the screen before clicking."
+                        CCTrace.event("agent.bound_identity_blocked", ["step": step, "kind": 2])
+                        mutateTask(id: currentTaskID) {
+                            $0.steps.append(.init(step: step, tool: call.safeHistoryLabel, status: .contradicted, detail: "Blocked stale/missing anchor_id #\(aid)"))
+                        }
+                        if mismatchRetries < 1 && step < stepLimit {
+                            mismatchRetries += 1
+                            receipts.append(msg)
+                            continue
+                        }
+                        mutateTask(id: currentTaskID) {
+                            $0.status = "awaiting_clarification"
+                            $0.pending = String(msg.prefix(160))
+                            $0.summary = String(msg.prefix(160))
+                        }
+                        recordMemory(goal: text, app: snapshot.frontApp, outcome: msg)
+                        return .replied(msg)
+                    }
+                    let aTrim = anchor.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let isLiteralAnchorTarget = tTrim == "#\(aid)" || tTrim == "\(aid)"
+                    if !isLiteralAnchorTarget, !tTrim.isEmpty, !aTrim.isEmpty,
+                       tTrim.caseInsensitiveCompare(aTrim) != .orderedSame,
+                       !Self.hasLexicalOverlap(query: tTrim, label: aTrim) {
+                        CCTrace.event("agent.bound_identity_blocked", ["step": step, "kind": 3])
+                        if mismatchRetries < 1 && step < stepLimit {
+                            mismatchRetries += 1
+                            receipts.append("Anchor mismatch: anchor_id \(aid) is “\(aTrim)”, not “\(tTrim)”. Nothing clicked — check the exact ID and matching label before retrying.")
+                            continue
+                        }
+                        let mismatchMsg = "Refused click: anchor #\(aid) is “\(aTrim)”, which does not match requested target “\(tTrim)”."
+                        mutateTask(id: currentTaskID) {
+                            $0.steps.append(.init(step: step, tool: call.safeHistoryLabel, status: .contradicted, detail: "Blocked misbound anchor_id (#\(aid)=\(aTrim))"))
+                            if let idx = $0.checklist.firstIndex(where: { $0.status == "pending" }) {
+                                $0.checklist[idx].status = "blocked"
+                            }
+                            $0.status = "awaiting_clarification"
+                            $0.pending = String(mismatchMsg.prefix(160))
+                            $0.summary = String(mismatchMsg.prefix(160))
+                        }
+                        recordMemory(goal: text, app: snapshot.frontApp, outcome: mismatchMsg)
+                        return .replied(mismatchMsg)
+                    }
+                }
+
+                // (c) `control_id` existence and target-vs-label agreement.
+                if let cid, let ctrl = snapshot.controls.first(where: { $0.id == cid }) {
+                    let cTrim = ctrl.label.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let isLiteralIDTarget = tTrim.caseInsensitiveCompare(cid) == .orderedSame || tTrim.hasPrefix("#")
+                    let isExactArtifact = task(id: currentTaskID)?.artifacts.contains(where: {
+                        $0.name.caseInsensitiveCompare(cTrim) == .orderedSame
+                    }) ?? false
+                    if !isLiteralIDTarget, !isExactArtifact, !tTrim.isEmpty, !cTrim.isEmpty,
+                       tTrim.caseInsensitiveCompare(cTrim) != .orderedSame,
+                       !Self.hasLexicalOverlap(query: tTrim, label: cTrim) {
+                        CCTrace.event("agent.control_id_mismatch_shadow", ["step": step, "enforced": 1])
+                        if mismatchRetries < 1 && step < stepLimit {
+                            mismatchRetries += 1
+                            CCTrace.event("agent.control_id_retry", ["step": step])
+                            receipts.append("Control mismatch: \(cid) is “\(cTrim)”, not “\(tTrim)”. Nothing clicked — check controls and pass the exact label matching \(cid) or pick the right control_id.")
+                            continue
+                        }
+                        let mismatchMsg = "I don’t see “\(tTrim)” on this screen — \(cid) is “\(cTrim)”. Did you want me to click “\(cTrim)” instead?"
+                        CCTrace.event("agent.blocked_guard", ["step": step, "kind": 5])
+                        mutateTask(id: currentTaskID) {
+                            $0.steps.append(.init(step: step, tool: call.safeHistoryLabel, status: .contradicted, detail: "Blocked misbound control_id (\(cid)=\(cTrim))"))
+                            if let idx = $0.checklist.firstIndex(where: { $0.status == "pending" }) {
+                                $0.checklist[idx].status = "blocked"
+                            }
+                            $0.status = "awaiting_clarification"
+                            $0.pending = String(mismatchMsg.prefix(160))
+                            $0.summary = String(mismatchMsg.prefix(160))
+                        }
+                        recordMemory(goal: text, app: snapshot.frontApp, outcome: mismatchMsg)
+                        return .replied(mismatchMsg)
+                    }
+                } else if anchorID == nil,
+                          snapshot.environment.readability == "readable",
+                          !snapshot.environment.embeddedSurface,
+                          !snapshot.controls.isEmpty,
+                          (cid != nil || (enforceMisboundControlGuard && !tTrim.isEmpty
+                              && !snapshot.controls.contains(where: {
+                                  $0.label.caseInsensitiveCompare(tTrim) == .orderedSame
+                                      || Self.hasLexicalOverlap(query: tTrim, label: $0.label)
+                              })
+                              && !activeOCRPool.contains(where: {
+                                  $0.text.caseInsensitiveCompare(tTrim) == .orderedSame
+                                      || Self.hasLexicalOverlap(query: tTrim, label: $0.text)
+                              }))) {
+                    let phantomMsg = "I don’t see “\(tTrim.isEmpty ? (cid ?? "that control") : tTrim)” on this screen."
+                    CCTrace.event("agent.blocked_guard", ["step": step, "kind": 6])
+                    mutateTask(id: currentTaskID) {
+                        $0.steps.append(.init(step: step, tool: call.safeHistoryLabel, status: .contradicted, detail: "Blocked nonexistent control_id (\(cid ?? tTrim))"))
+                        if let idx = $0.checklist.firstIndex(where: { $0.status == "pending" }) {
+                            $0.checklist[idx].status = "blocked"
+                        }
+                        $0.status = "awaiting_clarification"
+                        $0.pending = String(phantomMsg.prefix(160))
+                        $0.summary = String(phantomMsg.prefix(160))
+                    }
+                    recordMemory(goal: text, app: snapshot.frontApp, outcome: phantomMsg)
+                    return .replied(phantomMsg)
+                }
+            }
+
+            // Pre-dispatch Save-Destination Prerequisite & Zero-Length Drag Guards:
+            // 1) Inside a Save sheet, if the user requested a specific folder (e.g. Downloads) and
+            //    a sheet AXPopUpButton (`selectedValue`) currently shows a DIFFERENT folder (e.g. `tmp`),
+            //    block premature Save before dispatch so the file is never committed to the wrong folder!
+            // 2) Reject zero-length or same-endpoint drags before dispatch.
+            if enableBlockedStateGuard, !previewOnly {
+                if snapshot.environment.hasSheetOrDialog {
+                    let isSaveCommit: Bool = {
+                        if call.isCommitAction(snapshot: snapshot) { return true }
+                        if case .click(let target, _, let aid, let cid) = call {
+                            let label: String = {
+                                if let cid, let c = snapshot.controls.first(where: { $0.id == cid }) { return c.label }
+                                if let aid, let a = combinedOCR.first(where: { $0.id == aid }) { return a.text }
+                                return target
+                            }()
+                            return label.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare("Save") == .orderedSame
+                        }
+                        return false
+                    }()
+                    if isSaveCommit {
+                        let pendingFile = task(id: currentTaskID)?.checklist.first(where: { $0.status == "pending" && $0.expect == .fileCreated })
+                        let desiredFolder = parseFileTargetHint(pendingFile?.target).folderHint ?? inferFolderHintFromUtterance(text)
+                        if let desired = desiredFolder, !desired.isEmpty {
+                            let folderPopups = snapshot.controls.filter {
+                                $0.role == "AXPopUpButton"
+                                    && ($0.owner == "sheet" || $0.container == "dialog" || $0.container == "sheet" || $0.owner == nil)
+                                    && ($0.selectedValue?.isEmpty == false)
+                            }
+                            // Only block when a popup clearly represents a different folder AND the requested
+                            // folder is visibly available in the sheet's controls (or popup is explicitly "Where:").
+                            let currentMismatch = folderPopups.first { pop in
+                                guard let sel = pop.selectedValue, !sel.isEmpty else { return false }
+                                let isWherePopup = pop.label.lowercased().contains("where")
+                                let desiredAvailable = snapshot.controls.contains {
+                                    $0.label.caseInsensitiveCompare(desired) == .orderedSame
+                                }
+                                return (isWherePopup || desiredAvailable)
+                                    && sel.caseInsensitiveCompare(desired) != .orderedSame
+                            }
+                            if let mismatch = currentMismatch, let currentLoc = mismatch.selectedValue {
+                                let destMsg = "Destination prerequisite unmet: the Save dialog is currently set to “\(currentLoc)”, not “\(desired)”. Select “\(desired)” first before clicking Save."
+                                CCTrace.event("agent.save_destination_blocked", ["step": step])
+                                mutateTask(id: currentTaskID) {
+                                    $0.steps.append(.init(step: step, tool: call.safeHistoryLabel, status: .contradicted, detail: String(destMsg.prefix(120))))
+                                }
+                                if step < stepLimit {
+                                    receipts.append(destMsg)
+                                    continue
+                                }
+                                mutateTask(id: currentTaskID) {
+                                    $0.status = "awaiting_clarification"
+                                    $0.pending = String(destMsg.prefix(160))
+                                    $0.summary = String(destMsg.prefix(160))
+                                }
+                                recordMemory(goal: text, app: snapshot.frontApp, outcome: destMsg)
+                                return .replied(destMsg)
+                            }
+                        }
+                    }
+                }
+                if case .drag(let fx, let fy, let tx, let ty, let fa, let fc, let ta, let tc) = call {
+                    let samePct = (fa == nil && fc == nil && ta == nil && tc == nil) && hypot(fx - tx, fy - ty) < 2.0
+                    let sameAnchor = (fa != nil && ta != nil && fa == ta)
+                    let sameControl = (fc != nil && tc != nil && fc == tc)
+                    if samePct || sameAnchor || sameControl {
+                        let dragMsg = "Refused zero-length drag (source and destination are the same point). Resolve distinct source and destination anchors/controls before dragging."
+                        CCTrace.event("agent.zero_drag_blocked", ["step": step])
+                        mutateTask(id: currentTaskID) {
+                            $0.steps.append(.init(step: step, tool: call.safeHistoryLabel, status: .contradicted, detail: "Blocked zero-length drag"))
+                        }
+                        if step < stepLimit {
+                            receipts.append(dragMsg)
+                            continue
+                        }
+                        mutateTask(id: currentTaskID) {
+                            $0.status = "awaiting_clarification"
+                            $0.pending = String(dragMsg.prefix(160))
+                            $0.summary = String(dragMsg.prefix(160))
+                        }
+                        recordMemory(goal: text, app: snapshot.frontApp, outcome: dragMsg)
+                        return .replied(dragMsg)
+                    }
+                }
+            }
+
+            // Balanced Jeff V4 Substitute Shadow / Optional Veto:
+            // Defaults to log-only shadow telemetry (`enableJeffSubstituteVeto == false`) using ONLY
+            // already-finished parallel Jeff scores (0 ms added latency, never blocks valid indirect
+            // semantic requests like "spreadsheet from Microsoft" -> Excel). When enforcement is
+            // explicitly enabled, uses conservative thresholds (`none >= 0.65 && proposed < 0.12`).
+            if !previewOnly, fastPathHit == nil,
+               snapshot.environment.readability == "readable",
+               !snapshot.environment.hasSheetOrDialog,
+               case .click(let target, _, _, let cid) = call,
+               let ctrl = cid.flatMap({ id in snapshot.controls.first(where: { $0.id == id }) }),
+               !(task(id: currentTaskID)?.artifacts.contains(where: { $0.name.caseInsensitiveCompare(ctrl.label) == .orderedSame }) ?? false),
+               !Self.hasLexicalOverlap(query: activeSubGoal, label: ctrl.label),
+               !Self.hasLexicalOverlap(query: rankingQuery, label: ctrl.label) {
+                var vetoChoice: JeffChooser.Choice? = nil
+                var vetoSlot: Int? = nil
+                if let (jeffIDs, existing) = sample?.result,
+                   let slot = cid.flatMap({ jeffIDs.firstIndex(of: $0) }),
+                   existing.scores != nil {
+                    vetoChoice = existing
+                    vetoSlot = slot
+                } else if enableJeffSubstituteVeto, let chooser = resolveBalancedJeffChooser() {
+                    var peers = [ctrl]
+                    for peer in snapshot.controls where peer.id != ctrl.id && peer.container == ctrl.container && peers.count < 5 {
+                        peers.append(peer)
+                    }
+                    for peer in snapshot.controls where peer.id != ctrl.id && !peers.contains(where: { $0.id == peer.id }) && peers.count < 5 {
+                        peers.append(peer)
+                    }
+                    let opts = peers.map(\.jeffDescription)
+                    let winTitle = snapshot.frontWindow.isEmpty ? snapshot.frontApp : snapshot.frontWindow
+                    let envLine = Self.jeffV4EnvLine(for: snapshot.environment)
+                    if let fresh = try? await chooser(activeSubGoal, winTitle, envLine, opts), fresh.scores != nil {
+                        vetoChoice = fresh
+                        vetoSlot = 0
+                    }
+                }
+                if let scores = vetoChoice?.scores, let slot = vetoSlot, scores.candidates.indices.contains(slot) {
+                    let proposedProb = scores.candidates[slot]
+                    let wouldVeto = (scores.none >= 0.65 && proposedProb < 0.12)
+                    CCTrace.event("agent.jeff_veto_shadow", [
+                        "step": step,
+                        "none_pct": Int((scores.none * 100).rounded()),
+                        "proposed_pct": Int((proposedProb * 100).rounded()),
+                        "would_veto": wouldVeto ? 1 : 0,
+                        "enforced": enableJeffSubstituteVeto ? 1 : 0
+                    ])
+                    if enableJeffSubstituteVeto && wouldVeto {
+                        let vetoMsg = "I don’t see “\(activeSubGoal)” on this screen. Did you want me to click “\(ctrl.label.isEmpty ? target : ctrl.label)” instead?"
+                        CCTrace.event("agent.jeff_veto", [
+                            "step": step,
+                            "none_pct": Int((scores.none * 100).rounded()),
+                            "proposed_pct": Int((proposedProb * 100).rounded())
+                        ])
+                        mutateTask(id: currentTaskID) {
+                            $0.steps.append(.init(step: step, tool: call.safeHistoryLabel, status: .contradicted, detail: "Vetoed speculative substitute (Jeff prop=\(Int((proposedProb * 100).rounded()))%, none=\(Int((scores.none * 100).rounded()))%)"))
+                            if let idx = $0.checklist.firstIndex(where: { $0.status == "pending" }) {
+                                $0.checklist[idx].status = "blocked"
+                            }
+                            $0.status = "awaiting_clarification"
+                            $0.pending = String(vetoMsg.prefix(160))
+                            $0.summary = String(vetoMsg.prefix(160))
+                        }
+                        recordMemory(goal: text, app: snapshot.frontApp, outcome: vetoMsg)
+                        return .replied(vetoMsg)
+                    }
+                }
+            }
+
+            // Pre-dispatch Artifact Substitute Guard: if the task created a new file artifact (e.g. "report.pdf")
+            // and the planner tries to click a different older file with a similar stem (e.g. "report_2025.pdf"),
+            // halt and ask the user instead of silently opening the wrong file.
+            if enableBlockedStateGuard, enableArtifactTracking, !previewOnly,
+               let arts = task(id: currentTaskID)?.artifacts, !arts.isEmpty,
+               let subReason = Self.detectArtifactSubstitute(call: call, snapshot: snapshot, artifacts: arts) {
+                CCTrace.event("agent.blocked_guard", ["step": step, "kind": 3])
+                mutateTask(id: currentTaskID) {
+                    $0.steps.append(.init(step: step, tool: call.safeHistoryLabel, status: .contradicted, detail: "Blocked artifact substitute"))
+                    if let idx = $0.checklist.firstIndex(where: { $0.status == "pending" }) {
+                        $0.checklist[idx].status = "blocked"
+                    }
+                    $0.status = "awaiting_clarification"
+                    $0.pending = String(subReason.prefix(160))
+                    $0.summary = String(subReason.prefix(160))
+                }
+                recordMemory(goal: text, app: snapshot.frontApp, outcome: subReason)
+                return .replied(subReason)
             }
 
             let needsConfirm = uncertainSpeech || guidedMode || call.requiresConfirmation(snapshot: snapshot)
@@ -3185,7 +4931,7 @@ final class VoiceAgentLoop {
                     let needsConfirmVerify: Bool = {
                         if boundExpect.kind != .none { return true }
                         switch call {
-                        case .click(_, true, _, _), .openApp, .switchSpace, .quitApp: return true
+                        case .click, .openApp, .switchSpace, .quitApp: return true
                         default: return false
                         }
                     }()
@@ -3217,7 +4963,16 @@ final class VoiceAgentLoop {
                     let shouldContinue = (!boundDone || !verifiedAfterConfirm) && resumeStep <= stepLimit
                     if !shouldContinue {
                         self.mutateTask(id: boundTaskID) {
-                            $0.status = verifiedAfterConfirm ? "completed" : "failed"
+                            let stillPending = self.enableGoalChecklist && $0.checklist.contains(where: { $0.status != "verified" })
+                            if verifiedAfterConfirm && !stillPending {
+                                $0.status = "completed"
+                                $0.pending = nil
+                            } else {
+                                $0.status = stillPending ? "awaiting_clarification" : "failed"
+                                if stillPending, let rem = $0.checklist.first(where: { $0.status != "verified" }) {
+                                    $0.pending = "Unverified goal: \(rem.description)"
+                                }
+                            }
                             $0.summary = String(confirmedResult.prefix(160))
                         }
                         self.recordMemory(goal: text, app: boundSnapshot.frontApp, outcome: confirmedResult)
@@ -3282,44 +5037,231 @@ final class VoiceAgentLoop {
                         $0.steps[idx].detail = safeReceipt
                     }
                 }
+                // Track filename typed inside a Save/Export sheet for output artifact identity;
+                // Cancel/Escape discards any pending sheet filename immediately!
+                if call.isCancelAction(snapshot: snapshot) {
+                    lastSheetTypedText = nil
+                } else if enableArtifactTracking, snapshot.environment.hasSheetOrDialog,
+                          case .typeText(let typed, _, _) = call {
+                    let cleanTyped = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !cleanTyped.isEmpty, cleanTyped.count <= 80, !cleanTyped.contains("\n"), !cleanTyped.contains("\r") {
+                        lastSheetTypedText = cleanTyped
+                    }
+                }
+
                 // Clear stale OCR and allow fresh OCR + visual inspection after any UI-mutating action
                 // (enables iterative click/seek/scroll -> inspect loops inside the same window).
                 if case .clipboardSet = call { } else {
                     lastOCR = []
+                    if case .drag = call { lastDesktopOCR = [] }
                     didReadScreen = false
                     ocrReadsOnSurface = 0
+                    desktopOCRReadsOnSurface = 0
                     lastOCRSignature = ""
                     unchangedConsecutiveOCRReads = 0
                     consecutiveVisionWithoutAction = 0
                 }
 
-                // Item 2: Verify mutating steps that have an outcome contract OR claim done=true
-                // (so opening a new Print/Save/Export sheet or clicking an intermediate folder inside
-                // an open sheet automatically continues the multi-step workflow instead of stopping!).
+                // Verify mutating steps that have an outcome contract, claim done=true, operate inside a
+                // modal sheet, or run under host-owned checklist / blocked-state guards.
+                let hasChecklist = enableGoalChecklist && !(task(id: currentTaskID)?.checklist.isEmpty ?? true)
+                let hasMultiStepChecklist = enableGoalChecklist && ((task(id: currentTaskID)?.checklist.count ?? 0) >= 2)
                 let shouldVerify: Bool = {
                     if expect.kind != .none { return true }
                     switch call {
                     case .click(_, true, _, _), .openApp, .switchSpace: return true
                     case .click, .pressKey, .pressMenu:
-                        return stepDone || snapshot.environment.hasSheetOrDialog
+                        return stepDone || snapshot.environment.hasSheetOrDialog || hasMultiStepChecklist || enableBlockedStateGuard
+                    case .typeText(_, let submit, _):
+                        return submit && (snapshot.environment.hasSheetOrDialog || enableBlockedStateGuard)
                     default: return false
                     }
                 }()
                 var stepVerified = true
+                var stillInProgress = false
                 if shouldVerify {
                     if let waiter = runtime.waitForSettle {
                         await waiter()
                     } else if runtime.settleDelay > .zero {
                         try await Task.sleep(for: runtime.settleDelay)
                     }
-                    var after = await runtime.observe(rankingQuery)
-                    var check = Self.verifyOutcome(call: call, expect: expect, before: snapshot, after: after, stepDone: stepDone)
-                    if !check.verified && !after.environment.hasSheetOrDialog && runtime.verifyRetryDelay > .zero {
+                    var after = await runtime.observe(activeSubGoal)
+
+                    // Blocked-State Guard (runs immediately on post-action observation before any retry
+                    // or next planner step): halts on file conflicts (Replace/Overwrite) or error dialogs
+                    // (Try Again/Permission/Failed) and asks the user instead of letting Qwen improvise.
+                    if enableBlockedStateGuard,
+                       let blockedReason = Self.detectBlockedDialog(before: snapshot, after: after, lastCall: call) {
+                        CCTrace.event("agent.blocked_guard", ["step": step, "kind": 1])
+                        mutateTask(id: currentTaskID) {
+                            if let idx = stepRecordIndex, $0.steps.indices.contains(idx) {
+                                $0.steps[idx].status = .contradicted
+                                $0.steps[idx].detail = String(blockedReason.prefix(120))
+                            }
+                            if let idx = $0.checklist.firstIndex(where: { $0.status == "pending" }) {
+                                $0.checklist[idx].status = "blocked"
+                            }
+                            $0.status = "awaiting_clarification"
+                            $0.pending = String(blockedReason.prefix(160))
+                            $0.summary = String(blockedReason.prefix(160))
+                        }
+                        recordMemory(goal: text, app: after.frontApp, outcome: blockedReason)
+                        return .replied(blockedReason)
+                    }
+
+                    // If the active pending goal explicitly expected a dialog to open (`dialog_opened`)
+                    // and a dialog JUST appeared, mark that expected transition verified cleanly!
+                    let expectedDialogOpened = (task(id: currentTaskID)?.checklist.first(where: { $0.status == "pending" })?.expect == .dialogOpened)
+                        && after.environment.hasSheetOrDialog && !snapshot.environment.hasSheetOrDialog
+                    var check = expectedDialogOpened
+                        ? (verified: true, note: Optional<String>.none)
+                        : Self.verifyOutcome(call: call, expect: expect, before: snapshot, after: after, stepDone: stepDone)
+
+                    // Bounded "wait" / in-progress loop for slow saves/exports showing a progress indicator
+                    // or busy sheet: ALWAYS poll while an AXProgressIndicator is visible (even if the spinner
+                    // itself grew the control list!) instead of returning early and triggering duplicate clicks.
+                    if enableWaitOutcome && (Self.hasInProgressIndicator(after) || (!check.verified && snapshot.environment.hasSheetOrDialog && after.environment.hasSheetOrDialog && call.isCommitAction(snapshot: snapshot))) {
+                        var polls = 0
+                        let maxPolls = max(1, maxWaitPolls)
+                        while polls < maxPolls && (Self.hasInProgressIndicator(after) || !check.verified) {
+                            polls += 1
+                            if runtime.verifyRetryDelay > .zero {
+                                try await Task.sleep(for: runtime.verifyRetryDelay)
+                            } else if runtime.settleDelay > .zero {
+                                try await Task.sleep(for: runtime.settleDelay)
+                            }
+                            after = await runtime.observe(activeSubGoal)
+                            if enableBlockedStateGuard,
+                               let blockedReason = Self.detectBlockedDialog(before: snapshot, after: after, lastCall: call) {
+                                CCTrace.event("agent.blocked_guard", ["step": step, "kind": 2, "polls": polls])
+                                mutateTask(id: currentTaskID) {
+                                    if let idx = stepRecordIndex, $0.steps.indices.contains(idx) {
+                                        $0.steps[idx].status = .contradicted
+                                        $0.steps[idx].detail = String(blockedReason.prefix(120))
+                                    }
+                                    if let idx = $0.checklist.firstIndex(where: { $0.status == "pending" }) {
+                                        $0.checklist[idx].status = "blocked"
+                                    }
+                                    $0.status = "awaiting_clarification"
+                                    $0.pending = String(blockedReason.prefix(160))
+                                    $0.summary = String(blockedReason.prefix(160))
+                                }
+                                recordMemory(goal: text, app: after.frontApp, outcome: blockedReason)
+                                return .replied(blockedReason)
+                            }
+                            check = Self.verifyOutcome(call: call, expect: expect, before: snapshot, after: after, stepDone: stepDone)
+                            if !Self.hasInProgressIndicator(after) && !after.environment.hasSheetOrDialog && check.verified {
+                                break
+                            }
+                        }
+                        stillInProgress = !check.verified && Self.hasInProgressIndicator(after)
+                        CCTrace.event("agent.verify_wait", ["step": step, "polls": polls, "resolved": check.verified ? 1 : 0, "busy": stillInProgress ? 1 : 0])
+                    } else if !check.verified && !after.environment.hasSheetOrDialog && runtime.verifyRetryDelay > .zero {
                         try await Task.sleep(for: runtime.verifyRetryDelay)
-                        after = await runtime.observe(rankingQuery)
+                        after = await runtime.observe(activeSubGoal)
                         check = Self.verifyOutcome(call: call, expect: expect, before: snapshot, after: after, stepDone: stepDone)
                     }
                     cachedNextSnapshot = after
+
+                    // Output Artifact Identity + TCC-Safe Real Filesystem Verification:
+                    // ONLY scan standard user folders when a `.fileCreated` goal is pending OR a filename
+                    // was typed & committed inside a Save/Export sheet (never triggers TCC prompts on unrelated sheets!).
+                    let pendingFileGoal = task(id: currentTaskID)?.checklist.first(where: { $0.status == "pending" && $0.expect == .fileCreated })
+                    let sheetJustClosed = snapshot.environment.hasSheetOrDialog && !after.environment.hasSheetOrDialog
+                    let wasCancelAction = call.isCancelAction(snapshot: snapshot)
+                    let utteranceFolderHint = inferFolderHintFromUtterance(text)
+                    let committedFolderSave = sheetJustClosed && call.isCommitAction(snapshot: snapshot)
+                        && (lastSheetTypedText != nil || utteranceFolderHint != nil)
+                    let hasActiveDiskVerifier = (runtime.verifySavedFile != nil) || (enableFilesystemArtifactVerification && runtime.settleDelay > .zero)
+                    var verifiedDiskFile: VerifiedFileArtifact? = nil
+                    if enableArtifactTracking && check.verified && !wasCancelAction && sheetJustClosed && (pendingFileGoal != nil || committedFolderSave) && hasActiveDiskVerifier {
+                        let parsedTarget = parseFileTargetHint(pendingFileGoal?.target)
+                        let expectedFile = lastSheetTypedText ?? parsedTarget.expectedName
+                        let folderHint = parsedTarget.folderHint ?? utteranceFolderHint
+                        if expectedFile != nil || folderHint != nil {
+                            var diskCheck = await checkDiskArtifact(expectedName: expectedFile, folderHint: folderHint)
+                            if diskCheck.artifact == nil && !diskCheck.unreadableByPermission && (runtime.verifyRetryDelay > .zero || runtime.settleDelay > .zero) {
+                                let waitDelay = runtime.verifyRetryDelay > .zero ? runtime.verifyRetryDelay : .milliseconds(350)
+                                try? await Task.sleep(for: waitDelay)
+                                diskCheck = await checkDiskArtifact(expectedName: expectedFile, folderHint: folderHint)
+                            }
+                            verifiedDiskFile = diskCheck.artifact
+                            if verifiedDiskFile != nil {
+                                missingDiskSaveName = nil
+                            } else if diskCheck.unreadableByPermission {
+                                missingDiskSaveName = nil
+                                receipts.append("Save dialog closed (folder access unavailable to verify on disk).")
+                                CCTrace.event("agent.artifact_disk_unreadable", ["step": step])
+                            } else {
+                                missingDiskSaveName = expectedFile ?? pendingFileGoal?.target ?? "requested file"
+                                receipts.append("Save dialog closed, but “\(missingDiskSaveName!)” was NOT found on disk. Do NOT claim the file was saved; inform the user it could not be verified.")
+                                if stepDone && step < stepLimit { stepDone = false }
+                            }
+                        }
+                    }
+
+                    if enableArtifactTracking && check.verified && !wasCancelAction {
+                        if let disk = verifiedDiskFile {
+                            let safeAlias = URL(fileURLWithPath: disk.folderPath).lastPathComponent
+                            mutateTask(id: currentTaskID) { rec in
+                                if let existingIdx = rec.artifacts.firstIndex(where: { $0.name.caseInsensitiveCompare(disk.fileName) == .orderedSame }) {
+                                    rec.artifacts[existingIdx].verifiedOnDisk = true
+                                    rec.artifacts[existingIdx].byteSize = disk.byteSize
+                                    rec.artifacts[existingIdx].location = safeAlias
+                                    rec.artifacts[existingIdx].localPath = disk.folderPath
+                                } else {
+                                    let artID = "art_\(rec.artifacts.count + 1)"
+                                    rec.artifacts.append(.init(
+                                        id: artID,
+                                        kind: "file",
+                                        name: disk.fileName,
+                                        location: safeAlias,
+                                        localPath: disk.folderPath,
+                                        createdAtStep: step,
+                                        verifiedOnDisk: true,
+                                        byteSize: disk.byteSize
+                                    ))
+                                }
+                            }
+                            lastSheetTypedText = nil
+                            receipts.append("Verified saved file on disk: \(disk.fileName) in \(safeAlias)")
+                            CCTrace.event("agent.artifact_verified_disk", ["step": step, "bytes": Int(min(disk.byteSize, Int64(Int.max)))])
+                        } else if sheetJustClosed,
+                                  let savedName = lastSheetTypedText, !savedName.isEmpty {
+                            mutateTask(id: currentTaskID) { rec in
+                                let artID = "art_\(rec.artifacts.count + 1)"
+                                rec.artifacts.append(.init(
+                                    id: artID,
+                                    kind: "file",
+                                    name: savedName,
+                                    location: snapshot.frontWindow.isEmpty ? after.frontApp : snapshot.frontWindow,
+                                    localPath: nil,
+                                    createdAtStep: step,
+                                    verifiedOnDisk: false,
+                                    byteSize: nil
+                                ))
+                            }
+                            lastSheetTypedText = nil
+                            CCTrace.event("agent.artifact_recorded", ["step": step, "kind": 1])
+                        } else if after.frontWindow != snapshot.frontWindow,
+                                  !after.frontWindow.isEmpty,
+                                  !snapshot.windows.contains(where: { $0.title == after.frontWindow }),
+                                  after.frontWindow.contains(".") {
+                            mutateTask(id: currentTaskID) { rec in
+                                if !rec.artifacts.contains(where: { $0.name.caseInsensitiveCompare(after.frontWindow) == .orderedSame }) {
+                                    let artID = "art_\(rec.artifacts.count + 1)"
+                                    rec.artifacts.append(.init(
+                                        id: artID,
+                                        kind: "window",
+                                        name: after.frontWindow,
+                                        location: after.frontApp,
+                                        createdAtStep: step
+                                    ))
+                                }
+                            }
+                        }
+                    }
+
                     // If a modal sheet/dialog was ALREADY open and is STILL open after a step
                     // claiming done=true (e.g. selecting a folder or dropdown inside Save/Print),
                     // continue once so the planner finishes the dialog (Save/Print/OK) or replies.
@@ -3329,8 +5271,22 @@ final class VoiceAgentLoop {
                         receipts.append("The sheet/dialog in \(after.frontApp) is still open. If more steps are needed to finish the user's request (such as clicking Save/Print/OK or choosing a PDF option), take the next step now; otherwise call reply.")
                         stepDone = false
                     }
-                    if !check.verified {
+                    if stillInProgress {
+                        // Still visibly busy after wait budget: never treat as a failed click that
+                        // invites a duplicate write; ask planner/user to wait cleanly.
                         stepVerified = false
+                        receipts.append("Operation is still in progress (busy indicator visible); wait before retrying — do not click Save/Export again.")
+                        mutateTask(id: currentTaskID) {
+                            if let idx = stepRecordIndex, $0.steps.indices.contains(idx) {
+                                $0.steps[idx].status = .dispatched
+                                $0.steps[idx].detail = "In progress (waiting)"
+                            }
+                            $0.pending = "Operation still in progress"
+                        }
+                        if step < stepLimit { stepDone = false }
+                    } else if !check.verified {
+                        stepVerified = false
+                        if rankedControlsThisStep { expandControlsOnSurface = true }
                         sample?.fields["verified"] = 0
                         CCTrace.event("agent.verify_continue", ["step": step])
                         let diag: DesktopWorldModel.Diagnosis = (after.spaceEpoch != snapshot.spaceEpoch) ? .spaceChanged : .stateUnchanged
@@ -3343,29 +5299,139 @@ final class VoiceAgentLoop {
                             }
                             $0.pending = check.note
                         }
+                        // Repeated verification failure on the exact same action/surface -> stop as blocked
+                        // rather than looping or letting the planner pick an unintended substitute.
+                        let actionSig = "\(snapshot.frontWindowID ?? 0):\(call.safeHistoryLabel)"
+                        failedActionSignatureCount[actionSig, default: 0] += 1
+                        if enableBlockedStateGuard && failedActionSignatureCount[actionSig, default: 0] >= 2 {
+                            let msg = "Blocked: \(call.safeHistoryLabel) had no effect twice on “\(after.frontWindow.isEmpty ? after.frontApp : after.frontWindow)”. Please check the window and tell me how to proceed."
+                            CCTrace.event("agent.blocked_guard", ["step": step, "kind": 4])
+                            mutateTask(id: currentTaskID) {
+                                if let idx = $0.checklist.firstIndex(where: { $0.status == "pending" }) {
+                                    $0.checklist[idx].status = "blocked"
+                                }
+                                $0.status = "awaiting_clarification"
+                                $0.pending = String(msg.prefix(160))
+                                $0.summary = String(msg.prefix(160))
+                            }
+                            recordMemory(goal: text, app: after.frontApp, outcome: msg)
+                            return .replied(msg)
+                        }
                         if step < stepLimit { stepDone = false }
                     } else {
                         // Separate `.observed` from `.verified`: only mark `.verified` when an
                         // explicit contract or observable UI change actually proved the step.
+                        let uiChanged = after.treeFingerprint != snapshot.treeFingerprint
+                            || after.frontPID != snapshot.frontPID
+                            || after.frontWindowID != snapshot.frontWindowID
+                            || after.frontWindow != snapshot.frontWindow
+                            || after.environment.hasSheetOrDialog != snapshot.environment.hasSheetOrDialog
+                            || after.environment.hasOpenMenu != snapshot.environment.hasOpenMenu
                         let hasConcreteProof: Bool = {
                             if expect.kind != .none { return true }
                             switch call {
                             case .openApp, .switchSpace, .click(_, true, _, _): return true
+                            case .typeText(_, let submit, _):
+                                return submit && !snapshot.environment.hasSheetOrDialog
                             case .click, .pressMenu:
                                 let opaque = snapshot.environment.readability == "not_readable"
                                     && snapshot.environment.embeddedSurface
                                     && snapshot.controls.isEmpty && after.controls.isEmpty
-                                return stepDone && !opaque
+                                return (stepDone || uiChanged) && !opaque
                             default:
-                                return after.treeFingerprint != snapshot.treeFingerprint
-                                    || after.frontPID != snapshot.frontPID
-                                    || after.frontWindowID != snapshot.frontWindowID
+                                return uiChanged
                             }
                         }()
                         mutateTask(id: currentTaskID) {
                             if let idx = stepRecordIndex, $0.steps.indices.contains(idx) {
                                 $0.steps[idx].status = hasConcreteProof ? .verified : .observed
                                 if hasConcreteProof { sample?.fields["verified"] = 1 }
+                            }
+                        }
+
+                        // A->B->A No-Progress Cycle Guard: if a click/menu action repeats on the exact
+                        // same unchanged UI state (`!uiChanged && sceneRevision unchanged`) twice without
+                        // making progress (e.g. clicking an opener -> read_screen -> clicking opener again),
+                        // stop cleanly instead of burning 20 planner steps!
+                        let isRepeatableClickOrMenu: Bool = {
+                            switch call {
+                            case .click, .pressMenu: return true
+                            default: return false
+                            }
+                        }()
+                        if enableBlockedStateGuard,
+                           isRepeatableClickOrMenu,
+                           !uiChanged,
+                           after.sceneRevision == snapshot.sceneRevision,
+                           !stepDone {
+                            let cycleSig = "\(snapshot.treeFingerprint):\(call.safeHistoryLabel)"
+                            failedActionSignatureCount[cycleSig, default: 0] += 1
+                            if failedActionSignatureCount[cycleSig, default: 0] >= 2 {
+                                let msg = "Stopped after repeating \(call.safeHistoryLabel) twice with no observable change in “\(after.frontWindow.isEmpty ? after.frontApp : after.frontWindow)”."
+                                CCTrace.event("agent.blocked_guard", ["step": step, "kind": 7])
+                                mutateTask(id: currentTaskID) {
+                                    if let idx = $0.checklist.firstIndex(where: { $0.status == "pending" }) {
+                                        $0.checklist[idx].status = "blocked"
+                                    }
+                                    $0.status = "awaiting_clarification"
+                                    $0.pending = String(msg.prefix(160))
+                                    $0.summary = String(msg.prefix(160))
+                                }
+                                recordMemory(goal: text, app: after.frontApp, outcome: msg)
+                                return .replied(msg)
+                            }
+                        }
+
+                        // Host-owned checklist progression (supports 1-item and multi-item structured plans):
+                        // bind every subgoal to its expected observable outcome (`verifyGoalItemOutcome`)
+                        // and verify real disk files before ticking off.
+                        if hasChecklist && hasConcreteProof {
+                            let stillMidSheet = snapshot.environment.hasSheetOrDialog && after.environment.hasSheetOrDialog
+                            if !stillMidSheet {
+                                mutateTask(id: currentTaskID) { rec in
+                                    if let idx = rec.checklist.firstIndex(where: { $0.status == "pending" }) {
+                                        let item = rec.checklist[idx]
+                                        let outcome = Self.verifyGoalItemOutcome(
+                                            item: item,
+                                            call: call,
+                                            before: snapshot,
+                                            after: after,
+                                            executorVerified: false,
+                                            verifiedDiskFile: verifiedDiskFile,
+                                            hasActiveDiskVerifier: hasActiveDiskVerifier
+                                        )
+                                        if outcome.satisfied {
+                                            rec.checklist[idx].status = "verified"
+                                            rec.checklist[idx].evidence = outcome.evidence ?? safeReceipt
+                                        }
+                                    }
+                                }
+                            }
+                            if let updated = task(id: currentTaskID), !updated.checklist.isEmpty {
+                                let remaining = updated.checklist.filter { $0.status == "pending" }
+                                let missingDiskFileNow = remaining.first?.expect == .fileCreated
+                                    && hasActiveDiskVerifier && sheetJustClosed && verifiedDiskFile == nil && !wasCancelAction
+                                if missingDiskFileNow {
+                                    let remDesc = remaining.map { "\($0.id): \($0.description)" }.joined(separator: ", ")
+                                    receipts.append("Save dialog closed, but the expected file was NOT found on disk yet for [\(remDesc)]. Do NOT claim the file was saved; check the save location or tell the user it could not be verified.")
+                                    if stepDone && step < stepLimit {
+                                        CCTrace.event("agent.checklist_continue", ["step": step, "remaining": remaining.count])
+                                        stepDone = false
+                                    }
+                                } else if !remaining.isEmpty && stepDone && step < stepLimit {
+                                    // Refuse premature `done: true` while required checklist items remain!
+                                    CCTrace.event("agent.checklist_continue", ["step": step, "remaining": remaining.count])
+                                    let remDesc = remaining.map { "\($0.id): \($0.description)" }.joined(separator: ", ")
+                                    receipts.append("Host checklist: verified step, remaining required goals [\(remDesc)]. Continue with \(remaining[0].description).")
+                                    stepDone = false
+                                } else if remaining.isEmpty && updated.checklist.count >= 2
+                                            && updated.checklist.allSatisfy({ $0.expect != .anyChange })
+                                            && !after.environment.hasSheetOrDialog && !stepDone {
+                                    // All required typed checklist items are concretely verified -> stop immediately
+                                    // without wasting an extra planner turn!
+                                    CCTrace.event("agent.checklist_complete", ["step": step, "items": updated.checklist.count])
+                                    stepDone = true
+                                }
                             }
                         }
                     }
@@ -3383,13 +5449,40 @@ final class VoiceAgentLoop {
                         if let idx = stepRecordIndex, $0.steps.indices.contains(idx) {
                             $0.steps[idx].status = executorVerified ? .verified : .dispatched
                         }
+                        if hasMultiStepChecklist && executorVerified,
+                           let idx = $0.checklist.firstIndex(where: { $0.status == "pending" }) {
+                            let item = $0.checklist[idx]
+                            let outcome = Self.verifyGoalItemOutcome(
+                                item: item,
+                                call: call,
+                                before: snapshot,
+                                after: snapshot,
+                                executorVerified: true,
+                                verifiedDiskFile: nil
+                            )
+                            if outcome.satisfied {
+                                $0.checklist[idx].status = "verified"
+                                $0.checklist[idx].evidence = outcome.evidence ?? safeReceipt
+                            }
+                        }
+                    }
+                    // Refuse premature `done: true` after executor-verified step 1 (e.g. `open_url` / `switch_tab`)
+                    // whenever remaining pending checklist items still need to run!
+                    if hasMultiStepChecklist && stepDone && step < stepLimit,
+                       let updated = task(id: currentTaskID) {
+                        let remaining = updated.checklist.filter { $0.status == "pending" }
+                        if !remaining.isEmpty {
+                            CCTrace.event("agent.checklist_continue", ["step": step, "remaining": remaining.count])
+                            let remDesc = remaining.map { "\($0.id): \($0.description)" }.joined(separator: ", ")
+                            receipts.append("Host checklist: verified step, remaining required goals [\(remDesc)]. Continue with \(remaining[0].description).")
+                            stepDone = false
+                        }
                     }
                 }
 
-                // General multi-clause completion guard: early navigation (`open_app` / `open_url`)
-                // cannot complete a multi-clause request (e.g. "open chrome, go to ..., scrub ... and find ...")
-                // — continue so subsequent steps inspect the page and complete the remaining clauses.
+                // General multi-clause completion guard (fallback when checklist isn't active):
                 if stepDone, stepVerified, step < stepLimit,
+                   !hasMultiStepChecklist,
                    Self.isEarlyStepForCompoundGoal(call: call, utterance: text, actionsCompleted: actionsCompleted) {
                     CCTrace.event("agent.compound_continue", ["step": step, "actions": actionsCompleted])
                     receipts.append("Completed initial navigation; inspect the loaded window/page and continue the remaining parts of the user's request.")
@@ -3398,9 +5491,19 @@ final class VoiceAgentLoop {
 
                 if stepDone {
                     let finalMsg = receipts.joined(separator: " → ")
+                    let unverifiedGoals = hasUnverifiedRequiredGoals(taskID: currentTaskID) || (missingDiskSaveName != nil)
+                    let pendingDesc = missingDiskSaveName.map { "File not verified on disk: \($0)" }
+                        ?? (unverifiedGoals ? remainingGoalsDescription(taskID: currentTaskID) : nil)
                     mutateTask(id: currentTaskID) {
-                        $0.status = stepVerified ? "completed" : "failed"
-                        if stepVerified { $0.pending = nil }
+                        if stepVerified && !unverifiedGoals {
+                            $0.status = "completed"
+                            $0.pending = nil
+                        } else {
+                            $0.status = unverifiedGoals ? "awaiting_clarification" : "failed"
+                            if let pendingDesc {
+                                $0.pending = pendingDesc
+                            }
+                        }
                         $0.summary = String(finalMsg.prefix(160))
                     }
                     recordMemory(user: text, summary: finalMsg)
@@ -3695,6 +5798,9 @@ final class VoiceAgentLoop {
             } else {
                 request["temperature"] = 0
                 request["max_tokens"] = 420
+                if CustomAPIStore.current.supportsDisableThinkingKwargs {
+                    request["chat_template_kwargs"] = ["enable_thinking": false]
+                }
             }
         } else {
             request["temperature"] = 0

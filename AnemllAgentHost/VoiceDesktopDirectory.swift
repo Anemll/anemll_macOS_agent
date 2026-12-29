@@ -726,8 +726,10 @@ struct DesktopDirectory: Sendable {
     }
 
     static func isDestructiveMenu(_ item: MenuEntry) -> Bool {
-        let words = Set(VoiceEndpoint.words(item.title).split(separator: " "))
-        return !words.isDisjoint(with: destructiveMenuWords)
+        let norm = VoiceEndpoint.words(item.title)
+        let words = Set(norm.split(separator: " "))
+        if !words.isDisjoint(with: destructiveMenuWords) { return true }
+        return norm.contains("close all") || norm.contains("close other")
     }
 
     static func matchWindow(_ normalizedQuery: String, in windows: [WindowEntry]) -> WindowEntry? {

@@ -192,6 +192,96 @@ final class AgentPointer {
         }
     }
 
+    /// True when a higher window in the front-to-back stack is a transient elevated child surface
+    /// belonging to `target`'s own interaction scope — such as a same-app `NSMenu` popup
+    /// (`kCGPopUpMenuWindowLevel` = 101, e.g. Print sheet's `PDF ▾` menu), popover, or elevated sheet,
+    /// OR a macOS system AppKit/Print XPC sheet helper (`com.apple.appkit.xpc.*` / `com.apple.print.*`)
+    /// intersecting `target`.
+    /// Peer normal windows of the same app (`coverLayer <= targetLayer`) and ALL foreign app windows
+    /// (including password managers and AnemllAgentHost's own panels) STILL occlude `target` strictly.
+    static func isOwnedTransientOverlay(
+        coverPID: pid_t,
+        coverLayer: Int,
+        coverBounds: CGRect,
+        coverBundleID: String?,
+        targetPID: pid_t,
+        targetLayer: Int,
+        targetBounds: CGRect
+    ) -> Bool {
+        if coverPID == targetPID && coverLayer > targetLayer {
+            return true
+        }
+        if let bid = coverBundleID?.lowercased(),
+           (bid.hasPrefix("com.apple.appkit.xpc.") || bid.hasPrefix("com.apple.print.")),
+           coverBounds.intersects(targetBounds) {
+            return true
+        }
+        return false
+    }
+
+    /// True when `point` sits on the topmost visible surface and that surface is an elevated
+    /// transient overlay belonging to `pid` (e.g. an open `NSMenu` popup at layer 101 hanging
+    /// below a Print sheet, or an intersecting AppKit/Print XPC sheet). Returns `false` if ANY
+    /// foreign window or panel covers `point` in front of the overlay.
+    static func isPointInOwnedTransientOverlay(pid: pid_t, point: CGPoint, parentBounds: CGRect) -> Bool {
+        let stack = surfaces()
+        for win in stack {
+            guard win.bounds.contains(point) else { continue }
+            let bid = (win.pid == pid) ? nil : NSRunningApplication(processIdentifier: win.pid)?.bundleIdentifier
+            return isOwnedTransientOverlay(
+                coverPID: win.pid,
+                coverLayer: win.layer,
+                coverBounds: win.bounds,
+                coverBundleID: bid,
+                targetPID: pid,
+                targetLayer: 0,
+                targetBounds: parentBounds
+            )
+        }
+        return false
+    }
+
+    /// Returns the exposed bounds + exposure geometry of an active elevated popup menu window
+    /// owned by `pid` (e.g. `NSMenu` at `kCGPopUpMenuWindowLevel = 101`, or a popover `layer >= 25`)
+    /// that is NOT covered by foreign windows. Used to scope OCR and input strictly to the active
+    /// popup menu even when it extends beyond `parentBounds`.
+    static func activePopupMenuExposure(pid: pid_t, parentBounds: CGRect) -> DesktopExposure? {
+        let stack = surfaces()
+        var displays = [CGDirectDisplayID](repeating: 0, count: 32), count: UInt32 = 0
+        guard CGGetActiveDisplayList(32, &displays, &count) == .success, count > 0 else { return nil }
+        let displayRects = displays.prefix(Int(count)).map(CGDisplayBounds)
+        // macOS NSMenu popups sit at kCGPopUpMenuWindowLevel (101); avoid tiny tooltips (< 60x28).
+        for (idx, win) in stack.enumerated() {
+            guard win.pid == pid, win.layer >= 25,
+                  win.bounds.width >= 60, win.bounds.height >= 28 else { continue }
+            // Must be near or overlapping the parent window/sheet (within 240 pt margin) so
+            // unrelated status-bar items on another corner of the display are never mistaken for a sheet popup.
+            let expandedParent = parentBounds.insetBy(dx: -240, dy: -240)
+            guard win.bounds.intersects(expandedParent) else { continue }
+            let above: [CGRect] = stack.prefix(idx).compactMap { cover in
+                // Submenus of the same app (higher layer) don't occlude their own menu surface;
+                // ALL foreign app windows DO occlude strictly.
+                if cover.pid == pid && cover.layer > win.layer { return nil }
+                return cover.bounds
+            }
+            let exp = DesktopExposure(bounds: win.bounds, displays: displayRects, above: above)
+            if !exp.regions.isEmpty { return exp }
+        }
+        return nil
+    }
+
+    /// Strictly exposed desktop regions on `displayBounds` (subtracting EVERY visible window,
+    /// overlay, password manager, and AnemllAgentHost panel on that display). Never reads behind
+    /// any window. Used for explicit `scope:"desktop"` perception and bare-desktop inspection
+    /// when zero standard windows exist.
+    static func desktopExposure(displayBounds: CGRect) -> DesktopExposure {
+        let stack = surfaces()
+        let above = stack.compactMap { win -> CGRect? in
+            win.bounds.intersects(displayBounds) ? win.bounds : nil
+        }
+        return DesktopExposure(bounds: displayBounds, displays: [displayBounds], above: above)
+    }
+
     /// Bind the same front-to-back stack used by the blue pointer, once
     /// per scan. Missing or ambiguous surfaces have no visible controls.
     static func exposure(pid:pid_t, bounds:CGRect, id:CGWindowID? = nil) -> DesktopExposure? {
@@ -203,8 +293,24 @@ final class AgentPointer {
         guard matches.count == 1, let index = matches.first else { return nil }
         var displays = [CGDirectDisplayID](repeating:0,count:32), count:UInt32 = 0
         guard CGGetActiveDisplayList(32,&displays,&count) == .success, count > 0 else { return nil }
-        return DesktopExposure(bounds:stack[index].bounds,displays:displays.prefix(Int(count)).map(CGDisplayBounds),
-            above:stack.prefix(index).map(\.bounds))
+        let target = stack[index]
+        let above: [CGRect] = stack.prefix(index).compactMap { cover in
+            let coverBid = (cover.pid == target.pid) ? nil : NSRunningApplication(processIdentifier: cover.pid)?.bundleIdentifier
+            if isOwnedTransientOverlay(
+                coverPID: cover.pid,
+                coverLayer: cover.layer,
+                coverBounds: cover.bounds,
+                coverBundleID: coverBid,
+                targetPID: target.pid,
+                targetLayer: target.layer,
+                targetBounds: target.bounds
+            ) {
+                return nil
+            }
+            return cover.bounds
+        }
+        return DesktopExposure(bounds:target.bounds,displays:displays.prefix(Int(count)).map(CGDisplayBounds),
+            above:above)
     }
 
     static func feedback(for position: Position) -> Feedback? {
@@ -922,7 +1028,7 @@ private extension AgentPointer {
         var names = [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
                      kAXPositionAttribute, kAXSizeAttribute, kAXEnabledAttribute, kAXChildrenAttribute]
         if labelsOnly {
-            names.append(contentsOf: [kAXHelpAttribute, kAXPlaceholderValueAttribute, kAXTitleUIElementAttribute])
+            names.append(contentsOf: [kAXHelpAttribute, kAXPlaceholderValueAttribute, kAXTitleUIElementAttribute, "AXFilename"])
         } else {
             names.append(kAXURLAttribute)
         }
@@ -938,7 +1044,12 @@ private extension AgentPointer {
               let view = exposure(pid:pid,bounds:bounds,id:windowID), !view.regions.isEmpty else {
             return ([],true,[.notInView])
         }
-        var pending: [(AXUIElement, CGRect, String)] = [(root, bounds, "window")]
+        let rootRole = (attribute(root, kAXRoleAttribute) as? String) ?? ""
+        let rootSubrole = (attribute(root, kAXSubroleAttribute) as? String) ?? ""
+        let rootIsModal = (rootRole == kAXSheetRole || rootRole == "AXDialog"
+            || rootSubrole == "AXDialog" || rootSubrole == "AXSystemDialog"
+            || (attribute(root, "AXModal") as? Bool) == true)
+        var pending: [(AXUIElement, CGRect, String, String)] = [(root, bounds, rootIsModal ? "dialog" : "window", rootIsModal ? "sheet" : "window")]
         var controls: [[String: Any]] = []
         var controlBounds = [CGRect]()
         var index = 0
@@ -948,7 +1059,7 @@ private extension AgentPointer {
         let budget = Duration.milliseconds(labelsOnly ? 180 : 400)
         while index < pending.count && controls.count < maxControls && started.duration(to: .now) < budget {
             guard isEnabled() else { throw Failure.stopped }
-            let (element, viewport, container) = pending[index]
+            let (element, viewport, container, surfaceOwner) = pending[index]
             index += 1
             AXUIElementSetMessagingTimeout(element,labelsOnly ? 0.08 : 0.5)
             guard let values = try? attributes(element, names),
@@ -979,22 +1090,76 @@ private extension AgentPointer {
                     return (a.width * a.height) > (b.width * b.height)
                 }
             }()
-            if roles.contains(role), let visible, !visible.isEmpty, let rect, let clickRect = exposedRect {
-                let title = labelsOnly
-                    ? accessibleLabel(for: element, values: values, isField: field || role == kAXComboBoxRole)
-                    : ([values[kAXTitleAttribute], values[kAXDescriptionAttribute]]
-                        .compactMap { $0 as? String }.first { !$0.isEmpty } ?? "")
+            let isFilenameIconItem: Bool = {
+                guard labelsOnly, (role == "AXGroup" || role == "AXImage") else { return false }
+                let sub = (values[kAXSubroleAttribute] as? String) ?? ""
+                let fn = ((values["AXFilename"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                return !fn.isEmpty || sub == "AXIcon"
+            }()
+            if (roles.contains(role) || isFilenameIconItem), let visible, !visible.isEmpty, let rect, let clickRect = exposedRect {
+                let rawFilename = ((values["AXFilename"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let title: String = {
+                    if isFilenameIconItem && !rawFilename.isEmpty { return rawFilename }
+                    return labelsOnly
+                        ? accessibleLabel(for: element, values: values, isField: field || role == kAXComboBoxRole)
+                        : ([values[kAXTitleAttribute], values[kAXDescriptionAttribute]]
+                            .compactMap { $0 as? String }.first { !$0.isEmpty } ?? "")
+                }()
                 if labelsOnly {
-                    if !title.isEmpty, role != "AXHeading", values[kAXEnabledAttribute] as? Bool != false {
-                        let kind = values[kAXSubroleAttribute] as? String == "AXTabButton" ? "AXTab" : role
+                    let isEnabledVal = values[kAXEnabledAttribute] as? Bool ?? true
+                    let isDisclosureRole = role == "AXMenuButton" || role == "AXPopUpButton" || role == "AXDisclosureTriangle"
+                    var rawActions: CFArray?
+                    let axActions: [String] = (AXUIElementCopyActionNames(element, &rawActions) == .success ? (rawActions as? [String]) : nil) ?? []
+                    var capActions = [String]()
+                    if axActions.contains(kAXPressAction) { capActions.append("press") }
+                    if axActions.contains(kAXShowMenuAction) { capActions.append("show_menu") }
+                    let effectiveTitle: String = {
+                        if !title.isEmpty { return title }
+                        // Preserve unlabeled disclosure/menu controls when AX role + actions establish function.
+                        if isDisclosureRole && (!capActions.isEmpty) {
+                            let roleDesc = (attribute(element, kAXRoleDescriptionAttribute) as? String ?? "")
+                                .trimmingCharacters(in: .whitespacesAndNewlines)
+                            return roleDesc.isEmpty ? "Menu" : String(roleDesc.prefix(40))
+                        }
+                        return ""
+                    }()
+                    // Keep enabled controls, plus disabled dialog/sheet buttons (marked enabled=false) so
+                    // the host & planner know a button (e.g. Print with No Printer Selected) is disabled!
+                    let keepDisabledContext = !isEnabledVal && (surfaceOwner == "sheet" || container == "dialog" || container == "sheet") && role == "AXButton"
+                    if !effectiveTitle.isEmpty, role != "AXHeading", (isEnabledVal || keepDisabledContext) {
+                        let kind = isFilenameIconItem
+                            ? "AXIcon"
+                            : (values[kAXSubroleAttribute] as? String == "AXTabButton" ? "AXTab" : role)
+                        let effContainer = (isFilenameIconItem && container == "window") ? "icon grid" : container
+                        // For icon+label containers (e.g. Finder Icon View folders/files), aim at the
+                        // upper-middle icon graphic rather than the caption margin so drags & clicks hit squarely.
+                        let targetY: CGFloat = (isFilenameIconItem && clickRect.height >= 44 && clickRect.height <= 180)
+                            ? (clickRect.minY + clickRect.height * 0.40)
+                            : clickRect.midY
                         controlBounds.append(clickRect)
-                        controls.append([
-                            "label": title,
+                        var entry: [String: Any] = [
+                            "label": effectiveTitle,
                             "role": kind,
-                            "container": container,
+                            "container": effContainer,
+                            "owner": surfaceOwner,
                             "x": Int(clickRect.midX.rounded()),
-                            "y": Int(clickRect.midY.rounded())
-                        ])
+                            "y": Int(targetY.rounded()),
+                            "enabled": isEnabledVal,
+                            "ax_identity": AXIdentity(element)
+                        ]
+                        if !capActions.isEmpty { entry["actions"] = capActions }
+                        // For non-text popup buttons (e.g. Save dialog's `Where:` dropdown), expose the
+                        // currently selected option (never reads text fields/passwords!) so the LLM knows
+                        // the current destination (e.g. `tmp` vs `Downloads`) without guessing!
+                        if role == "AXPopUpButton",
+                           let rawSel = attribute(element, kAXValueAttribute) as? String {
+                            let cleanSel = rawSel.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !cleanSel.isEmpty && cleanSel.count <= 48 && cleanSel.caseInsensitiveCompare(effectiveTitle) != .orderedSame {
+                                entry["selected_value"] = cleanSel
+                            }
+                        }
+                        controls.append(entry)
+                        if isFilenameIconItem { continue }
                     }
                 } else {
                     var item: [String: Any] = [
@@ -1023,6 +1188,12 @@ private extension AgentPointer {
             guard !field, let children = values[kAXChildrenAttribute] as? [AXUIElement] else { continue }
             let clip = role == kAXScrollAreaRole ? (visible ?? viewport) : viewport
             guard !clip.isEmpty else { continue }
+            let childOwner: String
+            switch role {
+            case kAXSheetRole, "AXDialog": childOwner = "sheet"
+            case kAXMenuRole: childOwner = "menu"
+            default: childOwner = surfaceOwner
+            }
             let childContainer: String
             switch role {
             case kAXToolbarRole: childContainer = "toolbar"
@@ -1037,7 +1208,7 @@ private extension AgentPointer {
             }
             for child in children {
                 if pending.count >= maxNodes { reasons.insert(.nodeBudget); break }
-                pending.append((child, clip, childContainer))
+                pending.append((child, clip, childContainer, childOwner))
             }
         }
         if index < pending.count {
@@ -1283,6 +1454,7 @@ extension AgentPointer {
     /// AXPress (or AXConfirm / double-click activation for a row/cell).
     static func pressNativeControl(pid: pid_t, expectedFocus: AXIdentity, label: String,
                                    role expectedRole: String? = nil, activate: Bool = true, inspectOnly: Bool = false,
+                                   preferShowMenu: Bool = false,
                                    isCurrent: () -> Bool = { !Task.isCancelled }) throws -> (verb: String, point: CGPoint?) {
         let stale = Failure.actionUnavailable("The window changed. Nothing clicked.")
         guard AXIsProcessTrusted() else { throw Failure.accessibilityRequired }
@@ -1409,6 +1581,11 @@ extension AgentPointer {
             throw Failure.actionUnavailable("Couldn’t focus field “\(label)” via Accessibility.")
         }
 
+        if (preferShowMenu || !actionNames.contains(kAXPressAction)) && actionNames.contains(kAXShowMenuAction) {
+            let status = AXUIElementPerformAction(hit.element, kAXShowMenuAction as CFString)
+            guard status == .success else { throw Failure.actionFailed(status) }
+            return ("Opened menu", center)
+        }
         guard actionNames.contains(kAXPressAction) else {
             throw Failure.actionUnavailable("Control “\(label)” cannot be pressed via Accessibility.")
         }
@@ -1425,22 +1602,34 @@ extension AgentPointer {
         return attribute(root, "AXFullScreen") as? Bool == true
     }
 
-    /// Detects whether the focused window is a modal dialog/sheet or currently
-    /// presents a child AXSheet / AXDialog (by AX role/subrole, never by text).
+    /// Detects whether the focused or main window is a modal dialog/sheet or currently
+    /// presents a child AXSheet / AXDialog / AXModal (by AX attributes/role/subrole, never by text).
     static func hasSheetOrDialog(pid: pid_t) -> Bool {
         guard AXIsProcessTrusted() else { return false }
         let app = timed(AXUIElementCreateApplication(pid))
-        guard let root = try? focusedWindow(in: app, pid: pid) else { return false }
-        let role = attribute(root, kAXRoleAttribute) as? String ?? ""
-        let subrole = attribute(root, kAXSubroleAttribute) as? String ?? ""
-        if role == kAXSheetRole || subrole == kAXDialogSubrole || subrole == kAXSystemDialogSubrole || subrole == "AXSheet" {
-            return true
+        var roots = [AXUIElement]()
+        if let focused = try? focusedWindow(in: app, pid: pid) { roots.append(focused) }
+        if let main = elementAttribute(app, kAXMainWindowAttribute),
+           !roots.contains(where: { CFEqual($0, main) }) {
+            roots.append(main)
         }
-        if let children = attribute(root, kAXChildrenAttribute) as? [AXUIElement] {
-            for child in children.prefix(24) {
-                let cRole = attribute(child, kAXRoleAttribute) as? String ?? ""
-                let cSub = attribute(child, kAXSubroleAttribute) as? String ?? ""
-                if cRole == kAXSheetRole || cSub == kAXDialogSubrole || cSub == kAXSystemDialogSubrole {
+        guard !roots.isEmpty else { return false }
+        func isModalElement(_ el: AXUIElement) -> Bool {
+            if attribute(el, "AXModal") as? Bool == true { return true }
+            let role = attribute(el, kAXRoleAttribute) as? String ?? ""
+            let subrole = attribute(el, kAXSubroleAttribute) as? String ?? ""
+            return role == kAXSheetRole
+                || subrole == kAXDialogSubrole
+                || subrole == kAXSystemDialogSubrole
+                || subrole == "AXSheet"
+        }
+        for root in roots {
+            if isModalElement(root) { return true }
+            if let sheets = attribute(root, "AXSheets") as? [AXUIElement], !sheets.isEmpty {
+                return true
+            }
+            if let children = attribute(root, kAXChildrenAttribute) as? [AXUIElement] {
+                for child in children.prefix(32) where isModalElement(child) {
                     return true
                 }
             }
@@ -1629,12 +1818,44 @@ extension AgentPointer {
         let label: String
         let role: String
         let container: String
+        let owner: String
         let x: Int
         let y: Int
+        let enabled: Bool
+        let actions: [String]
+        let isDefault: Bool
+        let isCancel: Bool
+        let selectedValue: String?
+
+        init(
+            label: String,
+            role: String,
+            container: String,
+            owner: String = "window",
+            x: Int,
+            y: Int,
+            enabled: Bool = true,
+            actions: [String] = [],
+            isDefault: Bool = false,
+            isCancel: Bool = false,
+            selectedValue: String? = nil
+        ) {
+            self.label = label
+            self.role = role
+            self.container = container
+            self.owner = owner
+            self.x = x
+            self.y = y
+            self.enabled = enabled
+            self.actions = actions
+            self.isDefault = isDefault
+            self.isCancel = isCancel
+            self.selectedValue = selectedValue
+        }
     }
 
     /// Preserves every distinct visible exposed control in tree order (never merges duplicates),
-    /// carrying its real AX container role and verified Quartz center coordinates.
+    /// carrying its real AX container role, capability actions, default/cancel identity, and verified Quartz center coordinates.
     static func focusedStructuredControls(pid: pid_t, includeTitle: Bool = false) throws ->
         (focus: AXIdentity, controls: [StructuredControl], window: String, bounds: CGRect, reasons: [ScanReason]) {
         guard AXIsProcessTrusted() else { throw Failure.accessibilityRequired }
@@ -1646,15 +1867,97 @@ extension AgentPointer {
         let window = includeTitle && exposure(pid: pid, bounds: bounds)?.state == .visible
             ? attribute(root, kAXTitleAttribute) as? String ?? "" : ""
         guard try focusedIdentity(pid: pid) == focus else { throw Failure.windowNotFound }
-        let items: [StructuredControl] = snapshot.controls.compactMap { entry in
+        // Inspect live AppKit AXDefaultButton and AXCancelButton attributes on root + attached AXSheets
+        // so real macOS dialogs (where buttons expose role == "AXButton") carry exact commit/cancel identity.
+        var defaultIDs = [AXIdentity]()
+        var cancelIDs = [AXIdentity]()
+        var dialogContainers: [AXUIElement] = [root]
+        if let sheets = attribute(root, "AXSheets") as? [AXUIElement] {
+            dialogContainers.append(contentsOf: sheets.prefix(4))
+        }
+        for dc in dialogContainers {
+            if let defEl = elementAttribute(dc, kAXDefaultButtonAttribute) {
+                defaultIDs.append(AXIdentity(defEl))
+            }
+            if let canEl = elementAttribute(dc, kAXCancelButtonAttribute) {
+                cancelIDs.append(AXIdentity(canEl))
+            }
+        }
+        var items: [StructuredControl] = snapshot.controls.compactMap { entry -> StructuredControl? in
             guard let label = entry["label"] as? String else { return nil }
             let clean = label.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !clean.isEmpty else { return nil }
             let role = (entry["role"] as? String) ?? "AXControl"
             let container = (entry["container"] as? String) ?? "window"
+            let owner = (entry["owner"] as? String) ?? "window"
             let x = (entry["x"] as? Int) ?? 0
             let y = (entry["y"] as? Int) ?? 0
-            return StructuredControl(label: clean, role: role, container: container, x: x, y: y)
+            let enabled = (entry["enabled"] as? Bool) ?? true
+            let actions = (entry["actions"] as? [String]) ?? []
+            let axID = entry["ax_identity"] as? AXIdentity
+            let isDefault = (role == "AXDefaultButton") || (axID.map { defaultIDs.contains($0) } ?? false)
+            let isCancel = (role == "AXCancelButton") || (axID.map { cancelIDs.contains($0) } ?? false)
+            let selectedValue = entry["selected_value"] as? String
+            return StructuredControl(
+                label: clean, role: role, container: container, owner: owner, x: x, y: y,
+                enabled: enabled, actions: actions, isDefault: isDefault, isCancel: isCancel,
+                selectedValue: selectedValue
+            )
+        }
+        // Surface live open transient popup menus (e.g. Print sheet's `PDF ▾` NSMenu) that macOS
+        // attaches to AXApplication OR to a sheet/AXMenuButton/AXPopUpButton, even when the popup
+        // menu extends below `bounds.maxY`! Each item is still strictly verified uncovered.
+        var openMenus = [AXUIElement]()
+        if let appChildren = attribute(app, kAXChildrenAttribute) as? [AXUIElement] {
+            for child in appChildren.prefix(16) {
+                if (attribute(child, kAXRoleAttribute) as? String) == kAXMenuRole {
+                    openMenus.append(child)
+                }
+            }
+        }
+        // Bounded shallow walk inside `root` for an active popup AXMenu attached to a sheet or button.
+        let menuSearchStart = ContinuousClock.now
+        var menuQueue: [AXUIElement] = [root]
+        var mqIdx = 0
+        while mqIdx < menuQueue.count && mqIdx < 160 && menuSearchStart.duration(to: .now) < .milliseconds(35) {
+            let el = menuQueue[mqIdx]; mqIdx += 1
+            let elRole = attribute(el, kAXRoleAttribute) as? String ?? ""
+            if elRole == kAXMenuRole {
+                openMenus.append(el)
+                continue
+            }
+            if elRole == kAXTextFieldRole || elRole == kAXTextAreaRole || elRole == "AXWebArea" { continue }
+            if let kids = attribute(el, kAXChildrenAttribute) as? [AXUIElement] {
+                for k in kids {
+                    if menuQueue.count >= 160 { break }
+                    menuQueue.append(k)
+                }
+            }
+        }
+        if !openMenus.isEmpty {
+            let parentExposure = exposure(pid: pid, bounds: bounds)
+            var seenMenuLabels = Set(items.filter { $0.container == "menu" }.map { "\($0.label)@\($0.x),\($0.y)" })
+            for menu in openMenus.prefix(8) {
+                if let menuChildren = attribute(menu, kAXChildrenAttribute) as? [AXUIElement] {
+                    for mi in menuChildren.prefix(32) {
+                        let mRole = attribute(mi, kAXRoleAttribute) as? String ?? ""
+                        guard mRole == kAXMenuItemRole else { continue }
+                        if attribute(mi, kAXEnabledAttribute) as? Bool == false { continue }
+                        let title = ((attribute(mi, kAXTitleAttribute) as? String) ?? "")
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !title.isEmpty, let f = try? frame(of: mi), !f.isEmpty else { continue }
+                        let center = CGPoint(x: f.midX, y: f.midY)
+                        let uncovered = (parentExposure?.contains(f) == true)
+                            || isPointInOwnedTransientOverlay(pid: pid, point: center, parentBounds: bounds)
+                        guard uncovered else { continue }
+                        let cx = Int(center.x.rounded()), cy = Int(center.y.rounded())
+                        let key = "\(title)@\(cx),\(cy)"
+                        if seenMenuLabels.insert(key).inserted {
+                            items.append(StructuredControl(label: title, role: mRole, container: "menu", owner: "menu", x: cx, y: cy))
+                        }
+                    }
+                }
+            }
         }
         return (focus, items, window, bounds, snapshot.reasons)
     }
