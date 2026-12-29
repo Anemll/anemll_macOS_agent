@@ -5747,6 +5747,31 @@ final class VoiceAgentLoop {
                             }
                         }
 
+                        // Honest browser OCR-click navigation signal: if clicking an OCR anchor in a browser
+                        // left the exact same window and active tab title (e.g. still on search results),
+                        // inform the planner explicitly so it retries clicking the actual link/title rather
+                        // than falsely claiming a new page or video opened.
+                        if snapshot.appProfile == "browser",
+                           case .click(_, _, let clickedAnchorID, _) = call, clickedAnchorID != nil,
+                           after.frontPID == snapshot.frontPID,
+                           after.frontWindow == snapshot.frontWindow,
+                           !after.environment.hasSheetOrDialog,
+                           after.environment.hasOpenMenu != true {
+                            let beforeTab = snapshot.tabs.first(where: \.active)?.title ?? ""
+                            let afterTab = after.tabs.first(where: \.active)?.title ?? ""
+                            if beforeTab == afterTab {
+                                let pageLabel = afterTab.isEmpty ? after.frontWindow : afterTab
+                                if !uiChanged {
+                                    CCTrace.event("agent.browser_click_no_nav", ["step": step, "ui_changed": 0])
+                                    receipts.append("Note: active browser tab is still “\(pageLabel)” with no page change — the OCR click may have hit non-clickable text; click the actual link/title before claiming navigation succeeded.")
+                                    if stepDone && step < stepLimit { stepDone = false }
+                                } else if !stepDone {
+                                    CCTrace.event("agent.browser_click_no_nav", ["step": step, "ui_changed": 1])
+                                    receipts.append("Note: active browser tab title is still “\(pageLabel)” (no page navigation detected yet). Confirm the page actually navigated before claiming a new page or video opened.")
+                                }
+                            }
+                        }
+
                         // A->B->A No-Progress Cycle Guard: if a click/menu action repeats on the exact
                         // same unchanged UI state (`!uiChanged && sceneRevision unchanged`) twice without
                         // making progress (e.g. clicking an opener -> read_screen -> clicking opener again),

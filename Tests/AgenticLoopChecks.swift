@@ -4125,6 +4125,58 @@ struct AgenticLoopChecks {
                 utterance: "scrub back until you see video editor", before: partialBefore, after: partialBefore,
                 stepVerified: true, hasPendingChecklist: false, isQuestion: false, actionsCompleted: 1
             ), "'until ...' visual-search scrub must NEVER auto-complete on set_slider")
+
+            // (8v) Browser OCR-click with unchanged tab title & unchanged UI must refuse premature done:true
+            //      and surface the honest "active browser tab is still ..." note so Qwen clicks the real link.
+            let navLoop = VoiceAgentLoop()
+            var navStep = 0
+            var navClickedAnchor = 0
+            var sawNoNavNote = false
+            navLoop.transport = { body, _ in
+                navStep += 1
+                let bodyStr = String(data: body, encoding: .utf8) ?? ""
+                if bodyStr.contains("active browser tab is still") { sawNoNavNote = true }
+                switch navStep {
+                case 1:
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"read_screen\",\"scope\":\"window\",\"done\":false}"}}]}"#.utf8)
+                case 2:
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"click\",\"target\":\"OpenAI\",\"anchor_id\":23,\"done\":false}"}}]}"#.utf8)
+                case 3:
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"read_screen\",\"scope\":\"window\",\"done\":false}"}}]}"#.utf8)
+                default:
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"click\",\"target\":\"Meet Skydive in ChatGPT\",\"anchor_id\":24,\"done\":true}"}}]}"#.utf8)
+                }
+            }
+            var navOpened = false
+            let navRT = AgentToolRuntime(
+                observe: { _ in
+                    let title = navOpened ? "Meet Skydive in ChatGPT - YouTube" : "official OpenAI Skydive video - YouTube"
+                    return AgentWorldSnapshot(
+                        frontApp: "Google Chrome", appProfile: "browser", frontWindow: title,
+                        environment: .init(readability: "readable", embeddedSurface: false, hasSheetOrDialog: false),
+                        tabs: [.init(index: 1, title: title, active: true)],
+                        controls: [], runningApps: ["Google Chrome"], installedApps: [],
+                        frontPID: 829, frontWindowID: 8290, sceneRevision: navOpened ? 2 : 1
+                    )
+                },
+                readScreen: { _ in
+                    [.init(id: 23, text: "OpenAI", x: 300, y: 400),
+                     .init(id: 24, text: "Meet Skydive in ChatGPT", x: 400, y: 360)]
+                },
+                execute: { call, _, _ in
+                    if case .click(_, _, let aid, _) = call {
+                        navClickedAnchor = aid ?? 0
+                        if aid == 24 { navOpened = true }
+                    }
+                    return "Clicked"
+                },
+                confirm: { _, _ in true },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            _ = try await navLoop.run("open video", server: .m5, runtime: navRT, useLocalGemma: false)
+            precondition(sawNoNavNote && navClickedAnchor == 24 && navOpened,
+                         "Unchanged browser tab after OCR click must surface no-nav note and retry until real video link opens (note=\(sawNoNavNote), anchor=\(navClickedAnchor), opened=\(navOpened))")
         }
 
         print("AgenticLoopChecks: instant layer, guided step-by-step Yes/No mode, imperative-only negation guard (incl. contrastive X-not-Y), rolling 24s audio window, in-player media verification, Installer/ModelManager + slim JeffV4 + SHA-256 + RAM profile, continuous salience-weighted World Model memory, request identity (35B new/continue/retry), question click-block, bare-homepage & multi-clause & residual-goal continuation, 20-step/16-vision iterative video scrub + un-gridded describe Vision + set_slider/drag/click_at + .noText local Vision, browser-aware open_url + press_key count, Jeff v4 hierarchical schema + EmbeddingGemma 2 hybrid semantic shortlist, SecretRedactor pixel masking, configurable URL API + Keychain/payload/fallback checks, focusedContainer verification, resume from verified step, privacy-safe StepRecord history, DeltaSnapshot cleared/coverage/jitter/window diffs, treeFingerprint + outcome-specific verification + Gemma step 5+ full-snapshot compaction + calm-settle + mismatch hooks, offline local Gemma 4 E2B planner fallback + Qwen-outage failover, window transition OCR reset, dynamic read_screen re-observation, Phase 2B balanced-Jeff fast-path (literal/semantic/escalation/confirm), append-only cross-turn KV prefix cache, Workflow-v2 (Qwen race, GoalChecklist, Blocked-State Guard, Artifact Identity, Wait loop, Jeff Sub-Goal Ranker, Active Menu Surface + Split Button + Bound Target Identity + WF5 Surface-Owner/Region + 36-Control Anchor Survival + Save Destination Guard + Cross-Surface Drag), Qwen activity indicator, post-confirmation continuation, parallel Jeff, Whisper hints, Safari active-tab verify, Order History & Delete safety, look_at_screen Vision + anti-hallucination gate, privacy gate, M5->M6B failover, safety gates, and 22-tool JSON loop passed")
