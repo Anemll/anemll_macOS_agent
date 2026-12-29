@@ -4397,6 +4397,19 @@ struct AgenticLoopChecks {
                 before: notesBefore, after: notesAfter,
                 stepVerified: true, hasPendingChecklist: false, isQuestion: false, actionsCompleted: 1
             ), "Compound 'Open Notes and ...' must NOT auto-complete on step 1")
+
+            // Topology-tolerant controls_delta: adding/removing 1 tail control on an 8-control window
+            // must emit compact controls_delta + controls_removed without re-sending unchanged c1..c6.
+            let prev8 = (1...8).map { i in
+                AgentWorldSnapshot.ControlItem(id: "c\(i)", label: "Item \(i)", role: "AXButton", x: i * 30, y: 100)
+            }
+            var next8 = Array(prev8.prefix(7))
+            next8.append(AgentWorldSnapshot.ControlItem(id: "c9", label: "Captions", role: "AXButton", x: 270, y: 100))
+            let sPrev8 = AgentWorldSnapshot(frontApp: "Google Chrome", frontWindow: "YouTube", tabs: [], controls: prev8, runningApps: [], installedApps: [], frontPID: 42, frontWindowID: 7)
+            let sNext8 = AgentWorldSnapshot(frontApp: "Google Chrome", frontWindow: "YouTube", tabs: [], controls: next8, runningApps: [], installedApps: [], frontPID: 42, frontWindowID: 7)
+            let tailDelta = VoiceAgentLoop.encodeDeltaJSON(current: sNext8, previous: sPrev8)
+            precondition(tailDelta.contains("\"controls_delta\"") && tailDelta.contains("\"Captions\"") && tailDelta.contains("\"controls_removed\":[\"c8\"]") && !tailDelta.contains("\"Item 1\""),
+                         "Tail control add/remove must emit compact controls_delta + controls_removed: \(tailDelta)")
         }
 
         print("AgenticLoopChecks: instant layer, guided step-by-step Yes/No mode, imperative-only negation guard (incl. contrastive X-not-Y), rolling 24s audio window, in-player media verification, Installer/ModelManager + slim JeffV4 + SHA-256 + RAM profile, continuous salience-weighted World Model memory, request identity (35B new/continue/retry), question click-block, bare-homepage & multi-clause & residual-goal continuation, 20-step/16-vision iterative video scrub + un-gridded describe Vision + set_slider/drag/click_at + .noText local Vision, browser-aware open_url + press_key count, Jeff v4 hierarchical schema + EmbeddingGemma 2 hybrid semantic shortlist, SecretRedactor pixel masking, configurable URL API + Keychain/payload/fallback checks, focusedContainer verification, resume from verified step, privacy-safe StepRecord history, DeltaSnapshot cleared/coverage/jitter/window diffs, treeFingerprint + outcome-specific verification + Gemma step 5+ full-snapshot compaction + calm-settle + mismatch hooks, offline local Gemma 4 E2B planner fallback + Qwen-outage failover, window transition OCR reset, dynamic read_screen re-observation, Phase 2B balanced-Jeff fast-path (literal/semantic/escalation/confirm), append-only cross-turn KV prefix cache, Workflow-v2 (Qwen race, GoalChecklist, Blocked-State Guard, Artifact Identity, Wait loop, Jeff Sub-Goal Ranker, Active Menu Surface + Split Button + Bound Target Identity + WF5 Surface-Owner/Region + 36-Control Anchor Survival + Save Destination Guard + Cross-Surface Drag), Qwen activity indicator, post-confirmation continuation, parallel Jeff, Whisper hints, Safari active-tab verify, Order History & Delete safety, look_at_screen Vision + anti-hallucination gate, privacy gate, M5->M6B failover, safety gates, and 22-tool JSON loop passed")

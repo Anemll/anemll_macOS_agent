@@ -3391,6 +3391,7 @@ final class VoiceAgentLoop {
         let axPartial: Bool?
         let controls: [AgentWorldSnapshot.ControlItem]?
         let controlsDelta: [AgentWorldSnapshot.ControlItem]?
+        let controlsRemoved: [String]?
         let controlsUnchanged: Bool?
         let controlsCleared: Bool?
         let menus: [String]?
@@ -3415,6 +3416,7 @@ final class VoiceAgentLoop {
             case axPartial = "ax_partial"
             case controls, menus, windows
             case controlsDelta = "controls_delta"
+            case controlsRemoved = "controls_removed"
             case controlsUnchanged = "controls_unchanged"
             case controlsCleared = "controls_cleared"
             case runningApps = "running_apps"
@@ -3445,30 +3447,26 @@ final class VoiceAgentLoop {
         let menusChanged = current.menus != previous.menus
         let tabsCleared = !previous.tabs.isEmpty && current.tabs.isEmpty
         let controlsCleared = !previous.controls.isEmpty && current.controls.isEmpty
-        // Per-control delta optimization: when the surface and control topology (id/label/role/pos)
-        // are unchanged and only state/value fields (e.g. a live playback slider) changed on a small
-        // subset of controls, emit only `controls_delta` instead of re-sending all 36 unchanged controls.
-        let controlsDeltaOnly: [AgentWorldSnapshot.ControlItem]? = {
+        // Per-control ID-keyed delta optimization: when the surface is unchanged and only a small
+        // subset of controls changed state/value or appeared/disappeared at the tail (keeping all
+        // other control_ids intact), emit `controls_delta` (+ `controls_removed`) instead of
+        // re-sending all 36 unchanged controls (~1,050 tokens). If an early-list shift renumbers
+        // control_ids, `totalDiff` exceeds 8 and we safely fall back to sending full `controls`.
+        let controlsDeltaPair: (changed: [AgentWorldSnapshot.ControlItem], removed: [String])? = {
             guard !surfaceChanged, !controlsCleared, controlsChanged,
-                  !current.controls.isEmpty,
-                  current.controls.count == previous.controls.count else { return nil }
-            var changed: [AgentWorldSnapshot.ControlItem] = []
-            for (cur, prev) in zip(current.controls, previous.controls) {
-                guard cur.id == prev.id,
-                      cur.label == prev.label,
-                      cur.role == prev.role,
-                      cur.container == prev.container,
-                      cur.owner == prev.owner,
-                      cur.pos == prev.pos,
-                      cur.order == prev.order else { return nil }
-                if !cur.matchesPrompt(prev) {
-                    changed.append(cur)
-                }
+                  !current.controls.isEmpty, !previous.controls.isEmpty else { return nil }
+            let prevByID = Dictionary(previous.controls.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            let curIDs = Set(current.controls.map(\.id))
+            let changed = current.controls.filter { cur in
+                guard let prev = prevByID[cur.id] else { return true }
+                return !cur.matchesPrompt(prev)
             }
-            guard !changed.isEmpty, changed.count <= 4, changed.count * 2 < current.controls.count else {
+            let removed = previous.controls.filter { !curIDs.contains($0.id) }.map(\.id)
+            let totalDiff = changed.count + removed.count
+            guard totalDiff > 0, totalDiff <= 8, totalDiff * 2 < max(current.controls.count, previous.controls.count) else {
                 return nil
             }
-            return changed
+            return (changed, removed)
         }()
         let delta = DeltaSnapshot(
             frontApp: current.frontApp,
@@ -3484,8 +3482,9 @@ final class VoiceAgentLoop {
             tabsCleared: tabsCleared ? true : nil,
             tabCoverage: (surfaceChanged || current.tabCoverage != previous.tabCoverage) ? current.tabCoverage : nil,
             axPartial: (surfaceChanged || current.axPartial != previous.axPartial) ? current.axPartial : nil,
-            controls: (surfaceChanged || (controlsChanged && controlsDeltaOnly == nil)) && !current.controls.isEmpty ? current.controls : nil,
-            controlsDelta: controlsDeltaOnly,
+            controls: (surfaceChanged || (controlsChanged && controlsDeltaPair == nil)) && !current.controls.isEmpty ? current.controls : nil,
+            controlsDelta: controlsDeltaPair?.changed.isEmpty == false ? controlsDeltaPair?.changed : nil,
+            controlsRemoved: controlsDeltaPair?.removed.isEmpty == false ? controlsDeltaPair?.removed : nil,
             controlsUnchanged: (!surfaceChanged && !controlsChanged && !controlsCleared) ? true : nil,
             controlsCleared: controlsCleared ? true : nil,
             menus: surfaceChanged || menusChanged ? current.menus : nil,
