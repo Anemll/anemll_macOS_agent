@@ -10,6 +10,8 @@
 
 Requires an Apple silicon Mac running macOS 27 or later. The app is signed by Anemll LLC, notarized by Apple and includes ANEMLL Forge.
 
+⭐ If Agent Host saves you time, click **Star** at the top of this page to help other Mac users find it.
+
 ## Quick start
 
 1. Open the disk image, drag **AnemllAgentHost.app** into **Applications**, then launch it. Open **Setup & Models…** from the menu bar.
