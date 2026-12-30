@@ -343,6 +343,7 @@ final class VoiceControl: ObservableObject {
     @Published private(set) var phase: Phase = .idle
     var showPanel: (() -> Void)?
     var showPanelPassive: (() -> Void)?
+    var showPanelCollapsed: (() -> Void)?
     var isPanelVisible: (() -> Bool)?
     var closePanel: (() -> Void)?
     var collapseHUDOnMute: (() -> Void)?
@@ -518,7 +519,7 @@ final class VoiceControl: ObservableObject {
     }
     private var comparison: Comparison?
     private let execute: @MainActor (VoiceCommand, PiVoiceTarget?) async throws -> String
-    private lazy var shortcut = VoiceHotKey(hotKeyID: 1, toggle: { [weak self] in self?.toggle() })
+    private lazy var shortcut = VoiceHotKey(hotKeyID: 1, toggle: { [weak self] in self?.toggle(fromShortcut: true) })
     private lazy var pushToTalk = VoiceHotKey(
         hotKeyID: 2,
         toggle: { [weak self] in self?.pushToTalkDown() },
@@ -1170,9 +1171,9 @@ final class VoiceControl: ObservableObject {
         } catch { status = error.localizedDescription }
     }
 
-    func toggle() {
+    func toggle(fromShortcut: Bool = false) {
         if voiceSession { dismiss() }
-        else if phase == .idle { begin() }
+        else if phase == .idle { begin(startCollapsed: fromShortcut && autoCollapseHUD) }
         else { cancel() }
     }
 
@@ -1196,6 +1197,16 @@ final class VoiceControl: ObservableObject {
         pushToTalkBackground = wasHidden
         pushToTalkReleasedEarly = false
         begin(pushToTalk: true, background: wasHidden)
+        if useAgenticLoop, qwenTest, let runtime = agentToolRuntime {
+            let server = qwenServer
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(180))
+                guard let self, self.pushToTalkHolding, self.qwenTest, self.qwenServer == server else { return }
+                let snap = await runtime().observe("")
+                guard self.pushToTalkHolding, self.qwenServer == server else { return }
+                self.agentLoop.prewarmSnapshotForPTT(snapshot: snap, server: server)
+            }
+        }
     }
 
     /// Push-to-Command key released: stops the mic immediately, transcribes the held clip
@@ -1883,6 +1894,7 @@ final class VoiceControl: ObservableObject {
         switch reply {
         case .decline:
             if let turn = question.measurement { jeff?.reportIntent(turn,false) }
+            agentLoop.cancelPendingTask()
             CCTrace.event("clarify.declined")
             return "Cancelled. Nothing changed."
         case .unclear:
@@ -1961,10 +1973,10 @@ final class VoiceControl: ObservableObject {
         status = message
     }
 
-    private func begin(pushToTalk: Bool = false, background: Bool = false) {
+    private func begin(pushToTalk: Bool = false, background: Bool = false, startCollapsed: Bool = false) {
         // Clicking the mic is a valid way to answer an on-screen typed offer.
         if !panelOpen || !transcript.isEmpty { forgetQuestion() }
-        CCTrace.event("mic.start", ["ptt": pushToTalk ? 1 : 0, "bg": background ? 1 : 0])
+        CCTrace.event("mic.start", ["ptt": pushToTalk ? 1 : 0, "bg": background ? 1 : 0, "pill": startCollapsed ? 1 : 0])
         reset(hideExistingReply: !(pushToTalk && background))
         replyTurnID = UUID()
         lastDisplayedPartial = nil
@@ -1982,6 +1994,8 @@ final class VoiceControl: ObservableObject {
             // Stay transparent: keep the hidden Command Panel closed and show only
             // the lightweight floating ReplyBubble pill while holding/executing.
             emitReply("Hold \(pushToTalkDisplay) · Listening…", phase: .listening)
+        } else if startCollapsed {
+            (showPanelCollapsed ?? showPanelPassive ?? showPanel)?()
         } else if pushToTalk {
             (showPanelPassive ?? showPanel)?()
         } else {
@@ -2022,11 +2036,21 @@ final class VoiceControl: ObservableObject {
         }
     }
 
+    private func clearLivePartialBubbleIfNeeded() {
+        guard lastDisplayedPartial != nil else { return }
+        lastDisplayedPartial = nil
+        if !awaitingAnswer && !isAutoScrolling {
+            hideReply?()
+        }
+    }
+
     // Keep the existing panel, reply and any explicit confirmation. Reopening
     // the panel here would take keyboard focus back from the user's app.
     private func nextUtterance() {
         guard (voiceSession || pushToTalkOneShot || listeningForPendingAnswer || autoScrollListening), panelOpen else { return }
         generation = UUID()
+        lastDisplayedPartial = nil
+        replyTurnID = UUID()
         releaseSpeech()
         transcript = ""
         ending = nil
@@ -2321,15 +2345,16 @@ final class VoiceControl: ObservableObject {
             }
             let common = zip(self.previousPartialWords,words).prefix(while:==).map(\.0)
             self.previousPartialWords = words
+            let showLiveBubble = (self.pushToTalkBackground && self.pushToTalkHolding) || (self.hudCollapsed && self.voiceSession)
             if self.transcript.isEmpty {
-                if self.pending == nil && !self.isAutoScrolling && !(self.pushToTalkBackground && self.pushToTalkHolding) {
+                if self.pending == nil && !self.isAutoScrolling && !showLiveBubble {
                     self.hideReply?()
                 }
                 self.clearTabChoice()
                 self.outcome = .ready
             }
             if self.transcript != text { self.transcript = text }
-            if self.pushToTalkBackground && self.pushToTalkHolding && self.lastDisplayedPartial != text {
+            if showLiveBubble && !self.awaitingAnswer && !self.isAutoScrolling && self.lastDisplayedPartial != text {
                 self.lastDisplayedPartial = text
                 self.emitReply(text, phase: .listening)
             }
@@ -2523,6 +2548,7 @@ final class VoiceControl: ObservableObject {
                 // Drain the clip so the next timer tick cannot decode the
                 // same silence again. Do not clear an outstanding offer.
                 CCTrace.event("whisper.hallucination_ignored")
+                clearLivePartialBubbleIfNeeded()
                 nextUtterance()
             } else if isAmbientNoiseBlip {
                 transcript = ""
@@ -2530,6 +2556,7 @@ final class VoiceControl: ObservableObject {
                     "chars": trimmedText.count,
                     "confidence_pct": reading.confidence.isFinite ? Int(min(1, max(0, reading.confidence)) * 100) : 0,
                 ])
+                clearLivePartialBubbleIfNeeded()
                 nextUtterance()
             } else if draftInProgress || VoiceCommand.isDictation(text) {
                 transcript = ""
@@ -2556,6 +2583,7 @@ final class VoiceControl: ObservableObject {
                     "confidence_pct": reading.confidence.isFinite ? Int(min(1, max(0, reading.confidence)) * 100) : 0,
                 ])
                 status = "Didn’t catch that — listening…"
+                clearLivePartialBubbleIfNeeded()
                 nextUtterance()
             }
             return
@@ -2564,6 +2592,7 @@ final class VoiceControl: ObservableObject {
         if Self.isWhisperHintEcho(text, hints: lastWhisperHints) {
             transcript = ""
             CCTrace.event("whisper.hint_echo_ignored", ["chars": text.count])
+            clearLivePartialBubbleIfNeeded()
             nextUtterance()
             return
         }
@@ -2793,14 +2822,19 @@ final class VoiceControl: ObservableObject {
         let previous = transcript
         let stableFor = lastRevision.duration(to:.now)
         if text != previous {
+            let showLiveBubble = hudCollapsed && voiceSession && !awaitingAnswer && !isAutoScrolling
             if previous.isEmpty {
-                hideReply?()
+                if !showLiveBubble { hideReply?() }
                 clearTabChoice()
                 outcome = .ready
             }
             lastRevision = .now
             checkedLaunch = nil
             transcript = text
+            if showLiveBubble && !final && lastDisplayedPartial != text {
+                lastDisplayedPartial = text
+                emitReply(text, phase: .listening)
+            }
             if phase == .listening {
                 if VoiceCommand.isDictation(text) {
                     status = "Pi draft · Pause, say “over”, then pause."
@@ -2957,6 +2991,7 @@ final class VoiceControl: ObservableObject {
         piTarget = nil
         outcome = .ready
         status = listeningHint
+        clearLivePartialBubbleIfNeeded()
         if voiceSession { nextUtterance() }
         else { phase = .idle }
     }
@@ -2969,6 +3004,7 @@ final class VoiceControl: ObservableObject {
         transcript = ""
         piTarget = nil
         outcome = .success
+        lastDisplayedPartial = nil
         self.status = status
         let shouldAutoListenForAnswer = !voiceSession && awaitingAnswer && lastTurnWasPushToTalk &&
             whisper != nil && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
@@ -2995,6 +3031,7 @@ final class VoiceControl: ObservableObject {
     // available for review, since delivery may have happened before an error.
     private func commandFailed(_ message: String) {
         let wasBackground = pushToTalkBackground
+        lastDisplayedPartial = nil
         forgetQuestion()
         CCTrace.event("turn.stopped",CCTrace.turn == generation ? ["ms":CCTrace.milliseconds(since:turnStarted)] : [:],turn:generation)
         guard voiceSession, !VoiceCommand.isDictation(transcript) else {
@@ -3261,10 +3298,16 @@ final class VoiceControl: ObservableObject {
     /// "why it cannot ..."), additive contrasts ("not just ..."), and "No, <positive instruction>" corrections
     /// so the planner can recover from incomplete or wrong steps on any app or site.
     static func isImperativeNegation(_ text: String) -> Bool {
-        if VoiceCommand.isQuestion(text) { return false }
+        imperativeNegationReason(text) != nil
+    }
+
+    /// Returns the exact negation/abort word or phrase that blocked `text` before planning,
+    /// or `nil` when the utterance is allowed through (powers explicit `Why` & reply flagging).
+    static func imperativeNegationReason(_ text: String) -> String? {
+        if VoiceCommand.isQuestion(text) { return nil }
         let normAll = TabQuery.instructionWords(text)
         let leadWords = normAll.split(separator: " ")
-        guard !leadWords.isEmpty else { return false }
+        guard !leadWords.isEmpty else { return nil }
         let isPayloadEntry = leadWords.first.map {
             ["type", "write", "paste", "copy", "clipboard", "put", "say"].contains($0)
         } == true
@@ -3292,10 +3335,21 @@ final class VoiceControl: ObservableObject {
         let words = stripped.split(separator: " ")
         let wordSet = Set(words)
         // Never swallow explicit UI dialog-dismissal commands ("cancel this dialog", "click cancel",
-        // "you have File dialog open, cancel it") as an agent-abort negation.
+        // "you have File dialog open, cancel it") or compound redirect commands ("cancel that and
+        // use stored connection", "cancel it, open Safari") as a pure agent-abort negation.
         let uiCancelContext: Set<Substring> = ["dialog", "dialogue", "sheet", "popup", "prompt", "window", "button", "alert", "file"]
+        let hasPositiveRedirectAfterCancel: Bool = {
+            guard let idx = words.firstIndex(of: "cancel") else { return false }
+            let afterCancel = words.dropFirst(idx + 1)
+            if let sep = afterCancel.firstIndex(where: { $0 == "and" || $0 == "then" }) {
+                let tail = afterCancel.dropFirst(afterCancel.distance(from: afterCancel.startIndex, to: sep) + 1)
+                return tail.count >= 2 && Set(tail).isDisjoint(with: ["don", "dont", "never", "stop", "cancel", "no", "not"])
+            }
+            return false
+        }()
         let isUICancelCommand = wordSet.contains("cancel") && (
             !wordSet.isDisjoint(with: uiCancelContext)
+                || hasPositiveRedirectAfterCancel
                 || stripped.contains("click cancel")
                 || stripped.contains("press cancel")
                 || stripped.contains("hit cancel")
@@ -3313,7 +3367,7 @@ final class VoiceControl: ObservableObject {
                 || stripped.contains("press stop")
                 || stripped.contains("hit stop"))
         var imperativeBlockers: Set<Substring> = [
-            "don", "dont", "never", "without", "avoid", "stop", "cancel",
+            "don", "dont", "never", "avoid", "stop", "cancel",
             "won", "wont", "shouldn", "shouldnt"
         ]
         if isUICancelCommand {
@@ -3322,22 +3376,29 @@ final class VoiceControl: ObservableObject {
         if isConditionalOrUIStop {
             imperativeBlockers.remove("stop")
         }
-        if !wordSet.isDisjoint(with: imperativeBlockers) { return true }
+        if let hit = words.first(where: { imperativeBlockers.contains($0) }) {
+            switch hit {
+            case "don", "dont": return "don't"
+            case "won", "wont": return "won't"
+            case "shouldn", "shouldnt": return "shouldn't"
+            default: return String(hit)
+            }
+        }
         // Standalone "no" or clause-leading "no ..." (after positive follow-up stripping above)
         // is a refusal, whereas mid-sentence "there is no sound" is descriptive.
-        if words == ["no"] || words.first == "no" { return true }
+        if words == ["no"] || words.first == "no" { return "no" }
         // Bare "not" is only an imperative prohibition when clause-initial ("not that", "not now")
         // or immediately following a modal/prohibition auxiliary ("do not", "please not", "should not"),
         // NOT in contrastive corrections like "it's all in podcast, not in all podcast" or "open Safari not Chrome".
-        if words.first == "not" { return true }
+        if words.first == "not" { return "not" }
         let prohibitionAux: Set<Substring> = [
             "do", "please", "better", "rather", "lets", "let",
             "should", "will", "would", "must", "shall"
         ]
         for i in 1..<words.count where words[i] == "not" {
-            if prohibitionAux.contains(words[i - 1]) { return true }
+            if prohibitionAux.contains(words[i - 1]) { return "\(words[i - 1]) not" }
         }
-        return false
+        return nil
     }
 
     private static func actionPromptVerb(for role: String?) -> String {
@@ -3613,6 +3674,10 @@ final class VoiceControl: ObservableObject {
                          uncertainASR: Bool = false, fromPushToTalk: Bool = false, fromUI: Bool = false) {
         logText(whisperInput ? "speech.command" : "panel.command",text)
         listeningForPendingAnswer = false
+        if !fromPushToTalk && hudCollapsed && voiceSession && !awaitingAnswer && !isAutoScrolling && !text.isEmpty {
+            lastDisplayedPartial = text
+            emitReply("\(text)…", phase: .processing)
+        }
         if isAutoScrolling && handleAutoScrollVoice(text, isPartial: false) {
             releaseSpeech()
             if voiceSession || autoScrollListening {
@@ -3731,7 +3796,7 @@ final class VoiceControl: ObservableObject {
                     // Universal imperative-only pre-loop negation guard (blocks "don't/do not/never/stop/cancel",
                     // allows past-tense failure feedback like "you didn't search ..." and explicit UI dialog
                     // dismissal like "cancel this dialog"). If auto-scroll is active, "stop" halts scrolling immediately.
-                    if Self.isImperativeNegation(text) {
+                    if let negTrigger = Self.imperativeNegationReason(text) {
                         if isAutoScrolling {
                             stopAutoScroll(reason: "Stopped scrolling.")
                             complete("Stopped scrolling.", status: "Stopped scrolling.")
@@ -3740,10 +3805,10 @@ final class VoiceControl: ObservableObject {
                         CCTrace.event("route.negation")
                         agentLoop.recordRejectedCommand(
                             utterance: text,
-                            reason: "Blocked before planning (negation/abort guard) — No matching action. Nothing changed. Use Edit to rephrase.",
+                            reason: "Blocked by negation guard (matched “\(negTrigger)”) before planning. Nothing changed — click Edit to rephrase.",
                             app: VoiceActions.foregroundApplication()?.localizedName ?? ""
                         )
-                        throw VoiceFailure("No matching action. Nothing changed.")
+                        throw VoiceFailure("No matching action — blocked by negation guard (“\(negTrigger)”). Nothing changed.")
                     }
                     stopOpinion()
                     qwen.reset()
@@ -4008,14 +4073,14 @@ final class VoiceControl: ObservableObject {
                 // Start in parallel with local reads. Only the local handler
                 // receives a command, confirmation or a reference to an app.
                 if !draft, !question,
-                   !Set(TabQuery.instructionWords(text).split(separator:" ")).isDisjoint(with:["not","no","never","don","dont","without","avoid","stop","cancel"]) {
+                   let negTrigger = Self.imperativeNegationReason(text) {
                     CCTrace.event("route.negation")
                     agentLoop.recordRejectedCommand(
                         utterance: text,
-                        reason: "Blocked before planning (negation/abort guard) — No matching action. Nothing changed. Use Edit to rephrase.",
+                        reason: "Blocked by negation guard (matched “\(negTrigger)”) before planning. Nothing changed — click Edit to rephrase.",
                         app: VoiceActions.foregroundApplication()?.localizedName ?? ""
                     )
-                    throw VoiceFailure("No matching action. Nothing changed.")
+                    throw VoiceFailure("No matching action — blocked by negation guard (“\(negTrigger)”). Nothing changed.")
                 }
                 let remote = consult(text,question:question && tabs == nil)
                 let canRead = !qwenTest || GemmaClassifier.hasWeights(folder)

@@ -75,6 +75,10 @@ import Combine
             self?.popover.performClose(nil)
             self?.commandPanel.present(makeKey: false)
         }
+        viewModel.voice.showPanelCollapsed = { [weak self] in
+            self?.popover.performClose(nil)
+            self?.commandPanel.present(makeKey: false, startCollapsed: true)
+        }
         viewModel.voice.openSettingsPopover = { [weak self] in
             self?.showPopover()
         }

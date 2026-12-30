@@ -13,9 +13,18 @@ final class CommandPanel: NSPanel {
     private var displayChanges: AnyCancellable?
     private var keyObservers: [NSObjectProtocol] = []
     private var idleCollapseTimer: DispatchWorkItem?
+    private var hoverExpandTimer: DispatchWorkItem?
+    private var hoverCollapseTimer: DispatchWorkItem?
     private var panelHovering = false
-    private var manuallyCollapsed = false
+    private var hoveringCollapsedMic = false
+    private var draggingCollapsedPill = false
+    private var menuTracking = false
+    private var pinnedToPill = false
+    private var expandedByHover = false
+    private var suppressHoverExpandUntilExit = false
     var autoCollapseDelay: TimeInterval = 6.0
+    var hoverExpandDelay: TimeInterval = 0.22
+    var hoverCollapseDelay: TimeInterval = 0.75
     private let preferences: UserDefaults
     private static let placementKey = "CommandPanelPlacement"
     private var anchor: NSPoint?
@@ -50,15 +59,19 @@ final class CommandPanel: NSPanel {
                 self.restorePosition()
             }
         voice.closePanel = { [weak self] in
-            self?.idleCollapseTimer?.cancel()
-            self?.idleCollapseTimer = nil
-            self?.manuallyCollapsed = false
+            self?.cancelCollapseTimers()
+            self?.pinnedToPill = false
+            self?.expandedByHover = false
+            self?.suppressHoverExpandUntilExit = false
+            self?.panelHovering = false
+            self?.hoveringCollapsedMic = false
+            self?.draggingCollapsedPill = false
             self?.voice.setHUDCollapsed(false)
             self?.orderOut(nil)
         }
         voice.collapseHUDOnMute = { [weak self] in
             guard let self, self.isVisible, self.voice.autoCollapseHUD, self.voice.transcript.isEmpty else { return }
-            self.collapseToPill(manual: false)
+            self.collapseToPill(manual: self.pinnedToPill)
         }
         voice.isPanelVisible = { [weak self] in self?.isVisible ?? false }
         voice.showReply = { [weak self] text in
@@ -86,17 +99,52 @@ final class CommandPanel: NSPanel {
         let nc = NotificationCenter.default
         keyObservers = [
             nc.addObserver(forName: NSWindow.didBecomeKeyNotification, object: self, queue: .main) { [weak self] _ in
-                Task { @MainActor in self?.refreshIdleCollapseTimer() }
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.expandedByHover = false
+                    self.hoverCollapseTimer?.cancel()
+                    self.hoverCollapseTimer = nil
+                    self.refreshIdleCollapseTimer()
+                }
             },
             nc.addObserver(forName: NSWindow.didResignKeyNotification, object: self, queue: .main) { [weak self] _ in
                 Task { @MainActor in self?.refreshIdleCollapseTimer() }
+            },
+            nc.addObserver(forName: NSMenu.didBeginTrackingNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.menuTracking = true
+                    self.hoverCollapseTimer?.cancel()
+                    self.hoverCollapseTimer = nil
+                    self.idleCollapseTimer?.cancel()
+                    self.idleCollapseTimer = nil
+                }
+            },
+            nc.addObserver(forName: NSMenu.didEndTrackingNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.menuTracking = false
+                    self.refreshHoverTimers()
+                    self.refreshIdleCollapseTimer()
+                }
             }
         ]
     }
 
     deinit {
         idleCollapseTimer?.cancel()
+        hoverExpandTimer?.cancel()
+        hoverCollapseTimer?.cancel()
         for obs in keyObservers { NotificationCenter.default.removeObserver(obs) }
+    }
+
+    private func cancelCollapseTimers() {
+        idleCollapseTimer?.cancel()
+        idleCollapseTimer = nil
+        hoverExpandTimer?.cancel()
+        hoverExpandTimer = nil
+        hoverCollapseTimer?.cancel()
+        hoverCollapseTimer = nil
     }
 
     private static func bubblePhase(for phase: VoiceControl.ReplyPhase) -> ReplyBubble.Phase {
@@ -191,18 +239,23 @@ final class CommandPanel: NSPanel {
         )
     }
 
-    func present(makeKey shouldMakeKey: Bool = true) {
-        idleCollapseTimer?.cancel()
-        idleCollapseTimer = nil
-        manuallyCollapsed = false
-        voice.setHUDCollapsed(false)
+    func present(makeKey shouldMakeKey: Bool = true, startCollapsed: Bool = false) {
+        cancelCollapseTimers()
+        expandedByHover = false
+        suppressHoverExpandUntilExit = false
+        let collapsed = startCollapsed && voice.autoCollapseHUD
+        pinnedToPill = collapsed
+        voice.setHUDCollapsed(collapsed)
         if !isVisible {
             restorePosition()
             let host = NSHostingView(rootView: CommandEntry(
                 voice: voice,
                 onHoverChange: { [weak self] hovering in self?.setHovering(hovering) },
+                onMicHoverChange: { [weak self] hovering in self?.setHoveringCollapsedMic(hovering) },
+                onPillDragChange: { [weak self] dragging in self?.setDraggingCollapsedPill(dragging) },
                 onCollapse: { [weak self] in self?.collapseToPill() },
-                onExpand: { [weak self] focusInput in self?.expandFromPill(focusInput: focusInput) }
+                onExpand: { [weak self] focusInput in self?.expandFromPill(focusInput: focusInput) },
+                shouldAutoFocus: { [weak self] in self?.isKeyWindow ?? false }
             ))
             host.sizingOptions = [.intrinsicContentSize]
             contentView = host
@@ -218,25 +271,121 @@ final class CommandPanel: NSPanel {
                     self.resize(to: host.intrinsicContentSize)
                 }
         }
+        if collapsed && isKeyWindow {
+            orderOut(nil)
+        }
         orderFrontRegardless()
-        if shouldMakeKey { makeKey() }
+        if shouldMakeKey && !collapsed {
+            makeKey()
+            voice.requestInputFocus()
+        }
         if let host = contentView as? NSHostingView<CommandEntry> {
             host.layoutSubtreeIfNeeded()
             resize(to: host.intrinsicContentSize)
         }
+        refreshHoverTimers()
         refreshIdleCollapseTimer()
     }
 
     func setHovering(_ hovering: Bool) {
         panelHovering = hovering
+        if !hovering {
+            hoveringCollapsedMic = false
+            suppressHoverExpandUntilExit = false
+        }
+        refreshHoverTimers()
         refreshIdleCollapseTimer()
     }
 
-    func collapseToPill(manual: Bool = true) {
-        idleCollapseTimer?.cancel()
-        idleCollapseTimer = nil
+    func setHoveringCollapsedMic(_ hovering: Bool) {
+        hoveringCollapsedMic = hovering
+        refreshHoverTimers()
+    }
+
+    func setDraggingCollapsedPill(_ dragging: Bool) {
+        draggingCollapsedPill = dragging
+        refreshHoverTimers()
+    }
+
+    private func refreshHoverTimers() {
+        hoverExpandTimer?.cancel()
+        hoverExpandTimer = nil
+        hoverCollapseTimer?.cancel()
+        hoverCollapseTimer = nil
         guard isVisible else { return }
-        manuallyCollapsed = manual
+        if voice.hudCollapsed {
+            guard panelHovering,
+                  !hoveringCollapsedMic,
+                  !draggingCollapsedPill,
+                  !suppressHoverExpandUntilExit else { return }
+            let expand = { [weak self] in
+                guard let self,
+                      self.isVisible,
+                      self.voice.hudCollapsed,
+                      self.panelHovering,
+                      !self.hoveringCollapsedMic,
+                      !self.draggingCollapsedPill,
+                      !self.suppressHoverExpandUntilExit else { return }
+                self.expandFromPillForHover()
+            }
+            if hoverExpandDelay <= 0 {
+                expand()
+            } else {
+                let item = DispatchWorkItem(block: expand)
+                hoverExpandTimer = item
+                DispatchQueue.main.asyncAfter(deadline: .now() + hoverExpandDelay, execute: item)
+            }
+            return
+        }
+        guard expandedByHover,
+              !panelHovering,
+              !isKeyWindow,
+              !menuTracking,
+              voice.tabChoice == nil,
+              voice.feedbackID == nil,
+              (voice.transcript.isEmpty || voice.voiceSession) else { return }
+        let collapse = { [weak self] in
+            guard let self,
+                  self.isVisible,
+                  !self.voice.hudCollapsed,
+                  self.expandedByHover,
+                  !self.panelHovering,
+                  !self.isKeyWindow,
+                  !self.menuTracking,
+                  self.voice.tabChoice == nil,
+                  self.voice.feedbackID == nil,
+                  (self.voice.transcript.isEmpty || self.voice.voiceSession) else { return }
+            self.collapseToPill(manual: self.pinnedToPill, fromHoverExit: true)
+        }
+        if hoverCollapseDelay <= 0 {
+            collapse()
+        } else {
+            let item = DispatchWorkItem(block: collapse)
+            hoverCollapseTimer = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + hoverCollapseDelay, execute: item)
+        }
+    }
+
+    private func expandFromPillForHover() {
+        cancelCollapseTimers()
+        guard isVisible, voice.hudCollapsed else { return }
+        expandedByHover = true
+        voice.setHUDCollapsed(false)
+        if let host = contentView as? NSHostingView<CommandEntry> {
+            host.layoutSubtreeIfNeeded()
+            resize(to: host.intrinsicContentSize)
+        }
+        orderFrontRegardless()
+    }
+
+    func collapseToPill(manual: Bool = true, fromHoverExit: Bool = false) {
+        cancelCollapseTimers()
+        guard isVisible else { return }
+        pinnedToPill = manual
+        expandedByHover = false
+        if manual && !fromHoverExit && panelHovering {
+            suppressHoverExpandUntilExit = true
+        }
         if isKeyWindow {
             orderOut(nil)
             orderFrontRegardless()
@@ -249,9 +398,10 @@ final class CommandPanel: NSPanel {
     }
 
     func expandFromPill(focusInput: Bool = true) {
-        idleCollapseTimer?.cancel()
-        idleCollapseTimer = nil
-        manuallyCollapsed = false
+        cancelCollapseTimers()
+        expandedByHover = false
+        pinnedToPill = false
+        suppressHoverExpandUntilExit = false
         guard isVisible else {
             present(makeKey: focusInput)
             return
@@ -280,18 +430,13 @@ final class CommandPanel: NSPanel {
               voice.tabChoice == nil,
               voice.feedbackID == nil else { return false }
         if !ignoreKeyAndHover {
-            if panelHovering || isKeyWindow || reply.isVisible { return false }
+            if panelHovering || isKeyWindow || menuTracking || reply.isVisible { return false }
         }
         return true
     }
 
-    private func canStayManuallyCollapsed() -> Bool {
+    private func canStayPinnedAsPill() -> Bool {
         guard isVisible,
-              (voice.phase == .idle || voice.phase == .listening),
-              voice.transcript.isEmpty,
-              !voice.awaitingAnswer,
-              !voice.isAutoScrolling,
-              !voice.pushToTalkHolding,
               voice.tabChoice == nil,
               voice.feedbackID == nil else { return false }
         return true
@@ -302,14 +447,19 @@ final class CommandPanel: NSPanel {
         idleCollapseTimer = nil
         guard isVisible else { return }
         if voice.hudCollapsed {
-            // If manually collapsed while listening passively, stay compact until speech arrives,
-            // an action runs, or confirmation is needed. If auto-collapsed, unfold on any activity.
-            let shouldUnfold = manuallyCollapsed
-                ? !canStayManuallyCollapsed()
+            // When started via hands-free shortcut or manually collapsed to pill, stay compact
+            // throughout listening and execution unless hovered, clicked, or a panel-only banner
+            // (tab choice / feedback) requires attention. Auto-collapsed idle pills unfold on activity.
+            let shouldUnfold = pinnedToPill
+                ? !canStayPinnedAsPill()
                 : !isIdleForCollapse(ignoreKeyAndHover: true)
             if shouldUnfold {
                 expandFromPill(focusInput: false)
             }
+            return
+        }
+        if expandedByHover {
+            refreshHoverTimers()
             return
         }
         guard voice.autoCollapseHUD,
@@ -437,24 +587,28 @@ private struct PanelGrip: NSViewRepresentable {
 // click unfolds + focuses input, drag moves the panel without stealing app focus, double-click resets position.
 private struct CollapsedPillDragSurface: NSViewRepresentable {
     let onTap: () -> Void
+    var onDragChange: (Bool) -> Void = { _ in }
     func makeNSView(context: Context) -> PillDragView {
         let v = PillDragView(frame: .zero)
         v.onTap = onTap
+        v.onDragChange = onDragChange
         return v
     }
     func updateNSView(_ nsView: PillDragView, context: Context) {
         nsView.onTap = onTap
+        nsView.onDragChange = onDragChange
     }
 
     final class PillDragView: NSView {
         var onTap: (() -> Void)?
+        var onDragChange: ((Bool) -> Void)?
         private var offset: NSPoint?
         private var startScreen: NSPoint?
         private var moved = false
         override init(frame: NSRect) {
             super.init(frame: frame)
             identifier = NSUserInterfaceItemIdentifier("ANEMLL.hudCollapsedDrag")
-            toolTip = "Click to expand · Drag to move · Double-click to reset"
+            toolTip = "Hover or click to expand · Drag to move · Double-click to reset"
             setAccessibilityLabel("Expand or move ANEMLL command pill")
         }
         required init?(coder: NSCoder) { nil }
@@ -466,10 +620,12 @@ private struct CollapsedPillDragSurface: NSViewRepresentable {
                 offset = nil
                 startScreen = nil
                 moved = false
+                onDragChange?(false)
                 panel.resetPosition()
                 return
             }
             moved = false
+            onDragChange?(true)
             startScreen = panel.convertPoint(toScreen: event.locationInWindow)
             offset = NSPoint(x: panel.frame.width / 2 - event.locationInWindow.x,
                              y: panel.frame.height - event.locationInWindow.y)
@@ -484,6 +640,7 @@ private struct CollapsedPillDragSurface: NSViewRepresentable {
             moved = true
         }
         override func mouseUp(with event: NSEvent) {
+            onDragChange?(false)
             if moved {
                 (window as? CommandPanel)?.savePosition()
             } else if event.clickCount == 1 {
@@ -508,8 +665,11 @@ private extension View {
 private struct CommandEntry: View {
     @ObservedObject var voice: VoiceControl
     var onHoverChange: (Bool) -> Void = { _ in }
+    var onMicHoverChange: (Bool) -> Void = { _ in }
+    var onPillDragChange: (Bool) -> Void = { _ in }
     var onCollapse: () -> Void = {}
     var onExpand: (Bool) -> Void = { _ in }
+    var shouldAutoFocus: () -> Bool = { true }
     @FocusState private var focused: Bool
     @State private var hovering = false
     @State private var overMic = false
@@ -544,13 +704,37 @@ private struct CommandEntry: View {
     private var collapsedPill: some View {
         let latestNeedsAttention = voice.recentCommands.first.map { $0.status == "failed" || $0.status == "awaiting_clarification" || $0.status == "blocked" } ?? false
         let lostConnection = voice.qwenTest && voice.qwenAvailability.unavailable
+        let starting = voice.phase == .requesting
+        let isVision = voice.qwenActiveKind == "Qwen VL" || voice.qwenActiveKind == "API VL"
         let dotColor: Color = {
             if listening { return .green }
+            if busy || starting { return .cyan }
             if lostConnection { return .red }
             if latestNeedsAttention { return .orange }
             if voice.qwenTest && voice.qwenAvailability == .online { return .green }
             return voice.qwenTest ? .orange : .cyan
         }()
+        let pillText: String = {
+            if listening { return "Listening" }
+            if busy { return isVision ? "Vision…" : "Working…" }
+            if starting { return "Starting…" }
+            return latestNeedsAttention ? "Retry" : "ANEMLL"
+        }()
+        let pillTextColor: Color = {
+            if listening { return .green }
+            if busy || starting { return .cyan }
+            if latestNeedsAttention { return .orange }
+            return .white.opacity(0.92)
+        }()
+        let borderColor: Color = {
+            if listening { return Color.green.opacity(0.75) }
+            if busy || starting { return Color.cyan.opacity(0.75) }
+            if lostConnection { return Color.red.opacity(0.75) }
+            if latestNeedsAttention { return Color.orange.opacity(0.75) }
+            return Color.clear
+        }()
+        let buttonIcon = busy ? "stop.fill" : (listening || starting ? "mic.fill" : "mic.slash.fill")
+        let buttonTint: Color = (listening || starting) ? .green : .red
         return HStack(spacing: 6) {
             HStack(spacing: 6) {
                 Image(nsImage: NSApp.applicationIconImage)
@@ -563,46 +747,56 @@ private struct CommandEntry: View {
                         }
                     }
                     .animation(.linear(duration: 0.08), value: voice.meter)
+                } else if busy {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .scaleEffect(0.7)
+                        .frame(width: 12, height: 12)
                 } else {
                     Circle()
                         .fill(dotColor)
                         .frame(width: 6.5, height: 6.5)
                 }
-                Text(listening ? "Listening" : (latestNeedsAttention ? "Retry" : "ANEMLL"))
+                Text(pillText)
                     .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(listening ? .green : (latestNeedsAttention ? .orange : .white.opacity(0.92)))
+                    .foregroundStyle(pillTextColor)
             }
             .padding(.leading, 8).padding(.vertical, 5)
             .overlay {
-                CollapsedPillDragSurface(onTap: { onExpand(true) })
+                CollapsedPillDragSurface(
+                    onTap: { onExpand(true) },
+                    onDragChange: onPillDragChange
+                )
             }
             Button {
-                if listening {
+                if listening || busy || starting {
                     voice.cancel()
                 } else {
-                    onExpand(false)
-                    voice.toggle()
+                    voice.toggle(fromShortcut: true)
                 }
             } label: {
-                Image(systemName: listening ? "mic.fill" : "mic.slash.fill")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(listening ? .green : .red)
+                Image(systemName: buttonIcon)
+                    .font(.system(size: busy ? 9.5 : 11.5, weight: .semibold))
+                    .foregroundStyle(buttonTint)
                     .frame(width: 22, height: 22)
-                    .background((listening ? Color.green : Color.red).opacity(overMic ? 0.30 : 0.16), in: Circle())
-                    .overlay(Circle().strokeBorder((listening ? Color.green : Color.red).opacity(overMic ? 0.85 : 0.55), lineWidth: 0.9))
+                    .background(buttonTint.opacity(overMic ? 0.30 : 0.16), in: Circle())
+                    .overlay(Circle().strokeBorder(buttonTint.opacity(overMic ? 0.85 : 0.55), lineWidth: 0.9))
             }
             .buttonStyle(.plain)
-            .onHover { overMic = $0 }
+            .onHover { over in
+                overMic = over
+                onMicHoverChange(over)
+            }
             .padding(.trailing, 5)
-            .help(listening ? "Listening — click to mute microphone" : "Start listening")
-            .accessibilityLabel(listening ? "Listening, click to mute" : "Start listening")
+            .help(busy ? "Working — click to stop" : (listening ? "Listening — click to mute microphone" : "Start listening"))
+            .accessibilityLabel(busy ? "Working, click to stop" : (listening ? "Listening, click to mute" : "Start listening"))
             .accessibilityIdentifier("ANEMLL.hudCollapsedMic")
         }
         .frame(height: 32)
         .commandGlass(radius: 16)
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(listening ? Color.green.opacity(0.75) : (lostConnection ? Color.red.opacity(0.75) : (latestNeedsAttention ? Color.orange.opacity(0.75) : Color.clear)), lineWidth: 1.0)
+                .strokeBorder(borderColor, lineWidth: 1.0)
         )
         .accessibilityIdentifier("ANEMLL.hudCollapsedPill")
     }
@@ -924,7 +1118,7 @@ private struct CommandEntry: View {
                     .disableAutocorrection(true).focused($focused)
                     .accessibilityLabel("Command").accessibilityIdentifier("ANEMLL.commandInput")
                     .onSubmit { voice.submit() }
-                    .onAppear { if voice.phase == .idle { focused = true } }
+                    .onAppear { if voice.phase == .idle && shouldAutoFocus() { focused = true } }
                     .onChange(of: voice.focusInputRequest) { _, _ in focused = true }
                 if !busy && voice.phase != .requesting {
                     if voice.showRunButton {
@@ -1468,10 +1662,32 @@ final class ReplyBubble: NSPanel {
         activeGuidedNotice?.onOpenSettings()
     }
 
+    /// Keeps the floating reply bubble concise (never expanding into a screen-blocking wall of
+    /// raw tool/vision text). Full details remain in Recent → Why.
+    static func summarizeForBubble(_ raw: String, maxChars: Int = 320) -> String {
+        let collapsed = raw
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard collapsed.count > maxChars else { return collapsed }
+        let suffix = "… (see Why)"
+        let budget = max(80, maxChars - suffix.count)
+        let prefix = String(collapsed.prefix(budget))
+        if let sentEnd = prefix.range(of: #"[.!?](?:\s|$)"#, options: [.regularExpression, .backwards]),
+           prefix.distance(from: prefix.startIndex, to: sentEnd.lowerBound) >= budget / 2 {
+            return String(prefix[..<sentEnd.upperBound]).trimmingCharacters(in: .whitespaces) + " (see Why)"
+        }
+        if let space = prefix.lastIndex(of: " "),
+           prefix.distance(from: prefix.startIndex, to: space) >= budget / 2 {
+            return String(prefix[..<space]).trimmingCharacters(in: .whitespacesAndNewlines) + suffix
+        }
+        return prefix.trimmingCharacters(in: .whitespacesAndNewlines) + suffix
+    }
+
     func show(_ text: String, on screen: NSScreen?, phase: Phase = .reply, turnID: UUID = UUID(),
               untilAnswered: Bool = false, guidedNotice: GuidedNotice? = nil, confirmActions: ConfirmActions? = nil) {
         guard let activeScreen = screen ?? self.screen ?? NSScreen.main else { return }
         activeScreenRef = activeScreen
+        let displayText = (phase == .reply) ? Self.summarizeForBubble(text) : text
 
         // Cancel any prior expiry timer and advance revision so stale tasks can never dismiss this presentation.
         presentationRevision &+= 1
@@ -1485,7 +1701,7 @@ final class ReplyBubble: NSPanel {
 
         let isLight = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
         let nextKey = DisplayKey(
-            text: text,
+            text: displayText,
             phase: phase,
             turnID: turnID,
             light: isLight,
@@ -1516,7 +1732,7 @@ final class ReplyBubble: NSPanel {
             let region = activeScreen.visibleFrame
             let maxTextWidth = max(120, min(600, region.width - 96 - leadingSpace))
 
-            label.stringValue = text
+            label.stringValue = displayText
             label.alignment = hasLeading ? .left : .center
             label.preferredMaxLayoutWidth = maxTextWidth
             let measured = label.cell!.cellSize(forBounds: NSRect(x: 0, y: 0, width: maxTextWidth, height: 10000))

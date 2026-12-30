@@ -177,7 +177,20 @@ enum ScreenAndInput {
         return info
     }
 
-    static func click(at point: CGPoint, button: CGMouseButton = .left) -> Bool {
+    private static func postModifiers(_ flags: CGEventFlags, down: Bool) {
+        if flags.contains(.maskShift),
+           let ev = CGEvent(keyboardEventSource: nil, virtualKey: 56, keyDown: down) {
+            ev.flags = down ? flags : []
+            ev.post(tap: .cghidEventTap)
+        }
+        if flags.contains(.maskAlternate),
+           let ev = CGEvent(keyboardEventSource: nil, virtualKey: 58, keyDown: down) {
+            ev.flags = down ? flags : []
+            ev.post(tap: .cghidEventTap)
+        }
+    }
+
+    static func click(at point: CGPoint, button: CGMouseButton = .left, flags: CGEventFlags = []) -> Bool {
         let (downType, upType): (CGEventType, CGEventType) = switch button {
         case .left: (.leftMouseDown, .leftMouseUp)
         case .right: (.rightMouseDown, .rightMouseUp)
@@ -190,6 +203,21 @@ enum ScreenAndInput {
 
         down.setIntegerValueField(.mouseEventClickState, value: 1)
         up.setIntegerValueField(.mouseEventClickState, value: 1)
+        let holdMods = flags.contains(.maskShift) || flags.contains(.maskAlternate)
+        if !flags.isEmpty {
+            down.flags = flags
+            up.flags = flags
+        }
+        if holdMods {
+            postModifiers(flags, down: true)
+            usleep(20_000)
+        }
+        defer {
+            if holdMods {
+                usleep(20_000)
+                postModifiers(flags, down: false)
+            }
+        }
 
         down.post(tap: .cghidEventTap)
         usleep(10_000)
@@ -232,17 +260,34 @@ enum ScreenAndInput {
     /// Smooth Quartz left-button drag from `start` to `end` with proper macOS drag-session
     /// initiation and target-acquisition hover dwell before release so Finder folders,
     /// sidebar destinations, sliders, and split dividers reliably acquire and highlight the drop target.
-    static func drag(from start: CGPoint, to end: CGPoint, steps: Int = 24, hoverMs: Int = 340) -> Bool {
+    static func drag(from start: CGPoint, to end: CGPoint, steps: Int = 24, hoverMs: Int = 340, flags: CGEventFlags = []) -> Bool {
         guard let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: start, mouseButton: .left),
               let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: start, mouseButton: .left),
               let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: end, mouseButton: .left)
         else { return false }
         down.setIntegerValueField(.mouseEventClickState, value: 1)
         up.setIntegerValueField(.mouseEventClickState, value: 1)
+        let holdMods = flags.contains(.maskShift) || flags.contains(.maskAlternate)
+        if !flags.isEmpty {
+            move.flags = flags
+            down.flags = flags
+            up.flags = flags
+        }
 
         // 1. Move to source and dwell briefly before pressing down.
         move.post(tap: .cghidEventTap)
         usleep(50_000)
+
+        if holdMods {
+            postModifiers(flags, down: true)
+            usleep(25_000)
+        }
+        defer {
+            if holdMods {
+                usleep(25_000)
+                postModifiers(flags, down: false)
+            }
+        }
 
         // 2. Press down and hold so Finder/AppKit selects the source item cleanly.
         down.post(tap: .cghidEventTap)
@@ -255,6 +300,7 @@ enum ScreenAndInput {
         if dist > 6.0 {
             let nudge = CGPoint(x: start.x + (dx / dist) * 5.0, y: start.y + (dy / dist) * 5.0)
             if let nudgeEv = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: nudge, mouseButton: .left) {
+                if !flags.isEmpty { nudgeEv.flags = flags }
                 nudgeEv.post(tap: .cghidEventTap)
             }
             usleep(55_000)
@@ -268,6 +314,7 @@ enum ScreenAndInput {
             let t = linear * linear * (3.0 - 2.0 * linear)
             let pt = CGPoint(x: start.x + dx * t, y: start.y + dy * t)
             if let dragEv = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: pt, mouseButton: .left) {
+                if !flags.isEmpty { dragEv.flags = flags }
                 dragEv.post(tap: .cghidEventTap)
             }
             usleep(14_000)

@@ -23,6 +23,8 @@ struct CommandPanelChecks {
         panel.ignoresMouseEvents = true
         panel.reply.appearance = NSAppearance(named:.aqua)
         voice.showPanel = { [weak panel] in panel?.present() }
+        voice.showPanelPassive = { [weak panel] in panel?.present(makeKey: false) }
+        voice.showPanelCollapsed = { [weak panel] in panel?.present(makeKey: false, startCollapsed: true) }
         Task { @MainActor [voice] in
             func wait(_ ms: UInt64 = 240) async { try? await Task.sleep(nanoseconds:ms*1_000_000) }
             @MainActor func check(_ value:Bool, _ message:String) {
@@ -433,7 +435,7 @@ struct CommandPanelChecks {
                 check(panel.isVisible && voice.hudCollapsed,
                       "idle unfocused HUD auto-collapses to compact pill")
 
-                // Starting voice listening automatically unfolds the pill!
+                // Starting voice listening automatically unfolds an idle auto-collapsed pill!
                 let unfoldLevel = VoiceLevel()
                 let _ = voice.simulateInput(unfoldLevel)
                 await wait(200)
@@ -441,6 +443,58 @@ struct CommandPanelChecks {
                       "listening automatically unfolds collapsed HUD")
                 voice.dismiss()
                 check(!voice.hudCollapsed, "dismiss resets collapsed state")
+
+                // Hands-free shortcut (toggle(fromShortcut: true)) starts collapsed as the compact
+                // ANEMLL Listening pill without stealing focus, stays compact while speaking,
+                // unfolds smoothly on mouse hover (without stealing focus), folds back on hover exit,
+                // and unfolds with focus on click!
+                panel.hoverExpandDelay = 0.08
+                panel.hoverCollapseDelay = 0.10
+                voice.toggle(fromShortcut: true)
+                await wait(180)
+                check(panel.isVisible && voice.hudCollapsed && !panel.isKeyWindow && voice.voiceSession && voice.phase == .listening,
+                      "shortcut starts continuous listening collapsed as pill without focus steal (collapsed=\(voice.hudCollapsed) key=\(panel.isKeyWindow) phase=\(voice.phase))")
+                check(panel.frame.width < 190 && panel.frame.height < 70,
+                      "shortcut listening pill stays compact (size=\(panel.frame.size))")
+
+                // Speaking while in shortcut pill mode keeps HUD collapsed and mirrors speech in ReplyBubble.
+                let pillSpeak = voice.simulateNextInput(unfoldLevel)
+                pillSpeak("Open Safari", false)
+                await wait(180)
+                check(voice.hudCollapsed && !panel.isKeyWindow,
+                      "speaking in shortcut pill mode keeps HUD collapsed")
+                check(panel.reply.isVisible && panel.reply.textLabel.stringValue == "Open Safari",
+                      "speaking in shortcut pill mode shows live partial in ReplyBubble")
+
+                // Hovering specifically over the mic button must NOT unfold the pill out from under the click.
+                panel.setHovering(true)
+                panel.setHoveringCollapsedMic(true)
+                await wait(180)
+                check(voice.hudCollapsed, "hovering mic button on pill does not expand pill")
+
+                // Moving hover off mic button onto pill body unfolds smoothly without stealing focus.
+                panel.setHoveringCollapsedMic(false)
+                await wait(180)
+                check(!voice.hudCollapsed && !panel.isKeyWindow && panel.frame.width >= 240,
+                      "hovering pill expands full HUD without stealing focus")
+
+                // Moving mouse away folds cleanly back to the compact pill.
+                panel.setHovering(false)
+                await wait(220)
+                check(voice.hudCollapsed && !panel.isKeyWindow,
+                      "moving mouse off hover-expanded HUD folds back to compact pill")
+
+                // Clicking the pill unfolds immediately and focuses input, staying open after mouse exits.
+                panel.expandFromPill(focusInput: true)
+                await wait(180)
+                check(!voice.hudCollapsed && panel.isKeyWindow,
+                      "clicking pill expands and focuses HUD")
+                panel.setHovering(false)
+                await wait(200)
+                check(!voice.hudCollapsed, "click-expanded HUD stays open when pointer leaves")
+
+                voice.dismiss()
+                check(!panel.isVisible && !voice.hudCollapsed, "dismiss after shortcut pill mode cleans up")
             }
             voice.shutdown()
             prefs.removePersistentDomain(forName:suite)

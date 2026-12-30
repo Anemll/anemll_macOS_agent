@@ -33,7 +33,7 @@ struct DesktopWorldModel: Sendable {
             }
             if ["com.apple.terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty",
                 "org.wezfurlong.wezterm", "dev.warp.warp-stable", "net.kovidgoyal.kitty",
-                "org.alacritty"].contains(id) || ["terminal", "iterm2", "iterm", "ghostty"].contains(lower) {
+                "org.alacritty"].contains(id) || ["terminal", "iterm2", "iterm", "ghostty", "rex", "herdr"].contains(lower) {
                 return .terminal
             }
             if ["com.apple.mail", "com.apple.finder", "com.apple.notes", "com.apple.reminders",
@@ -101,7 +101,16 @@ struct DesktopWorldModel: Sendable {
         let text: String
         let x: Int
         let y: Int
+        let w: Int
         let confidence: Float
+
+        init(text: String, x: Int, y: Int, w: Int = 0, confidence: Float) {
+            self.text = text
+            self.x = x
+            self.y = y
+            self.w = w
+            self.confidence = confidence
+        }
     }
 
     struct WindowNode: Equatable, Sendable {

@@ -4333,6 +4333,485 @@ struct AgenticLoopChecks {
             rejLoop.recordRejectedCommand(utterance: "don't scroll", reason: "Blocked before planning — No matching action.", app: "Google Chrome")
             precondition(rejLoop.recentTasks.count == 1 && rejLoop.recentTasks[0].status == "blocked" && rejLoop.recentTasks[0].utterance == "don't scroll",
                          "Rejected 'No matching action' command must be saved in recentTasks with status='blocked'")
+
+            // (8aa) Combined seek+inspect (`"inspect":true` on set_slider/press_key/scroll) and
+            //       fuzzy 1-call `open_app` auto-completion ("Open Not" -> Notes).
+            precondition(AgentToolCall.parseInspectFlag(raw: #"{"tool":"set_slider","percent":10,"inspect":true}"#))
+            precondition(!AgentToolCall.parseInspectFlag(raw: #"{"tool":"set_slider","percent":10}"#))
+
+            var inlineStep = 0
+            var inlineVisionCalls = 0
+            var sawInlineVisionInPrompt = false
+            var sawFalseMatchTag = false
+            let inlineLoop = VoiceAgentLoop()
+            inlineLoop.localVision = { _, _, _ in
+                inlineVisionCalls += 1
+                return inlineVisionCalls == 1
+                    ? AgentVisualFinding(found: true, label: "", xPct: nil, yPct: nil, reason: "Sky and clouds.")
+                    : AgentVisualFinding(found: true, label: "", xPct: nil, yPct: nil, reason: "Gmail compose window.")
+            }
+            inlineLoop.transport = { body, _ in
+                inlineStep += 1
+                let s = String(data: body, encoding: .utf8) ?? ""
+                if s.contains("Gmail compose window.") { sawInlineVisionInPrompt = true }
+                if s.contains("(MATCH)") { sawFalseMatchTag = true }
+                switch inlineStep {
+                case 1:
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"set_slider\",\"percent\":10,\"target\":\"seek\",\"inspect\":true,\"done\":false}"}}]}"#.utf8)
+                case 2:
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"set_slider\",\"percent\":20,\"target\":\"seek\",\"inspect\":true,\"done\":false}"}}]}"#.utf8)
+                default:
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"reply\",\"text\":\"Found Gmail at 20%.\",\"done\":true}"}}]}"#.utf8)
+                }
+            }
+            let inlineRT = AgentToolRuntime(
+                observe: { _ in AgentWorldSnapshot(frontApp: "Google Chrome", frontWindow: "YouTube", tabs: [], controls: [], runningApps: [], installedApps: []) },
+                readScreen: { _ in [] },
+                captureScreen: { _ in
+                    AgentVisualFrame(jpegData: Data([0xFF, 0xD8]), width: 1200, height: 800,
+                                     bounds: CGRect(x: 0, y: 0, width: 1200, height: 800), windowID: 1, pid: 1, appName: "Google Chrome")
+                },
+                execute: { _, _, _ in "Set slider" },
+                confirm: { _, _ in true },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            let inlineOut = try await inlineLoop.run("scrub 10% at a time until you see Gmail", server: .m5, runtime: inlineRT, useLocalGemma: false)
+            precondition(inlineStep == 3 && inlineVisionCalls == 2 && sawInlineVisionInPrompt && !sawFalseMatchTag,
+                         "Combined seek+inspect must complete 2-frame search in 3 Qwen calls without blind (MATCH) tag (steps=\(inlineStep), vis=\(inlineVisionCalls), saw=\(sawInlineVisionInPrompt), falseMatch=\(sawFalseMatchTag))")
+            if case .replied(let r) = inlineOut {
+                precondition(r.contains("20%"), "Expected early-stop reply at 20%, got: \(r)")
+            } else {
+                preconditionFailure("Expected replied outcome from inline seek+inspect")
+            }
+
+            let notesBefore = AgentWorldSnapshot(frontApp: "Google Chrome", frontWindow: "X", tabs: [], controls: [], runningApps: ["Google Chrome"], installedApps: ["Notes"])
+            let notesAfter = AgentWorldSnapshot(frontApp: "Notes", frontWindow: "Notes", tabs: [], controls: [], runningApps: ["Notes", "Google Chrome"], installedApps: ["Notes"])
+            precondition(VoiceAgentLoop.shouldAutoCompleteSingleIntent(
+                call: .openApp(name: "Notes"), utterance: "Open Not",
+                before: notesBefore, after: notesAfter,
+                stepVerified: true, hasPendingChecklist: false, isQuestion: false, actionsCompleted: 1
+            ), "Fuzzy ASR 'Open Not' -> Notes must auto-complete in 1 call")
+            precondition(!VoiceAgentLoop.shouldAutoCompleteSingleIntent(
+                call: .openApp(name: "Notes"), utterance: "Open Notes and write a shopping list",
+                before: notesBefore, after: notesAfter,
+                stepVerified: true, hasPendingChecklist: false, isQuestion: false, actionsCompleted: 1
+            ), "Compound 'Open Notes and ...' must NOT auto-complete on step 1")
+
+            // Topology-tolerant controls_delta: adding/removing 1 tail control on an 8-control window
+            // must emit compact controls_delta + controls_removed without re-sending unchanged c1..c6.
+            let prev8 = (1...8).map { i in
+                AgentWorldSnapshot.ControlItem(id: "c\(i)", label: "Item \(i)", role: "AXButton", x: i * 30, y: 100)
+            }
+            var next8 = Array(prev8.prefix(7))
+            next8.append(AgentWorldSnapshot.ControlItem(id: "c9", label: "Captions", role: "AXButton", x: 270, y: 100))
+            let sPrev8 = AgentWorldSnapshot(frontApp: "Google Chrome", frontWindow: "YouTube", tabs: [], controls: prev8, runningApps: [], installedApps: [], frontPID: 42, frontWindowID: 7)
+            let sNext8 = AgentWorldSnapshot(frontApp: "Google Chrome", frontWindow: "YouTube", tabs: [], controls: next8, runningApps: [], installedApps: [], frontPID: 42, frontWindowID: 7)
+            let tailDelta = VoiceAgentLoop.encodeDeltaJSON(current: sNext8, previous: sPrev8)
+            precondition(tailDelta.contains("\"controls_delta\"") && tailDelta.contains("\"Captions\"") && tailDelta.contains("\"controls_removed\":[\"c8\"]") && !tailDelta.contains("\"Item 1\""),
+                         "Tail control add/remove must emit compact controls_delta + controls_removed: \(tailDelta)")
+
+            // Compound redirect after cancel ("Cancel that and use stored connection") must pass
+            // isImperativeNegation while bare/pure "cancel" / "cancel that" stay blocked.
+            precondition(!VoiceControl.isImperativeNegation("Cancel that and use stored connection"),
+                         "Compound 'Cancel that and <action>' must NOT be blocked by negation guard")
+            precondition(!VoiceControl.isImperativeNegation("cancel it then open Safari"),
+                         "Compound 'cancel it then <action>' must NOT be blocked by negation guard")
+            precondition(VoiceControl.isImperativeNegation("cancel"), "Bare 'cancel' must remain blocked")
+            precondition(VoiceControl.isImperativeNegation("cancel that"), "Pure 'cancel that' must remain blocked")
+            precondition(VoiceControl.isImperativeNegation("cancel that and don't open it"),
+                         "Negated tail after cancel must remain blocked")
+            precondition(!VoiceControl.isImperativeNegation("press Command-V without pressing Return"),
+                         "Positive modifier 'without ...' must NOT be blocked as an imperative negation")
+            precondition(VoiceControl.imperativeNegationReason("don't delete it") == "don't",
+                         "Negation reason must flag exact matched word: \(String(describing: VoiceControl.imperativeNegationReason("don't delete it")))")
+            precondition(VoiceControl.imperativeNegationReason("do not quit Safari") == "do not",
+                         "Negation reason must flag exact matched phrase: \(String(describing: VoiceControl.imperativeNegationReason("do not quit Safari")))")
+            let rawDump = [
+                "Opened Rex",
+                "Visual frame description: A huge 600-char terminal description...",
+                "Clicked “agy” in Rex.",
+                "Visual look (window/bottom) did not find the target: huge dump...",
+                "Dragged (50%, 5%) to (50%, 95%).",
+                "Pressed cmd+c."
+            ]
+            let summarized = VoiceAgentLoop.summarizeReceiptsForUser(rawDump, reachedStepLimit: true)
+            precondition(summarized.contains("Opened Rex") && summarized.contains("Pressed cmd+c") && !summarized.contains("Visual frame description") && summarized.count <= 260,
+                         "summarizeReceiptsForUser must strip internal vision dumps and keep concise milestones: \(summarized)")
+
+            // (8ab) Truncated blind describe JSON salvage + cross-turn session prefix reset when
+            //       a front window disappears between turns (`readability == "no_window"`).
+            let salvaged = AgentVisualFinding.parse(raw: #"{"reason":"The main content area displays a man at a desk with a silver keyboard and mug"#)
+            precondition(salvaged != nil && salvaged!.found && salvaged!.reason.contains("silver keyboard"),
+                         "Truncated describe JSON must salvage clean description prefix instead of failing: \(String(describing: salvaged))")
+            precondition(AgentVisualFinding.parse(raw: "not json at all") == nil,
+                         "Non-JSON output must still return nil")
+
+            let noWinLoop = VoiceAgentLoop()
+            var turnIdx = 0
+            var turn2MsgCount = 0
+            var turn2SawStaleAssistant = false
+            var turn2SawNoWindow = false
+            noWinLoop.transport = { body, _ in
+                turnIdx += 1
+                if let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                   let msgs = obj["messages"] as? [[String: String]], turnIdx == 2 {
+                    turn2MsgCount = msgs.count
+                    turn2SawStaleAssistant = msgs.contains { $0["role"] == "assistant" }
+                    turn2SawNoWindow = (msgs.last?["content"] ?? "").contains("\"no_window\"")
+                }
+                if turnIdx == 1 {
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"reply\",\"text\":\"You are connected to remote-mac.\",\"done\":true}"}}],"usage":{"prompt_tokens":1200,"prompt_tokens_details":{"cached_tokens":0}}}"#.utf8)
+                }
+                return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"open_app\",\"name\":\"Screen Sharing\",\"done\":true}"}}]}"#.utf8)
+            }
+            var windowOpen = true
+            let noWinRT = AgentToolRuntime(
+                observe: { _ in
+                    if windowOpen {
+                        return AgentWorldSnapshot(
+                            frontApp: "Screen Sharing", appProfile: "remote_desktop", frontWindow: "remote-mac",
+                            environment: .init(readability: "not_readable", embeddedSurface: true, hasSheetOrDialog: false, hierarchy: ["Local Desktop", "Screen Sharing", "remote-mac (opaque nested surface)"]),
+                            tabs: [], controls: [], runningApps: ["Screen Sharing"], installedApps: ["Screen Sharing"],
+                            frontPID: 99, frontWindowID: 901
+                        )
+                    } else {
+                        return AgentWorldSnapshot(
+                            frontApp: "Screen Sharing", appProfile: "remote_desktop", frontWindow: "",
+                            environment: .init(readability: "no_window", embeddedSurface: false, hasSheetOrDialog: false, hierarchy: ["Local Desktop", "Screen Sharing", "(no open window)"]),
+                            tabs: [], controls: [], runningApps: ["Screen Sharing"], installedApps: ["Screen Sharing"],
+                            frontPID: 99, frontWindowID: nil
+                        )
+                    }
+                },
+                readScreen: { _ in [] },
+                execute: { _, _, _ in "Opened Screen Sharing" },
+                confirm: { _, _ in true },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            _ = try await noWinLoop.run("check screen sharing", server: .m6, runtime: noWinRT, useLocalGemma: false)
+            windowOpen = false
+            _ = try await noWinLoop.run("connect to remote-mac using Screen Sharing", server: .m6, runtime: noWinRT, useLocalGemma: false)
+            precondition(turn2MsgCount == 2 && !turn2SawStaleAssistant && turn2SawNoWindow,
+                         "Closing front window between turns must reset stale cross-turn KV prefix and report no_window (msgs=\(turn2MsgCount), staleAssistant=\(turn2SawStaleAssistant), noWin=\(turn2SawNoWindow))")
+
+            // (8ac) Claude #1-#7 optimizations: scan_frames host loop (#4), verified-route memory (#2),
+            //       PTT snapshot KV pre-warm (#3), post-action narration bounce, and timings/comp_tok (#7).
+            let parsedScan = AgentToolCall.parse(raw: #"{"tool":"scan_frames","step_type":"slider","start_pct":10,"step_pct":10,"end_pct":100,"max_steps":8,"target":"video editor"}"#)
+            precondition(parsedScan == .scanFrames(stepType: "slider", startPct: 10, stepPct: 10, endPct: 100, keys: nil, direction: nil, maxSteps: 8, target: "video editor"),
+                         "scan_frames must parse cleanly: \(String(describing: parsedScan))")
+            precondition(VoiceAgentLoop.isCandidateVisualMatch(target: "full-screen video editor", finding: AgentVisualFinding(found: false, label: "", xPct: nil, yPct: nil, reason: "A video editing timeline interface with preview monitor")),
+                         "Candidate visual match must trigger on blind description matching target nouns")
+            precondition(!VoiceAgentLoop.isCandidateVisualMatch(target: "full-screen video editor", finding: AgentVisualFinding(found: false, label: "", xPct: nil, yPct: nil, reason: "A Gmail inbox listing unread emails")),
+                         "Candidate visual match must NOT false-positive on Gmail inbox")
+
+            // Host-side scan_frames loop stops at frame 3 (30%) in 2 total Qwen calls instead of 6+.
+            let scanLoop = VoiceAgentLoop()
+            var scanQwenCalls = 0
+            var sliderPercents: [Double] = []
+            scanLoop.transport = { _, _ in
+                scanQwenCalls += 1
+                if scanQwenCalls == 1 {
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"scan_frames\",\"step_type\":\"slider\",\"start_pct\":10,\"step_pct\":10,\"end_pct\":100,\"max_steps\":8,\"target\":\"video editor\"}"}}],"usage":{"prompt_tokens":1100,"completion_tokens":34,"prompt_tokens_details":{"cached_tokens":900}},"timings":{"prompt_per_second":1200.0,"predicted_per_second":92.0}}"#.utf8)
+                }
+                return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"reply\",\"text\":\"Stopped at 30% where the video editor appears.\",\"done\":true}"}}],"usage":{"prompt_tokens":1250,"completion_tokens":18,"prompt_tokens_details":{"cached_tokens":1100}}}"#.utf8)
+            }
+            scanLoop.localVision = { _, _, _ in
+                let pct = Int((sliderPercents.last ?? 0).rounded())
+                if pct >= 30 {
+                    return AgentVisualFinding(found: false, label: "", xPct: nil, yPct: nil, reason: "A full-screen video editor timeline with clip tracks")
+                }
+                return AgentVisualFinding(found: false, label: "", xPct: nil, yPct: nil, reason: "A person speaking at a wooden desk")
+            }
+            let scanRT = AgentToolRuntime(
+                observe: { _ in
+                    AgentWorldSnapshot(
+                        frontApp: "Google Chrome", appProfile: "browser", frontWindow: "Skydive - YouTube",
+                        tabs: [], controls: [], runningApps: ["Google Chrome"], installedApps: ["Google Chrome"],
+                        frontPID: 77, frontWindowID: 771
+                    )
+                },
+                readScreen: { _ in [] },
+                captureScreen: { _ in AgentVisualFrame(pngData: Data([0x89, 0x50]), bounds: CGRect(x: 0, y: 0, width: 1200, height: 800)) },
+                execute: { call, _, _ in
+                    if case .setSlider(let p, _) = call { sliderPercents.append(p) }
+                    return "Set slider"
+                },
+                confirm: { _, _ in },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            let scanRes = try await scanLoop.run("scrub 10% at a time for video editor", server: .m6, runtime: scanRT, useLocalGemma: false)
+            precondition(scanQwenCalls == 2 && sliderPercents == [10, 20, 30],
+                         "scan_frames host loop must stop at 30% in 2 Qwen calls (calls=\(scanQwenCalls), pcts=\(sliderPercents), res=\(scanRes))")
+
+            // Verified-route episodic memory (#2): Turn 2 sees Turn 1's verified route on Step 1.
+            let routeLoop = VoiceAgentLoop()
+            var routeCalls = 0
+            var turn2PromptSawRoute = false
+            var screenWinCount = 1
+            routeLoop.transport = { body, _ in
+                routeCalls += 1
+                if routeCalls == 3, let s = String(data: body, encoding: .utf8) {
+                    turn2PromptSawRoute = s.contains("Previously verified route") && s.contains("press_menu(File")
+                }
+                if routeCalls == 1 {
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"open_app\",\"name\":\"Screen Sharing\",\"done\":false}"}}]}"#.utf8)
+                }
+                if routeCalls == 2 {
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"press_menu\",\"path\":[\"File\",\"Open Recent\",\"m6\"],\"done\":true}"}}]}"#.utf8)
+                }
+                return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"press_menu\",\"path\":[\"File\",\"Open Recent\",\"m6\"],\"done\":true}"}}]}"#.utf8)
+            }
+            var routeFront = "Finder"
+            let routeRT = AgentToolRuntime(
+                observe: { _ in
+                    AgentWorldSnapshot(
+                        frontApp: routeFront, appProfile: "native", frontWindow: routeFront == "Screen Sharing" ? "Connections" : "Desktop",
+                        tabs: [], controls: [],
+                        menus: routeFront == "Screen Sharing" ? ["File → Open Recent → m6"] : [],
+                        runningApps: ["Finder", "Screen Sharing"], installedApps: ["Finder", "Screen Sharing"],
+                        frontPID: routeFront == "Screen Sharing" ? 88 : 11,
+                        frontWindowID: routeFront == "Screen Sharing" ? CGWindowID(880 + screenWinCount) : 110
+                    )
+                },
+                readScreen: { _ in [] },
+                execute: { call, _, _ in
+                    if case .openApp(let n) = call { routeFront = n }
+                    if case .pressMenu = call { screenWinCount += 1 }
+                    return "Executed \(call.safeHistoryLabel)"
+                },
+                confirm: { _, _ in },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            _ = try await routeLoop.run("connect to m6 using Screen Sharing", server: .m6, runtime: routeRT, useLocalGemma: false)
+            _ = try await routeLoop.run("connect to m6 using Screen Sharing", server: .m6, runtime: routeRT, useLocalGemma: false)
+            precondition(turn2PromptSawRoute, "Turn 2 prompt must include previously verified route for repeated task")
+
+            // PTT KV pre-warm (#3): prewarmSnapshotForPTT warms prefix and run() appends only user command.
+            let pttLoop = VoiceAgentLoop()
+            pttLoop.enableCrossTurnPrefixCache = true
+            pttLoop.enablePTTPrefixWarm = true
+            var pttPayloads: [(maxTokens: Int?, msgCount: Int, lastContent: String)] = []
+            pttLoop.transport = { body, _ in
+                if let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                   let msgs = obj["messages"] as? [[String: String]] {
+                    pttPayloads.append((obj["max_tokens"] as? Int, msgs.count, msgs.last?["content"] ?? ""))
+                }
+                if pttPayloads.count == 1 {
+                    return Data(#"{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":1150,"completion_tokens":1,"prompt_tokens_details":{"cached_tokens":0}}}"#.utf8)
+                }
+                return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"open_app\",\"name\":\"Safari\",\"done\":true}"}}],"usage":{"prompt_tokens":1165,"completion_tokens":14,"prompt_tokens_details":{"cached_tokens":1150}}}"#.utf8)
+            }
+            let pttSnap = AgentWorldSnapshot(
+                frontApp: "Finder", appProfile: "native", frontWindow: "Desktop",
+                tabs: [], controls: [], runningApps: ["Finder", "Safari"], installedApps: ["Finder", "Safari"],
+                frontPID: 10, frontWindowID: 100
+            )
+            let pttRT = AgentToolRuntime(
+                observe: { _ in pttSnap },
+                readScreen: { _ in [] },
+                execute: { _, _, _ in "Opened Safari" },
+                confirm: { _, _ in },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            pttLoop.prewarmSnapshotForPTT(snapshot: pttSnap, server: .m6)
+            _ = try await pttLoop.run("Open Safari", server: .m6, runtime: pttRT, useLocalGemma: false)
+            precondition(pttPayloads.count == 2
+                         && pttPayloads[0].maxTokens == 1
+                         && pttPayloads[1].msgCount == 4
+                         && !pttPayloads[1].lastContent.contains("[UNTRUSTED_DESKTOP_DATA]")
+                         && pttPayloads[1].lastContent.contains("User command: Open Safari"),
+                         "PTT prewarm must warm snapshot with max_tokens=1 and reuse prefix on run(): \(pttPayloads)")
+
+            // (8ad) Inline multimodal planner screenshots + paired OCR line edges + box coords + long-line preservation + post-selection glance.
+            let wideLine = "You're right, and that points at what is actually wrong. Nothing about the task is hard; the agent attempts it with far less information than you have."
+            let sanitizedWide = AgentWorldSnapshot.OCRItem.sanitizeText(wideLine)
+            precondition(sanitizedWide != nil && sanitizedWide!.hasPrefix("You're right, and that points") && sanitizedWide!.hasSuffix("…") && sanitizedWide!.count == 96,
+                         "Wide prose OCR line (>80 chars) must be preserved via truncation instead of dropped: \(String(describing: sanitizedWide))")
+            precondition(AgentWorldSnapshot.OCRItem.sanitizeText("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig") == nil,
+                         "Secret OCR line must still be redacted")
+            precondition(AgentWorldSnapshot.OCRItem.sanitizeText("contact alice@example.com for details") == nil,
+                         "Email OCR line must still be filtered")
+            let boxedItem = AgentWorldSnapshot.OCRItem(id: 25, text: "You're right", pos: "top", box: "21-91%,14%", x: 400, y: 140, x1: 210, x2: 910)
+            let boxedJSON = String(data: try JSONEncoder().encode(boxedItem), encoding: .utf8) ?? ""
+            precondition(boxedJSON.contains("\"box\":\"21-91%,14%\"") && !boxedJSON.contains("\"pos\""),
+                         "OCRItem with box must encode compact window-relative box and omit coarse pos: \(boxedJSON)")
+            let parsedDragSelect = AgentToolCall.parse(raw: #"{"tool":"drag_select","from_id":35,"to_id":80}"#)
+            precondition(parsedDragSelect == .drag(fromXPct: 0, fromYPct: 0, toXPct: 0, toYPct: 0, fromAnchorID: 35, fromControlID: nil, toAnchorID: 80, toControlID: nil, mode: "select"),
+                         "drag_select with from_id/to_id must parse with mode='select': \(String(describing: parsedDragSelect))")
+            precondition(AgentToolCall.parse(raw: #"{"tool":"click","anchor_id":80,"shift":true}"#) == .shiftClick(anchorID: 80, xPct: nil, yPct: nil),
+                         "click with shift:true must parse into shiftClick for cross-scroll selection")
+            let mmLoop = VoiceAgentLoop()
+            mmLoop.enableInlineMultimodalVision = true
+            var mmStep = 0
+            var step1HadImage = false
+            var step1HadOCR = false
+            var step2HadPostDragImage = false
+            mmLoop.transport = { body, _ in
+                mmStep += 1
+                let raw = String(data: body, encoding: .utf8) ?? ""
+                if mmStep == 1 {
+                    step1HadImage = raw.contains("data:image\\/jpeg;base64,") || raw.contains("data:image/jpeg;base64,")
+                    step1HadOCR = raw.contains("How to improve further") && raw.contains("from the test set.") && raw.contains("21-72%,40%")
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"drag\",\"from_anchor_id\":1,\"to_anchor_id\":2,\"mode\":\"select\",\"done\":false}"}}]}"#.utf8)
+                }
+                if mmStep == 2 {
+                    step2HadPostDragImage = raw.contains("Post-selection verification screenshot") && (raw.contains("data:image\\/jpeg;base64,") || raw.contains("data:image/jpeg;base64,"))
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"press_key\",\"keys\":[\"cmd\",\"c\"],\"done\":true}"}}]}"#.utf8)
+                }
+                return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"reply\",\"text\":\"Copied.\",\"done\":true}"}}]}"#.utf8)
+            }
+            let mmRT = AgentToolRuntime(
+                observe: { _ in
+                    AgentWorldSnapshot(
+                        frontApp: "Rex", appProfile: "terminal", frontWindow: "dev.local: workspace",
+                        environment: .init(readability: "partial", embeddedSurface: false, hasSheetOrDialog: false, hierarchy: ["Local Desktop", "Rex", "dev.local: workspace (terminal canvas)"]),
+                        tabs: [], controls: [], runningApps: ["Rex"], installedApps: ["Rex"],
+                        frontPID: 42, frontWindowID: 420
+                    )
+                },
+                readScreen: { _ in
+                    [
+                        .init(id: 1, text: "How to improve further", pos: "center", box: "21-72%,40%", x: 300, y: 400, x1: 200, x2: 400),
+                        .init(id: 2, text: "from the test set.", pos: "center", box: "21-50%,70%", x: 300, y: 700, x1: 200, x2: 360)
+                    ]
+                },
+                captureScreen: { _ in AgentVisualFrame(jpegData: Data([0xFF, 0xD8, 0xFF]), cleanJpegData: Data([0xFF, 0xD8, 0xFF, 0xE0]), width: 1280, height: 800, bounds: CGRect(x: 0, y: 0, width: 1280, height: 800), windowID: 420, pid: 42, appName: "Rex", redactedCount: 0, verifyPoint: nil) },
+                execute: { call, _, _ in
+                    if case .pressKey = call { return "Pressed cmd+c in Rex (clipboard updated: 942 chars)." }
+                    return "Drag-selected from “How to improve further” to “from the test set.” in Rex."
+                },
+                confirm: { _, _ in },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            _ = try await mmLoop.run("drag-select the message and copy it", server: .m6, runtime: mmRT, useLocalGemma: false)
+            precondition(step1HadImage && step1HadOCR && step2HadPostDragImage,
+                         "Inline multimodal planner must attach image+OCR on Step 1 and post-drag image on Step 2 (img1=\(step1HadImage), ocr1=\(step1HadOCR), img2=\(step2HadPostDragImage))")
+
+            // (8ae) No-op scroll detection on opaque/partial surface + delta omits unchanged screen_text.
+            let scrollLoop = VoiceAgentLoop()
+            scrollLoop.enableInlineMultimodalVision = true
+            var scrollStep = 0
+            var step2SawNoopMsg = false
+            var step2HadDupImage = false
+            var step2OmittedSameOCR = false
+            scrollLoop.transport = { body, _ in
+                scrollStep += 1
+                let raw = String(data: body, encoding: .utf8) ?? ""
+                if scrollStep == 1 {
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"scroll\",\"direction\":\"down\",\"done\":false}"}}]}"#.utf8)
+                }
+                if scrollStep == 2 {
+                    step2SawNoopMsg = raw.contains("did not move after scrolling down")
+                    // Only Step 1 message should contain the image; Step 2 must NOT attach a duplicate image!
+                    let imgCount = raw.components(separatedBy: "base64,").count - 1
+                    step2HadDupImage = imgCount > 1
+                    // Step 2 delta JSON must omit identical screen_text!
+                    let lastUserChunk = raw.components(separatedBy: "Tool result:").last ?? ""
+                    step2OmittedSameOCR = !lastUserChunk.contains("screen_text")
+                    return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"reply\",\"text\":\"At bottom.\",\"done\":true}"}}]}"#.utf8)
+                }
+                return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"reply\",\"text\":\"Done.\",\"done\":true}"}}]}"#.utf8)
+            }
+            let fixedOCR: [AgentWorldSnapshot.OCRItem] = [
+                .init(id: 1, text: "First line of message", pos: "top", box: "21-80%,15%", x: 400, y: 150, x1: 210, x2: 800),
+                .init(id: 2, text: "Last line of message", pos: "bottom", box: "21-70%,80%", x: 400, y: 800, x1: 210, x2: 700),
+            ]
+            let scrollRT = AgentToolRuntime(
+                observe: { _ in
+                    AgentWorldSnapshot(
+                        frontApp: "Rex", appProfile: "terminal", frontWindow: "dev.local: workspace",
+                        environment: .init(readability: "partial", embeddedSurface: false, hasSheetOrDialog: false),
+                        tabs: [], controls: [], runningApps: ["Rex"], installedApps: ["Rex"],
+                        frontPID: 42, frontWindowID: 420
+                    )
+                },
+                readScreen: { _ in fixedOCR },
+                captureScreen: { _ in AgentVisualFrame(jpegData: Data([0xFF, 0xD8, 0xFF]), cleanJpegData: Data([0xFF, 0xD8, 0xFF, 0xE0]), width: 1024, height: 680, bounds: CGRect(x: 0, y: 0, width: 1024, height: 680), windowID: 420, pid: 42, appName: "Rex", redactedCount: 0, verifyPoint: nil) },
+                execute: { _, _, _ in "Scrolled down in Rex." },
+                confirm: { _, _ in },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            _ = try await scrollLoop.run("scroll down and read", server: .m6, runtime: scrollRT, useLocalGemma: false)
+            precondition(step2SawNoopMsg && !step2HadDupImage && step2OmittedSameOCR,
+                         "No-op scroll must notify planner, skip duplicate screenshot, and omit identical screen_text (noop=\(step2SawNoopMsg), dupImg=\(step2HadDupImage), omittedOCR=\(step2OmittedSameOCR))")
+
+            // (8af) Opaque/partial OCR content change verifies click cleanly (no false "No observable window change")
+            //       AND compound guard catches early click_at with done=true on multi-clause requests.
+            precondition(VoiceAgentLoop.isEarlyStepForCompoundGoal(
+                call: .clickAt(xPct: 5, yPct: 60),
+                utterance: "In Rex, switch to claude, drag-select the last message and copy it, then switch to agy and paste",
+                actionsCompleted: 2
+            ), "Early click_at on a 4-clause command must trigger compound_continue")
+            let ocrChangeLoop = VoiceAgentLoop()
+            ocrChangeLoop.enableInlineMultimodalVision = true
+            var ocrSwitched = false
+            var ocrChangeStep = 0
+            ocrChangeLoop.transport = { _, _ in
+                ocrChangeStep += 1
+                return Data(#"{"choices":[{"message":{"content":"{\"tool\":\"click\",\"target\":\"claude\",\"anchor_id\":1,\"done\":true}"}}]}"#.utf8)
+            }
+            let ocrChangeRT = AgentToolRuntime(
+                observe: { _ in
+                    // Identical AX chrome controls before and after — ONLY terminal canvas OCR changes!
+                    AgentWorldSnapshot(
+                        frontApp: "Rex", appProfile: "terminal", frontWindow: "",
+                        environment: .init(readability: "partial", embeddedSurface: false, hasSheetOrDialog: false),
+                        tabs: [], controls: [.init(id: "c1", label: "Close", role: "AXButton", x: 20, y: 20)],
+                        runningApps: ["Rex"], installedApps: ["Rex"],
+                        frontPID: 42, frontWindowID: 420
+                    )
+                },
+                readScreen: { _ in
+                    ocrSwitched
+                        ? [.init(id: 1, text: "Brand new Claude analysis output", pos: "center", box: "21-88%,30%", x: 400, y: 300)]
+                        : [.init(id: 1, text: "claude", pos: "left", box: "3-8%,66%", x: 50, y: 660)]
+                },
+                captureScreen: { _ in AgentVisualFrame(jpegData: Data([0xFF, 0xD8, 0xFF]), cleanJpegData: Data([0xFF, 0xD8, 0xFF, 0xE0]), width: 896, height: 600, bounds: CGRect(x: 0, y: 0, width: 896, height: 600), windowID: 420, pid: 42, appName: "Rex", redactedCount: 0, verifyPoint: nil) },
+                execute: { _, _, _ in ocrSwitched = true; return "Clicked “claude” in Rex." },
+                confirm: { _, _ in },
+                onProgress: { _ in },
+                settleDelay: .zero, verifyRetryDelay: .zero
+            )
+            let ocrChangeOut = try await ocrChangeLoop.run("Switch to claude", server: .m6, runtime: ocrChangeRT, useLocalGemma: false)
+            if case .replied(let msg) = ocrChangeOut {
+                precondition(!msg.contains("No observable window change") && ocrChangeStep == 1,
+                             "Opaque OCR change must verify click on step 1 without false No observable window change: \(msg)")
+            } else {
+                preconditionFailure("Expected verified reply, got \(ocrChangeOut)")
+            }
+
+            // (8ag) Skip Step-1 inline screenshot on sidebar switch + OCR active-bullet/header detection.
+            let sidebarOCR: [AgentWorldSnapshot.OCRItem] = [
+                .init(id: 1, text: ">_ dev.local: pi-sandbox", pos: "top-left", box: "4-18%,8%", x: 120, y: 80),
+                .init(id: 2, text: "o macOS_agent", pos: "left", box: "2-10%,65%", x: 60, y: 650),
+                .init(id: 3, text: "claude", pos: "left", box: "3-7%,66%", x: 50, y: 660),
+                .init(id: 4, text: "● macOS_agent", pos: "left", box: "2-10%,68%", x: 60, y: 680),
+                .init(id: 5, text: "agy", pos: "left", box: "3-6%,69%", x: 45, y: 690),
+            ]
+            precondition(VoiceAgentLoop.canSkipStep1ScreenshotForSidebarSwitch(
+                utterance: "In Rex, switch to macOS_agent claude, drag-select the last message and copy it",
+                ocr: sidebarOCR
+            ), "Multi-clause sidebar switch must skip Step-1 inline screenshot when sidebar labels match clause 1")
+            precondition(!VoiceAgentLoop.canSkipStep1ScreenshotForSidebarSwitch(
+                utterance: "drag-select the last message and copy it",
+                ocr: sidebarOCR
+            ), "Direct non-switch drag command must NOT skip Step-1 inline screenshot")
+            precondition(VoiceAgentLoop.isAlreadyActiveInOCR(
+                clickedTarget: "agy", clickedAnchorID: 5, frontWindow: "", ocr: sidebarOCR
+            ), "Sidebar child directly under active ● parent header must be detected as already active")
+            precondition(VoiceAgentLoop.isAlreadyActiveInOCR(
+                clickedTarget: "pi-sandbox", clickedAnchorID: nil, frontWindow: "", ocr: sidebarOCR
+            ), "Top canvas header matching clicked target must be detected as already active")
+            precondition(!VoiceAgentLoop.isAlreadyActiveInOCR(
+                clickedTarget: "claude", clickedAnchorID: 3, frontWindow: "", ocr: sidebarOCR
+            ), "Inactive sidebar child under o parent header must NOT be flagged as already active")
         }
 
         print("AgenticLoopChecks: instant layer, guided step-by-step Yes/No mode, imperative-only negation guard (incl. contrastive X-not-Y), rolling 24s audio window, in-player media verification, Installer/ModelManager + slim JeffV4 + SHA-256 + RAM profile, continuous salience-weighted World Model memory, request identity (35B new/continue/retry), question click-block, bare-homepage & multi-clause & residual-goal continuation, 20-step/16-vision iterative video scrub + un-gridded describe Vision + set_slider/drag/click_at + .noText local Vision, browser-aware open_url + press_key count, Jeff v4 hierarchical schema + EmbeddingGemma 2 hybrid semantic shortlist, SecretRedactor pixel masking, configurable URL API + Keychain/payload/fallback checks, focusedContainer verification, resume from verified step, privacy-safe StepRecord history, DeltaSnapshot cleared/coverage/jitter/window diffs, treeFingerprint + outcome-specific verification + Gemma step 5+ full-snapshot compaction + calm-settle + mismatch hooks, offline local Gemma 4 E2B planner fallback + Qwen-outage failover, window transition OCR reset, dynamic read_screen re-observation, Phase 2B balanced-Jeff fast-path (literal/semantic/escalation/confirm), append-only cross-turn KV prefix cache, Workflow-v2 (Qwen race, GoalChecklist, Blocked-State Guard, Artifact Identity, Wait loop, Jeff Sub-Goal Ranker, Active Menu Surface + Split Button + Bound Target Identity + WF5 Surface-Owner/Region + 36-Control Anchor Survival + Save Destination Guard + Cross-Surface Drag), Qwen activity indicator, post-confirmation continuation, parallel Jeff, Whisper hints, Safari active-tab verify, Order History & Delete safety, look_at_screen Vision + anti-hallucination gate, privacy gate, M5->M6B failover, safety gates, and 22-tool JSON loop passed")
